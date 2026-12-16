@@ -714,11 +714,15 @@ impl Engine {
                     return Ok((ex.box_id, ex.project_id, ex.state.as_str().to_string()));
                 }
                 let now = now_ms();
-                // Bump fence so any in-flight worker commit is rejected atomically
-                conn.execute(
-                    "UPDATE boxes SET fence = fence + 1 WHERE id = ?1",
-                    params![ex.box_id],
-                )?;
+                // Only the running execution owns the box fence. Cancelling a
+                // queued sibling must not invalidate an unrelated in-flight commit.
+                if ex.state == ExecutionState::Running {
+                    conn.execute(
+                        "UPDATE boxes SET fence = fence + 1 WHERE id = ?1",
+                        params![ex.box_id],
+                    )?;
+                }
+                conn.execute("UPDATE triggers SET state='cancelled' WHERE id=?1",[&ex.trigger_id])?;
                 conn.execute(
                     "UPDATE executions SET state = 'cancelled', finished_at = ?1, error_code = 'cancelled' WHERE id = ?2",
                     params![now, ex.id],
@@ -902,14 +906,20 @@ impl Engine {
                 continue;
             };
 
-            self.run_single_execution(exec, &active_cancel).await;
+            // Register before claiming work and retain the token across backoff.
+            // A cancellation before registration is caught by the SQL claim guard.
+            let cancel = CancellationToken::new();
+            *active_cancel.lock() = Some((exec.id.clone(), cancel.clone()));
+            self.run_single_execution(exec, cancel).await;
+            *active_cancel.lock() = None;
+            self.stream_rings.remove(&box_id);
         }
     }
 
     async fn run_single_execution(
         self: &Arc<Self>,
         exec: Execution,
-        active_cancel: &Arc<Mutex<Option<(String, CancellationToken)>>>,
+        cancel_tok: CancellationToken,
     ) {
         let Some(box_node) = self
             .db
@@ -1005,7 +1015,10 @@ impl Engine {
 
         loop {
             let permit = match resources {
-                Some(pool) => pool.acquire().await.ok(),
+                Some(pool) => tokio::select! {
+                    _ = cancel_tok.cancelled() => return,
+                    acquired = pool.acquire() => acquired.ok(),
+                },
                 None => None,
             };
             attempt_no += 1;
@@ -1095,10 +1108,7 @@ impl Engine {
                 cost_microusd: 0,
             });
 
-            // Prepare cancellation token & lease heartbeat
-            let cancel_tok = CancellationToken::new();
-            *active_cancel.lock() = Some((exec.id.clone(), cancel_tok.clone()));
-
+            // Prepare lease heartbeat.
             let hb_cancel = cancel_tok.clone();
             let hb_db = self.db.clone();
             let hb_aid = attempt_id.clone();
@@ -1176,7 +1186,6 @@ impl Engine {
             drop(permit);
 
             let _ = stream_task.await;
-            *active_cancel.lock() = None;
             self.metrics.active_workers.fetch_sub(1, Ordering::Relaxed);
 
             match exec_res {
@@ -1493,7 +1502,6 @@ impl Engine {
                             .await;
                         }
                     }
-                    self.stream_rings.remove(&exec.box_id);
                     return;
                 }
                 Err((staging_opt, app_err)) => {
@@ -1502,7 +1510,6 @@ impl Engine {
                         st.cleanup();
                     }
                     if matches!(app_err, AppError::Cancelled) {
-                        self.stream_rings.remove(&exec.box_id);
                         return;
                     }
                     let cfg = self
@@ -1536,24 +1543,12 @@ impl Engine {
                         };
                         let backoff_ms =
                             (base_ms * (1u64 << ((attempt_no - 1) * 2).min(6))).min(60_000);
-                        let eid = exec.id.clone();
-                        let _ = self
-                            .db
-                            .write(move |conn| {
-                                conn.execute(
-                                    "UPDATE executions SET state = 'queued' WHERE id = ?1 AND state = 'running'",
-                                    params![eid],
-                                )?;
-                                Ok(())
-                            })
-                            .await;
                         tokio::select! {
                             _ = self.shutdown_token.cancelled() => return,
                             _ = cancel_tok.cancelled() => return,
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => continue,
                         }
                     } else {
-                        self.stream_rings.remove(&exec.box_id);
                         return;
                     }
                 }
@@ -1836,15 +1831,17 @@ impl Engine {
         let code_s = code.to_string();
         let detail_s = detail.to_string();
 
-        let _ = self
+        let recorded = self
             .db
             .write(move |conn| {
                 let now = now_ms();
-                conn.execute(
+                let changed=conn.execute(
                     "UPDATE attempts SET state = 'failed', finished_at = ?1, duration_us = ?2, error_code = ?3, error_detail = ?4
-                     WHERE id = ?5 AND fence = ?6",
-                    params![now, duration_us, code_s, detail_s, aid, fence],
+                     WHERE id = ?5 AND fence = ?6 AND state='running'
+                       AND EXISTS (SELECT 1 FROM boxes WHERE id=?7 AND fence=?6)",
+                    params![now, duration_us, code_s, detail_s, aid, fence,bid],
                 )?;
+                if changed==0 {return Ok(false);}
                 if terminal {
                     conn.execute(
                         "UPDATE executions SET state = 'failed', finished_at = ?1, error_code = ?2, error_detail = ?3
@@ -1855,6 +1852,10 @@ impl Engine {
                         "DELETE FROM file_pins WHERE holder_kind = 'execution' AND holder_id = ?1",
                         params![eid],
                     )?;
+                } else {
+                    // Do not leave a running execution without a running attempt
+                    // if the process dies between failure and retry admission.
+                    conn.execute("UPDATE executions SET state='queued' WHERE id=?1 AND state='running'",[&eid])?;
                 }
                 queries::append_event(
                     conn,
@@ -1868,11 +1869,11 @@ impl Engine {
                     None,
                     &serde_json::json!({ "code": code_s, "detail": detail_s }),
                 )?;
-                Ok(())
+                Ok(true)
             })
             .await;
 
-        if terminal {
+        if terminal && matches!(recorded, Ok(true)) {
             self.metrics
                 .executions_failed
                 .fetch_add(1, Ordering::Relaxed);

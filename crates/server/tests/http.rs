@@ -324,6 +324,145 @@ async fn fan_in_pins_mixed_ages_coalesces_and_deduplicates_replay() {
 }
 
 #[tokio::test]
+async fn queued_cancellation_and_upstream_failure_preserve_last_publication() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = axum::Router::new().route(
+        "/",
+        axum::routing::get({
+            let calls = calls.clone();
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    match n {
+                        0 => {
+                            started.notify_one();
+                            release.notified().await;
+                            (
+                                [("link", "</?page=2>; rel=\"next\"")],
+                                axum::Json(json!({"n":1})),
+                            )
+                                .into_response()
+                        }
+                        1 => axum::Json(json!({"n":2})).into_response(),
+                        2..=4 => (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            [("retry-after", "0")],
+                        )
+                            .into_response(),
+                        5 => (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            [("retry-after", "60")],
+                        )
+                            .into_response(),
+                        _ => {
+                            started.notify_one();
+                            release.notified().await;
+                            axum::Json(json!({"n":99})).into_response()
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    let provider = tokio::spawn(async move { axum::serve(socket, service).await.unwrap() });
+    let h = Host::configured(&format!("http_allowlist = [\"{addr}\"]")).await;
+    let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
+    let project = h.post("projects", json!({"name":"Last good feed"})).await;
+    let pid = project["project"]["id"].as_str().unwrap();
+    let path = format!("projects/{pid}/boxes");
+    let fetch=h.post(&path,json!({"app_id":"fetch_data","config":{"url":format!("http://{addr}/"),"pagination":{"mode":"next_link_header","max_pages":2}}})).await;
+    let transform=h.post(&path,json!({"app_id":"transform_data","config":{"mode":"collection","expression":"[.pages[] | .n] | add","output_filename":"data.json"}})).await;
+    let publish=h.post(&path,json!({"app_id":"publish_files","config":{"mode":"stable","slots":[{"slot_name":"data.json","source_filter":"data.json"}]}})).await;
+    let src = fetch["box"]["id"].as_str().unwrap();
+    let mid = transform["box"]["id"].as_str().unwrap();
+    let dst = publish["box"]["id"].as_str().unwrap();
+    for (a, b) in [(src, mid), (mid, dst)] {
+        h.post(
+            &format!("projects/{pid}/edges"),
+            json!({"source_box_id":a,"dest_box_id":b,"alias":"pages"}),
+        )
+        .await;
+    }
+    let run = format!("boxes/{src}/runs");
+    h.post(&run, json!({})).await;
+    tokio::time::timeout(Duration::from_secs(4), started.notified())
+        .await
+        .unwrap();
+    let queued = h.post(&run, json!({})).await;
+    let cancel = |r: &Value| format!("executions/{}/cancel", r["execution_id"].as_str().unwrap());
+    h.post(&cancel(&queued), json!({})).await;
+    release.notify_one();
+    let good = h.generation(dst).await;
+    let caps = h.get(&format!("boxes/{dst}/capabilities")).await;
+    let url = format!(
+        "{}/data.json",
+        caps["capabilities"][0]["url"].as_str().unwrap()
+    );
+    assert_eq!(
+        body(h.client.get(&url).send().await.unwrap()).await,
+        json!(3)
+    );
+    h.post(&run, json!({})).await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM executions WHERE state='failed' AND error_code='http_503'",
+        1,
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert!(h.get(&format!("boxes/{src}")).await["box"]["current_generation_id"].is_null());
+    let retrying = h.post(&run, json!({})).await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM attempts a JOIN executions e ON e.id=a.execution_id
+        WHERE e.state='queued' AND a.error_code='http_503'",
+        1,
+    )
+    .await;
+    h.post(&cancel(&retrying), json!({})).await;
+    // The next job must start without waiting for the 60-second retry timer.
+    let active = h.post(&run, json!({})).await;
+    tokio::time::timeout(Duration::from_secs(4), started.notified())
+        .await
+        .unwrap();
+    h.post(&cancel(&active), json!({})).await;
+    release.notify_one();
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM executions WHERE state='cancelled'",
+        3,
+    )
+    .await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM attempts WHERE state='cancelled'",
+        1,
+    )
+    .await;
+    wait_for_count(&db, "SELECT count(*) FROM outbox", 2).await;
+    wait_for_count(&db, "SELECT count(*) FROM generations", 3).await;
+    assert_eq!(good, h.generation(dst).await);
+    assert_eq!(
+        body(h.client.get(&url).send().await.unwrap()).await,
+        json!(3)
+    );
+    provider.abort();
+}
+
+#[tokio::test]
 async fn waiting_inputs_expire_without_new_upstream_events() {
     let h = Host::configured("wait_deadline_ms = 100").await;
     let (left, _) = join_graph(&h, &["fifo"]).await;
