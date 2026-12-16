@@ -652,7 +652,17 @@ async fn public_form_upload_range_and_idempotent_run() {
     let h = Host::new().await;
     let project = h.post("projects", json!({"name":"Forms"})).await;
     let pid = project["project"]["id"].as_str().unwrap();
-    let b=h.post(&format!("projects/{pid}/boxes"),json!({"app_id":"input_form","config":{"fields":[{"name":"title","type":"text","required":true}]}})).await;
+    let b = h
+        .post(
+            &format!("projects/{pid}/boxes"),
+            json!({
+                "app_id":"input_form","config":{"fields":[
+                    {"name":"title","type":"text","required":true},
+                    {"name":"file","type":"file","max_bytes":7}
+                ]}
+            }),
+        )
+        .await;
     let id = b["box"]["id"].as_str().unwrap();
     let cap = h
         .post(
@@ -674,6 +684,22 @@ async fn public_form_upload_range_and_idempotent_run() {
     );
     let draft_dir = h._dir.path().join("drafts").join(id);
     assert_eq!(std::fs::read_dir(&draft_dir).unwrap().count(), 0);
+    for (name, status) in [("file", 413), ("undeclared", 400)] {
+        let form = Form::new()
+            .text("title", "Testing")
+            .part(name, Part::bytes(vec![42; 8]).file_name("too-big.bin"));
+        assert_eq!(
+            h.client
+                .post(&url)
+                .multipart(form)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+        assert_eq!(std::fs::read_dir(&draft_dir).unwrap().count(), 0);
+    }
     let submit = || {
         h.client.post(&url).multipart(
             Form::new().text("title", "Testing").part(

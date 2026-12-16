@@ -6,6 +6,22 @@ use serde_json::{json, Value};
 
 pub struct InputFormApp;
 
+pub fn upload_limit(config: &Value, name: &str) -> Result<u64, AppError> {
+    let mut declared = false;
+    for field in config["fields"].as_array().into_iter().flatten() {
+        if field["type"] == "file" {
+            declared = true;
+            if field["name"] == name {
+                return Ok(field["max_bytes"].as_u64().unwrap_or(u64::MAX));
+            }
+        }
+    }
+    if declared {
+        return Err(AppError::Validation(format!("Unknown file field '{name}'")));
+    }
+    Ok(u64::MAX)
+}
+
 #[async_trait]
 impl BoxApp for InputFormApp {
     fn id(&self) -> &'static str {
@@ -81,6 +97,7 @@ impl BoxApp for InputFormApp {
                             "placeholder": { "type": "string" },
                             "options": { "type": "array", "items": { "type": "string" } },
                             "multiple": { "type": "boolean" },
+                            "max_bytes": { "type": "integer", "minimum": 0 },
                             "accept_mime": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["name", "type"]
@@ -122,6 +139,11 @@ impl BoxApp for InputFormApp {
             let mut seen = std::collections::HashSet::new();
             for f in arr {
                 let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if f.get("max_bytes").is_some_and(|n| n.as_u64().is_none()) {
+                    return Err(AppError::Validation(
+                        "max_bytes must be a non-negative integer".into(),
+                    ));
+                }
                 if !seen.insert(name) {
                     return Err(AppError::Validation("Duplicate field name".into()));
                 }
@@ -340,6 +362,10 @@ fn stage_submission(
     // 2. Stage any arbitrary uploaded files (from multipart pre-staged paths OR base64 payloads)
     if let Some(uploads) = raw_payload.get("uploaded_files").and_then(|v| v.as_array()) {
         for up in uploads {
+            let field_name = up["field"].as_str().unwrap_or("file");
+            let limit = upload_limit(ctx.config, field_name)?;
+            let oversized =
+                || AppError::Validation(format!("File exceeds byte limit for '{field_name}'"));
             let fname = up
                 .get("display_name")
                 .and_then(|v| v.as_str())
@@ -353,8 +379,10 @@ fn stage_submission(
                     return Err(AppError::Validation("Invalid form upload reference".into()));
                 }
                 let abs = ctx.file_store.resolve_rel(rel_path);
-                if !abs.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                    return Err(AppError::Validation("Upload is not a regular file".into()));
+                match abs.symlink_metadata() {
+                    Ok(m) if m.is_file() && m.len() > limit => return Err(oversized()),
+                    Ok(m) if m.is_file() => (),
+                    _ => return Err(AppError::Validation("Upload is not a regular file".into())),
                 }
                 let cloned = ctx
                     .staging
@@ -369,6 +397,9 @@ fn stage_submission(
                 let bytes = STANDARD.decode(b64).map_err(|e| {
                     AppError::Validation(format!("invalid base64 file '{}': {e}", fname))
                 })?;
+                if bytes.len() as u64 > limit {
+                    return Err(oversized());
+                }
                 ctx.staging
                     .write_bytes(fname, mime, &bytes)
                     .map_err(|e| AppError::Validation(e.to_string()))?

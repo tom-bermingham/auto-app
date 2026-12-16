@@ -521,6 +521,8 @@ pub(crate) async fn parse_form_multipart(
                 return Err(ApiError::bad_request("file upload limit exceeded"));
             }
             let mime = field.content_type().map(|s| s.to_string());
+            let mut remaining = auto_apps::input_form::upload_limit(&form.config, &name)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
             let (_draft_id, rel_path, mut writer) = state
                 .fs_store
                 .begin_draft_file(box_id, &orig_fname, mime.as_deref())
@@ -532,6 +534,13 @@ pub(crate) async fn parse_form_multipart(
                 .await
                 .map_err(|e| ApiError::bad_request(format!("upload stream error: {e}")))?
             {
+                remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "field_limit",
+                        format!("File exceeds byte limit for '{name}'"),
+                    )
+                })?;
                 writer
                     .write_chunk(&chunk)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;

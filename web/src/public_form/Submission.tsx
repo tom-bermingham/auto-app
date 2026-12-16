@@ -22,14 +22,27 @@ export function Submission({
         if (value instanceof File && !value.name) form.delete(key);
       const values: Record<string, unknown> = Object.create(null);
       for (const f of fields) {
-        if (f.type === "file") continue;
+        if (f.type === "file") {
+          for (const file of form.getAll(f.name))
+            if (
+              file instanceof File &&
+              f.max_bytes != null &&
+              file.size > f.max_bytes
+            )
+              throw Error(
+                `${f.label || f.name}: ${file.name} exceeds ${f.max_bytes} bytes`,
+              );
+          continue;
+        }
         const v = form.get(f.name);
         values[f.name] =
-          f.type === "boolean"
-            ? form.has(f.name)
-            : f.type === "json" && v
-              ? JSON.parse(String(v))
-              : v;
+          f.type === "multiselect"
+            ? form.getAll(f.name)
+            : f.type === "boolean"
+              ? form.has(f.name)
+              : f.type === "json" && v
+                ? JSON.parse(String(v))
+                : v;
         form.delete(f.name);
       }
       form.set("_fields_json", JSON.stringify(values));
@@ -69,7 +82,10 @@ export function Submission({
                 name={f.name}
                 multiple={f.multiple !== false}
                 required={f.required}
-                accept={Array.isArray(f.accept) ? f.accept.join(",") : f.accept}
+                accept={
+                  f.accept_mime?.join(",") ??
+                  (Array.isArray(f.accept) ? f.accept.join(",") : f.accept)
+                }
               />
             ) : f.type === "boolean" ? (
               <input
@@ -77,8 +93,14 @@ export function Submission({
                 name={f.name}
                 defaultChecked={f.default === true}
               />
-            ) : f.type === "select" ? (
-              <select {...props}>
+            ) : f.type === "select" || f.type === "multiselect" ? (
+              <select
+                {...props}
+                multiple={f.type === "multiselect"}
+                defaultValue={
+                  f.type === "multiselect" ? (f.default ?? []) : f.default
+                }
+              >
                 {f.options?.map((o: any) => (
                   <option key={o.value ?? o} value={o.value ?? o}>
                     {o.label ?? o}
