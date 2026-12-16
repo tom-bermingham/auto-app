@@ -1202,12 +1202,15 @@ pub fn get_trigger(conn: &Connection, trigger_id: &str) -> CoreResult<Option<Tri
 }
 
 pub fn box_runtime_summary(conn: &Connection, b: &BoxNode) -> CoreResult<BoxRuntimeSummary> {
-    let mut sum = BoxRuntimeSummary::default();
+    let mut sum = BoxRuntimeSummary {
+        app_flags: crate::model::app_id_to_kind_u8(&b.app_id),
+        ..Default::default()
+    };
 
     // Check active / latest execution
     let latest: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT id, state, error_detail FROM executions WHERE box_id = ?1 ORDER BY queued_at DESC LIMIT 1",
+            "SELECT id, state, error_detail FROM executions WHERE box_id = ?1 ORDER BY queued_at DESC, rowid DESC LIMIT 1",
             params![b.id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -1220,6 +1223,9 @@ pub fn box_runtime_summary(conn: &Connection, b: &BoxNode) -> CoreResult<BoxRunt
         }
         sum.last_error = err;
         if let Some(att) = get_latest_attempt(conn, &eid)? {
+            if att.cache_hit {
+                sum.app_flags |= 0x80;
+            }
             sum.last_duration_us = att.duration_us.unwrap_or(0).clamp(0, u32::MAX as i64) as u32;
             sum.cost_microusd = att.cost_microusd.clamp(0, u32::MAX as i64) as u32;
         }

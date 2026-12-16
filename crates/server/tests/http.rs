@@ -32,28 +32,27 @@ async fn body(r: Response) -> Value {
 }
 impl Host {
     async fn new() -> Self {
+        Self::configured("").await
+    }
+    async fn configured(config: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        // Let the child own the socket from bind onward. Reserving and
+        // releasing a port here races with other parallel test processes.
+        let log = dir.path().join("server.log");
         let child = Command::new(env!("CARGO_BIN_EXE_auto"))
             .env_clear()
+            .stderr(std::fs::File::create(&log).unwrap())
             .env("AUTO_ADMIN_PASSWORD", "test-only-password")
             .arg("--data-dir")
             .arg(dir.path())
-            .args([
-                "serve",
-                "--listen",
-                &addr.to_string(),
-                "--seed-starter=false",
-            ])
+            .args(["serve", "--listen", "127.0.0.1:0", "--seed-starter=false"])
             .spawn()
             .unwrap();
         let mut host = Self {
             child,
             _dir: dir,
-            url: format!("http://{addr}"),
+            url: String::new(),
             client: Client::builder()
                 .timeout(Duration::from_secs(12))
                 .build()
@@ -64,12 +63,19 @@ impl Host {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 assert!(host.child.try_wait().unwrap().is_none());
-                if host
-                    .client
-                    .get(format!("{}/api/health/live", host.url))
-                    .send()
-                    .await
-                    .is_ok()
+                let output = std::fs::read_to_string(&log).unwrap();
+                if let Some((_, address)) = output.split_once("AUTO engine listening on ") {
+                    if let Some((url, _)) = address.split_once(' ') {
+                        host.url = url.to_owned();
+                    }
+                }
+                if !host.url.is_empty()
+                    && host
+                        .client
+                        .get(format!("{}/api/health/live", host.url))
+                        .send()
+                        .await
+                        .is_ok()
                 {
                     break;
                 }
@@ -125,6 +131,218 @@ impl Host {
         }
         panic!("No generation: {latest}")
     }
+}
+
+async fn wait_for_count(db: &rusqlite::Connection, sql: &str, expected: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let actual: i64 = db.query_row(sql, [], |row| row.get(0)).unwrap();
+        if actual == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{sql}: expected {expected}, got {actual}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn timer_replay_is_unique_and_manual_run_preserves_cursor() {
+    let h = Host::new().await;
+    let project = h.post("projects", json!({"name":"Schedule"})).await;
+    let pid = project["project"]["id"].as_str().unwrap();
+    let now = auto_core::now_ms();
+    let first = now - 3_601_000;
+    let timer=h.post(&format!("projects/{pid}/boxes"),json!({"app_id":"timer","config":{
+        "interval_seconds":3600,"anchor_utc_ms":first,"misfire_policy":"bounded_replay","max_replay":2
+    }})).await;
+    let id = timer["box"]["id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
+    let cursor = || {
+        db.query_row("SELECT next_due_ms FROM timer_schedules", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let next = cursor();
+    assert_eq!(next, first + 7_200_000);
+    h.post(&format!("boxes/{id}/runs"), json!({})).await;
+    h.generation(id).await;
+    assert_eq!(cursor(), next);
+    wait_for_count(&db, "SELECT count(*) FROM timer_ticks", 0).await;
+    let target = h
+        .post(
+            &format!("projects/{pid}/boxes"),
+            json!({"app_id":"asset_table"}),
+        )
+        .await;
+    h.post(
+        &format!("projects/{pid}/edges"),
+        json!({
+            "source_box_id":id,"source_port":"tick","kind":"trigger",
+            "dest_box_id":target["box"]["id"],"dest_port":"trigger"
+        }),
+    )
+    .await;
+    for _ in 0..2 {
+        db.execute("UPDATE timer_schedules SET next_due_ms=?1", [first])
+            .unwrap();
+        wait_for_count(
+            &db,
+            &format!("SELECT count(*) FROM timer_schedules WHERE next_due_ms={next}"),
+            1,
+        )
+        .await;
+        wait_for_count(&db,"SELECT count(*) FROM timer_ticks tt JOIN triggers t ON t.box_id=tt.box_id AND json_extract(t.payload_json,'$.scheduled_at_ms')=tt.scheduled_at_ms JOIN executions e ON e.trigger_id=t.id JOIN generations g ON g.execution_id=e.id WHERE e.state='succeeded' AND g.file_count=0",2).await;
+        assert_eq!(cursor(), next);
+        wait_for_count(&db, "SELECT count(*) FROM triggers WHERE cause='timer'", 2).await;
+        wait_for_count(&db,"SELECT count(*) FROM triggers t JOIN timer_ticks tt
+            ON json_extract(t.payload_json,'$.scheduled_at_ms')=tt.scheduled_at_ms
+            JOIN executions e ON e.trigger_id=t.id WHERE t.cause='upstream' AND e.state='succeeded'",2).await;
+        wait_for_count(
+            &db,
+            "SELECT count(*) FROM outbox WHERE state='delivered'",
+            2,
+        )
+        .await;
+        wait_for_count(&db, "SELECT count(*) FROM execution_inputs", 0).await;
+    }
+}
+
+async fn join_graph(h: &Host, policies: &[&str]) -> (String, String) {
+    let project = h.post("projects", json!({"name":"Fan in"})).await;
+    let pid = project["project"]["id"].as_str().unwrap();
+    let path = format!("projects/{pid}/boxes");
+    let mut sources = vec![];
+    for name in ["left", "right"] {
+        let b = h
+            .post(
+                &path,
+                json!({"name":name,"app_id":"input_form","config":{"fields":[]}}),
+            )
+            .await;
+        sources.push(b["box"]["id"].as_str().unwrap().to_owned());
+    }
+    for policy in policies {
+        let b=h.post(&path,json!({"name":policy,"app_id":"transform_data","fan_in_policy":policy,"config":{"mode":"collection","expression":r#"[.left["input.json"].values.n, .right["input.json"].values.n]"#}})).await;
+        for (src, alias) in sources.iter().zip(["left", "right"]) {
+            h.post(
+                &format!("projects/{pid}/edges"),
+                json!({"source_box_id":src,"dest_box_id":b["box"]["id"],"alias":alias}),
+            )
+            .await;
+        }
+    }
+    (
+        format!("boxes/{}/runs", sources[0]),
+        format!("boxes/{}/runs", sources[1]),
+    )
+}
+
+#[tokio::test]
+async fn fan_in_pins_mixed_ages_coalesces_and_deduplicates_replay() {
+    let h = Host::new().await;
+    let (left, right) = join_graph(&h, &["fifo", "coalesce"]).await;
+    let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
+    for n in 1..=2 {
+        h.post(&left, json!({"form_payload":{"values":{"n":n}}}))
+            .await;
+        wait_for_count(
+            &db,
+            "SELECT count(*) FROM outbox WHERE state='delivered'",
+            2 * n,
+        )
+        .await;
+        wait_for_count(
+            &db,
+            "SELECT count(*) FROM executions WHERE state='waiting_inputs'",
+            n + 1,
+        )
+        .await;
+        wait_for_count(
+            &db,
+            "SELECT count(*) FROM file_pins WHERE holder_kind='execution'",
+            n + 1,
+        )
+        .await;
+    }
+    h.post(&right, json!({"form_payload":{"values":{"n":3}}}))
+        .await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM executions WHERE state='succeeded'",
+        7,
+    )
+    .await;
+    wait_for_count(&db,"SELECT count(*) FROM events WHERE event_type='trigger.coalesced' AND json_extract(detail_json,'$.trigger_id') IS NOT NULL",2).await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM file_pins WHERE holder_kind='execution'",
+        0,
+    )
+    .await;
+    let outputs = |policy: &str| {
+        let mut stmt=db.prepare("SELECT f.rel_path FROM files f JOIN generations g ON f.generation_id=g.id JOIN boxes b ON g.box_id=b.id WHERE b.name=?1 ORDER BY g.gen_seq").unwrap();
+        stmt.query_map([policy], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|path| {
+                serde_json::from_slice::<Value>(
+                    &std::fs::read(h._dir.path().join(path.unwrap())).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        outputs("fifo"),
+        vec![json!([1, 3]), json!([2, 3]), json!([2, 3])]
+    );
+    assert_eq!(outputs("coalesce"), vec![json!([2, 3])]);
+    // Simulate recovery replaying already accepted notifications.
+    assert_eq!(
+        db.execute(
+            "UPDATE outbox SET state='pending' WHERE state='delivered'",
+            []
+        )
+        .unwrap(),
+        6
+    );
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM outbox WHERE state='delivered'",
+        6,
+    )
+    .await;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM executions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        9
+    );
+}
+
+#[tokio::test]
+async fn waiting_inputs_expire_without_new_upstream_events() {
+    let h = Host::configured("wait_deadline_ms = 100").await;
+    let (left, _) = join_graph(&h, &["fifo"]).await;
+    let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
+    h.post(&left, json!({"form_payload":{"values":{"n":1}}}))
+        .await;
+    wait_for_count(&db,"SELECT count(*) FROM executions WHERE state='expired' AND error_code='wait_deadline_expired'",1).await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM file_pins WHERE holder_kind='execution'",
+        0,
+    )
+    .await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM events WHERE event_type='execution.expired'",
+        1,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -304,12 +522,25 @@ async fn public_form_upload_range_and_idempotent_run() {
         )
         .await;
     let url = format!("{}/submit", cap["url"].as_str().unwrap());
+    let invalid = Form::new().part("file", Part::bytes(vec![42]).file_name("unused.bin"));
+    assert_eq!(
+        h.client
+            .post(&url)
+            .multipart(invalid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let draft_dir = h._dir.path().join("drafts").join(id);
+    assert_eq!(std::fs::read_dir(&draft_dir).unwrap().count(), 0);
     let submit = || {
         h.client.post(&url).multipart(
             Form::new().text("title", "Testing").part(
                 "file",
                 Part::bytes(b"abcdefg".to_vec())
-                    .file_name("example.html")
+                    .file_name("../../example.html")
                     .mime_str("text/html")
                     .unwrap(),
             ),
@@ -320,6 +551,7 @@ async fn public_form_upload_range_and_idempotent_run() {
     statuses.sort();
     assert_eq!(statuses, [200, 404]);
     let gen = h.generation(id).await;
+    assert_eq!(std::fs::read_dir(&draft_dir).unwrap().count(), 0);
     let files = h.get(&format!("generations/{gen}/files")).await;
     let html = files["files"]
         .as_array()

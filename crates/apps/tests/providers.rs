@@ -406,6 +406,48 @@ async fn fetch_rejects_private_addresses_and_credentials_in_logs() {
 }
 
 #[tokio::test]
+async fn fetch_limits_decoded_gzip_bytes() {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&vec![b'x'; 1024 * 1024]).unwrap();
+    let compressed = encoder.finish().unwrap();
+    assert!(compressed.len() < 8192);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut req = Vec::new();
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert_ne!(socket.read_buf(&mut req).await.unwrap(), 0);
+        }
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                    compressed.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(&compressed).await.unwrap();
+    });
+    let mut f = Fixture::new();
+    let cfg = json!({"url":url,"max_bytes":8192});
+    let err = build_app_registry()
+        .get("fetch_data")
+        .unwrap()
+        .execute(&mut f.context(&cfg).0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err,AppError::Validation(ref msg) if msg.contains("max_bytes")),
+        "{err}"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn publisher_encodes_slots_and_keeps_capability_out_of_stream() {
     let mut f = Fixture::new();
     f.add("photo.png", "image/png", b"photo");
@@ -502,6 +544,47 @@ async fn fetch_opt_in_retry_status_and_byte_budget() {
             _ => assert_eq!(result.unwrap_err().code(), expected),
         }
     }
+}
+
+#[tokio::test]
+async fn native_transform_handles_joins_jsonl_and_raw_outputs() {
+    let app = build_app_registry().get("transform_data").unwrap();
+    let mut f = Fixture::new();
+    f.add(
+        "a.json",
+        "application/json",
+        br#"{"name":"A\u0026B","price":12.5}"#,
+    );
+    f.add("b.json", "application/json", br#"{"tax":1.5}"#);
+    f.inputs[1].edge_alias = "rates".into();
+    let cfg = json!({"mode":"collection","expression":r#".docs["a.json"] as $a | "\($a.name),\($a.price + .rates["b.json"].tax)""#,"output_format":"raw_text","output_filename":"prices.csv"});
+    let out = app.execute(&mut f.context(&cfg).0).await.unwrap();
+    assert_eq!(f.text(&out, 0), "A&B,14.0");
+    let mut f = Fixture::new();
+    f.add(
+        "a.json",
+        "application/json",
+        br#"[true,null,18446744073709551615,{"key":"\u03bb"}]"#,
+    );
+    let out = app
+        .execute(&mut f.context(&json!({"expression":"."})).0)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&f.text(&out, 0)).unwrap(),
+        json!([true,null,u64::MAX,{"key":"λ"}])
+    );
+    let mut f = Fixture::new();
+    f.add("a.jsonl", "application/x-ndjson", b"0\r\n\n1\n2\n");
+    let cfg =
+        json!({"mode":"jsonl_stream","expression":"select(.>0) | if .==1 then null else . end"});
+    let out = app.execute(&mut f.context(&cfg).0).await.unwrap();
+    assert_eq!(f.text(&out, 0), "null\n2\n");
+    let mut f = Fixture::new();
+    f.add("bad.jsonl", "application/x-ndjson", b"1\n{bad}\n");
+    assert!(
+        matches!(app.execute(&mut f.context(&cfg).0).await, Err(AppError::Validation(msg)) if msg.contains("line 2"))
+    );
 }
 
 #[tokio::test]

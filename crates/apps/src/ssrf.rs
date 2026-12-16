@@ -155,29 +155,36 @@ impl Resolve for SsrfSafeResolver {
         let host = name.as_str().to_string();
         Box::pin(async move {
             let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let mut safe: Vec<SocketAddr> = Vec::new();
-            for addr in addrs {
-                let ip = addr.ip();
-                if is_blocked_ip(ip) && !is_allowlisted(&host, Some(ip), &allowlist) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("SSRF guard blocked resolved IP {ip} for host '{host}'"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                safe.push(addr);
-            }
-            if safe.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("DNS returned no addresses for '{host}'"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            let iter: Addrs = Box::new(safe.into_iter());
-            Ok(iter)
+            checked_addresses(&host, &allowlist, addrs)
         })
     }
+}
+
+// Validate the entire answer before exposing even the first candidate to TCP.
+fn checked_addresses(
+    host: &str,
+    allowlist: &[String],
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    let mut safe: Vec<SocketAddr> = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_blocked_ip(ip) && !is_allowlisted(host, Some(ip), allowlist) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("SSRF guard blocked resolved IP {ip} for host '{host}'"),
+            )) as Box<dyn std::error::Error + Send + Sync>);
+        }
+        safe.push(addr);
+    }
+    if safe.is_empty() {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS returned no addresses for '{host}'"),
+        )) as Box<dyn std::error::Error + Send + Sync>);
+    }
+    let iter: Addrs = Box::new(safe.into_iter());
+    Ok(iter)
 }
 
 pub fn build_ssrf_safe_client(
@@ -237,4 +244,27 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     }
     let date = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
     Some((date.timestamp_millis() - chrono::Utc::now().timestamp_millis()).clamp(0, 60000) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_pins_first_answer_and_rejects_mixed_or_rebound_answers() {
+        let host = "provider.test";
+        let public = "93.184.216.34:0".parse().unwrap();
+        let pinned = checked_addresses(host, &[], [public]).unwrap();
+        for ip in [
+            "127.0.0.1:0",
+            "169.254.169.254:0",
+            "[::ffff:10.0.0.1]:0",
+            "[fe80::1]:0",
+        ] {
+            let private = ip.parse().unwrap();
+            assert!(checked_addresses(host, &[], [public, private]).is_err());
+            assert!(checked_addresses(host, &[], [private]).is_err());
+        }
+        assert_eq!(pinned.collect::<Vec<_>>(), [public]);
+    }
 }

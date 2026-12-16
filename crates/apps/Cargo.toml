@@ -30,7 +30,9 @@ chrono.workspace = true
 glob.workspace = true
 mime_guess.workspace = true
 url.workspace = true
+simd-json = "0.15.1"
 
 [dev-dependencies]
+flate2 = "1"
 tempfile.workspace = true
 axum.workspace = true

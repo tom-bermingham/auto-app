@@ -7,13 +7,15 @@ use crate::model::MisfirePolicy;
 pub fn next_tick_after(anchor_utc_ms: i64, offset_ms: i64, interval_ms: i64, after_ms: i64) -> i64 {
     let interval = interval_ms.max(1000);
     let offset = offset_ms.rem_euclid(interval);
-    let base = anchor_utc_ms + offset;
-    if after_ms < base {
-        return base;
-    }
-    let elapsed = after_ms - base;
-    let n = (elapsed / interval) + 1;
-    base + n * interval
+    let base = i128::from(anchor_utc_ms) + i128::from(offset);
+    let elapsed = i128::from(after_ms) - base;
+    let interval = i128::from(interval);
+    let n = if elapsed < 0 {
+        0
+    } else {
+        elapsed / interval + 1
+    };
+    (base + n * interval).min(i64::MAX as i128) as i64
 }
 
 /// Compute the next `count` scheduled UTC instants strictly after `after_ms`.
@@ -26,7 +28,9 @@ pub fn preview_next_ticks(
 ) -> Vec<i64> {
     let interval = interval_ms.max(1000);
     let first = next_tick_after(anchor_utc_ms, offset_ms, interval, after_ms);
-    (0..count).map(|i| first + (i as i64) * interval).collect()
+    std::iter::successors(Some(first), |t| t.checked_add(interval))
+        .take(count)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +67,7 @@ pub fn plan_due_ticks(
     let latest_due = next_due_ms + (total_due - 1) * interval;
     let new_next_due_ms = next_tick_after(anchor_utc_ms, offset_ms, interval, now_ms);
 
-    if total_due == 1 {
+    if total_due == 1 && !matches!(misfire_policy, MisfirePolicy::Skip) {
         return DueTickPlan {
             fire_instants: vec![(next_due_ms, 0)],
             new_next_due_ms,
@@ -107,5 +111,31 @@ pub fn plan_due_ticks(
                 skipped_count: start_idx,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use MisfirePolicy::*;
+
+    #[test]
+    fn offset_and_misfires_keep_utc_phase() {
+        assert_eq!(
+            preview_next_ticks(0, 120_000, 900_000, 120_000, 2),
+            [1_020_000, 1_920_000]
+        );
+        assert_eq!(next_tick_after(100, 500, 5000, 599), 600);
+        let plan = |policy, now| plan_due_ticks(100, 500, 5000, 600, now, policy, 2);
+        let coalesced = plan(Coalesce, 17_200);
+        assert_eq!(coalesced.fire_instants, [(15_600, 3)]);
+        assert_eq!(coalesced.new_next_due_ms, 20_600);
+        assert_eq!(plan(Skip, 17_200).skipped_count, 4);
+        assert!(plan(Skip, 2_100).fire_instants.is_empty());
+        assert_eq!(plan(Skip, 15_601).fire_instants, [(15_600, 3)]);
+        let replay = plan(BoundedReplay, 17_200);
+        assert_eq!(replay.fire_instants, [(10_600, 2), (15_600, 0)]);
+        assert_eq!(replay.new_next_due_ms, 20_600);
+        assert!(plan(Coalesce, 599).fire_instants.is_empty());
     }
 }

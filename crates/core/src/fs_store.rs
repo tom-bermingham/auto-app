@@ -153,7 +153,7 @@ pub struct SinglePassFileWriter {
     file_id: String,
     display_name: String,
     media_type: String,
-    durability: DurabilityMode,
+    sync_on_finish: bool,
 }
 
 impl SinglePassFileWriter {
@@ -177,7 +177,7 @@ impl SinglePassFileWriter {
             .writer
             .into_inner()
             .map_err(|e| CoreError::Io(e.into_error()))?;
-        if self.durability == DurabilityMode::Strict {
+        if self.sync_on_finish {
             file.sync_data()?;
         }
         drop(file);
@@ -204,23 +204,16 @@ impl SinglePassFileWriter {
 /// Per-attempt staging workspace on the same filesystem as `store/`.
 pub struct StagingArea {
     dir: PathBuf,
-    durability: DurabilityMode,
     max_file_bytes: u64,
     max_files: usize,
     files_created: usize,
 }
 
 impl StagingArea {
-    pub fn new(
-        dir: PathBuf,
-        durability: DurabilityMode,
-        max_file_bytes: u64,
-        max_files: usize,
-    ) -> CoreResult<Self> {
+    pub fn new(dir: PathBuf, max_file_bytes: u64, max_files: usize) -> CoreResult<Self> {
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
-            durability,
             max_file_bytes,
             max_files,
             files_created: 0,
@@ -260,7 +253,8 @@ impl StagingArea {
             file_id,
             display_name: clean_name,
             media_type: mime,
-            durability: self.durability,
+            // Generation files (including reflinks) are synced together at promotion.
+            sync_on_finish: false,
         })
     }
 
@@ -378,7 +372,7 @@ impl FileStore {
     pub fn create_staging(&self, attempt_id: &str) -> CoreResult<StagingArea> {
         validate_ulid_segment(attempt_id)?;
         let dir = self.root.join("staging").join(attempt_id);
-        StagingArea::new(dir, self.durability, self.max_file_bytes, 1024)
+        StagingArea::new(dir, self.max_file_bytes, 1024)
     }
 
     /// Write a staged draft asset for `asset_table` into `drafts/<box-id>/<draft-id>.part`.
@@ -409,7 +403,8 @@ impl FileStore {
             file_id: draft_id.clone(),
             display_name: clean_name,
             media_type: mime,
-            durability: self.durability,
+            // Drafts can be acknowledged independently of a generation.
+            sync_on_finish: self.durability == DurabilityMode::Strict,
         };
         Ok((draft_id, rel_path, writer))
     }
@@ -463,6 +458,26 @@ impl FileStore {
                 .collect(),
         };
 
+        crate::crash_point("staged");
+        for f in &staged_files {
+            validate_ulid_segment(&f.file_id)?;
+            if f.staging_rel_name != format!("{}.data", f.file_id) {
+                return Err(CoreError::Validation("invalid staging file name".into()));
+            }
+            let path = staging.dir().join(&f.staging_rel_name);
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() || meta.len() != f.byte_size {
+                return Err(CoreError::Validation("invalid staged file or size".into()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+            }
+            if self.durability == DurabilityMode::Strict {
+                File::open(path)?.sync_data()?;
+            }
+        }
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         let manifest_sha256 = crate::vault::sha256_hex(&manifest_bytes);
         let manifest_path = staging.dir().join("manifest.json");
@@ -474,16 +489,7 @@ impl FileStore {
             }
         }
 
-        // Make committed data files read-only (0444) on Unix
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for f in &staged_files {
-                let p = staging.dir().join(&f.staging_rel_name);
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o444));
-            }
-        }
-
+        crate::crash_point("manifest_synced");
         if self.durability == DurabilityMode::Strict {
             sync_dir(staging.dir())?;
         }
@@ -492,6 +498,7 @@ impl FileStore {
         fs::create_dir_all(&parent_dir)?;
         let final_dir = parent_dir.join(generation_id);
         fs::rename(staging.dir(), &final_dir)?;
+        crate::crash_point("renamed");
 
         if self.durability == DurabilityMode::Strict {
             sync_dir(&parent_dir)?;

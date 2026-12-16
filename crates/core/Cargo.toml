@@ -3,6 +3,9 @@ name = "auto-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+crash-tests = []
+
 [dependencies]
 tokio.workspace = true
 tokio-util.workspace = true

@@ -1,5 +1,6 @@
 import * as shader from "./shaders";
 import { Atlas } from "./text_atlas";
+import { secondsUntilTick } from "./timer";
 import {
   apps,
   Camera,
@@ -522,7 +523,7 @@ export class Renderer {
         if (state === 5) {
           line = `gen #${s.gen_seq} · ${s.file_count} file${s.file_count === 1 ? "" : "s"}`;
           if (s.last_duration_us) line += ` · ${duration(s.last_duration_us)}`;
-          if (s.app_flags & 1) line += " · cache";
+          if (s.app_flags & 0x80) line += " · cache";
         } else if (state === 3) {
           line = `${s.pending_hitl || 1} pending review`;
           color = colors[2];
@@ -531,19 +532,10 @@ export class Renderer {
           color = colors[b.app_id.startsWith("ai_") ? 3 : 0];
           if (s.progress > 0) line += ` · ${Math.round(s.progress * 100)}%`;
         } else if (state === 6) color = colors[4];
-        if (!b.enabled) line = "Disabled";
+        if (!b.enabled || (b.app_id === "timer" && b.config?.enabled === false))
+          line = "Disabled";
         else if (a === 7 && (state === 0 || state === 5)) {
-          const ms = Math.max(1000, Number(b.config?.interval_ms) || 60000);
-          const n = Math.ceil(
-            (ms -
-              ((((Date.now() -
-                (b.config?.anchor_utc_ms || 0) -
-                (b.config?.offset_ms || 0)) %
-                ms) +
-                ms) %
-                ms)) /
-              1000,
-          );
+          const n = secondsUntilTick(b.config);
           line = `next ${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
           ticking = true;
         } else if (s.draft_asset_count)

@@ -9,4 +9,4 @@ web:
 
 test: web
 	npm --prefix web test
-	cargo test --workspace --locked
+	cargo test --workspace --locked --features auto-server/crash-tests

@@ -81,6 +81,17 @@ impl BoxApp for TimerApp {
                 "timer interval must be at least 1 second (1000 ms)".into(),
             ));
         }
+        let offset = if let Some(ms) = raw.get("offset_ms") {
+            ms.as_i64()
+        } else {
+            raw.get("offset_seconds")
+                .map_or(Some(0), |s| s.as_i64()?.checked_mul(1000))
+        };
+        if !offset.is_some_and(|ms| (0..interval).contains(&ms)) {
+            return Err(AppError::Validation(
+                "timer offset must be nonnegative and smaller than the interval".into(),
+            ));
+        }
         Ok(raw.clone())
     }
 

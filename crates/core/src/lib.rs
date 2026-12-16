@@ -10,6 +10,18 @@ pub mod telemetry;
 pub mod timer;
 pub mod vault;
 
+// Only instrument explicitly opted-in debug binaries used by subprocess tests.
+#[inline(always)]
+fn crash_point(_point: &str) {
+    #[cfg(all(feature = "crash-tests", debug_assertions, unix))]
+    if std::env::var("AUTO_TEST_CRASH_POINT").as_deref() == Ok(_point) {
+        // SAFETY: target this process only; no pointers or shared state.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+    }
+}
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,6 +88,7 @@ pub struct CoreConfig {
     pub cpu_concurrency: usize,
     pub fs_concurrency: usize,
     pub per_box_queue_cap: usize,
+    pub wait_deadline_ms: u64,
     pub global_trigger_watermark: usize,
     pub disk_reserve_bytes: u64,
     pub disk_reserve_pct: f64,
@@ -180,6 +193,7 @@ impl Default for CoreConfig {
             cpu_concurrency: cores.saturating_sub(2).max(1),
             fs_concurrency: 8,
             per_box_queue_cap: 64,
+            wait_deadline_ms: 3_600_000,
             global_trigger_watermark: 512,
             disk_reserve_bytes: 1024 * 1024 * 1024, // 1 GB
             disk_reserve_pct: 5.0,

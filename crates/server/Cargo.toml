@@ -3,6 +3,9 @@ name = "auto-server"
 version.workspace = true
 edition.workspace = true
 
+[features]
+crash-tests = ["auto-core/crash-tests"]
+
 [[bin]]
 name = "auto"
 path = "src/main.rs"

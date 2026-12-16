@@ -1,4 +1,5 @@
 pub mod dag;
+mod fan_in;
 
 use crate::app_contract::*;
 use crate::db::{queries, Database};
@@ -133,6 +134,21 @@ pub struct Engine {
     shutdown_token: CancellationToken,
 }
 
+// Called only inside the same writer savepoint as the accepted trigger or
+// review transition. Check the hash again in case the link rotated mid-upload.
+fn consume_form_link(conn: &rusqlite::Connection, hash: &str, box_id: &str) -> CoreResult<()> {
+    let used = conn.execute(
+        "UPDATE capabilities SET use_count=use_count+1
+         WHERE token_hash=?1 AND box_id=?2 AND kind='public_form' AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at>?3) AND (max_uses IS NULL OR use_count<max_uses)
+         AND EXISTS (SELECT 1 FROM boxes WHERE id=?2 AND deleted_at IS NULL AND enabled=1 AND app_id='input_form')",
+        params![hash,box_id,now_ms()])?;
+    if used != 1 {
+        return Err(CoreError::NotFound("form link no longer available".into()));
+    }
+    Ok(())
+}
+
 impl Engine {
     pub fn new(
         config: CoreConfig,
@@ -199,15 +215,35 @@ impl Engine {
         // 2. Outbox delivery sweeper (catches any delayed/recovered outbox rows)
         let eng = self.clone();
         tokio::spawn(async move {
+            let mut recover_queue = true;
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
                     _ = eng.shutdown_token.cancelled() => break,
                     _ = interval.tick() => {
-                        if eng.is_restored_paused().unwrap_or(false) {
+                        if eng.is_restored_paused().unwrap_or(true) {
+                            recover_queue = true;
                             continue;
                         }
+                        // Delivery and enqueue commit together, but a crash can lose
+                        // the in-memory notification after that commit.
+                        if recover_queue {
+                            match eng.db.read(|conn| {
+                                let mut stmt = conn.prepare("SELECT DISTINCT box_id FROM executions WHERE state = 'queued'")?;
+                                let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                                Ok(ids)
+                            }) {
+                                Ok(ids) => {
+                                    for id in ids { eng.wake_box_actor(&id); }
+                                    recover_queue = false;
+                                }
+                                Err(e) => tracing::error!("Could not recover queued executions: {e}"),
+                            }
+                        }
                         let _ = eng.deliver_pending_outbox().await;
+                        if let Err(e) = eng.sweep_waiting_inputs().await {
+                            tracing::error!("Could not reevaluate waiting inputs: {e}");
+                        }
                     }
                 }
             }
@@ -249,6 +285,14 @@ impl Engine {
 
     /// Accept a manual (or public form) run durably and wake the box's coordinator actor.
     pub async fn run_box(self: &Arc<Self>, req: RunRequest) -> CoreResult<RunAccepted> {
+        self.run_box_with_form_link(req, None).await
+    }
+
+    pub async fn run_box_with_form_link(
+        self: &Arc<Self>,
+        req: RunRequest,
+        token_hash: Option<String>,
+    ) -> CoreResult<RunAccepted> {
         let t0 = Instant::now();
         if self.shutting_down.load(Ordering::Relaxed) {
             return Err(CoreError::Conflict("server is shutting down".into()));
@@ -269,6 +313,12 @@ impl Engine {
             .write(move |conn| {
                 let b = queries::get_box(conn, &req_clone.box_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("box '{}'", req_clone.box_id)))?;
+                if let Some(hash) = token_hash {
+                    consume_form_link(conn,&hash,&b.id)?;
+                    if !queries::incoming_data_edges(conn,&b.id)?.is_empty() {
+                        return Err(CoreError::Conflict("form now requires review".into()));
+                    }
+                }
                 if !b.enabled {
                     return Err(CoreError::Validation(format!(
                         "box '{}' is disabled",
@@ -729,6 +779,17 @@ impl Engine {
         form_payload: serde_json::Value,
         actor_user_id: Option<String>,
     ) -> CoreResult<()> {
+        self.submit_hitl_with_form_link(execution_id, form_payload, actor_user_id, None)
+            .await
+    }
+
+    pub async fn submit_hitl_with_form_link(
+        self: &Arc<Self>,
+        execution_id: &str,
+        form_payload: serde_json::Value,
+        actor_user_id: Option<String>,
+        token_hash: Option<String>,
+    ) -> CoreResult<()> {
         if self.is_restored_paused()? {
             return Err(CoreError::RestoredPaused);
         }
@@ -739,6 +800,9 @@ impl Engine {
             .write(move |conn| {
                 let ex = queries::get_execution(conn, &eid)?
                     .ok_or_else(|| CoreError::NotFound(format!("execution '{eid}'")))?;
+                if let Some(hash) = token_hash {
+                    consume_form_link(conn, &hash, &ex.box_id)?;
+                }
                 if ex.state != ExecutionState::WaitingHuman {
                     return Err(CoreError::Conflict(format!(
                         "execution '{}' is in state '{}', expected 'waiting_human'",
@@ -776,25 +840,26 @@ impl Engine {
 
     /// Wake or lazily spawn the supervised coordinator actor for a box.
     pub fn wake_box_actor(self: &Arc<Self>, box_id: &str) {
-        if let Some(handle) = self.actors.get(box_id) {
-            handle.notify.notify_one();
-            return;
-        }
+        use dashmap::mapref::entry::Entry;
+        let slot = match self.actors.entry(box_id.to_string()) {
+            Entry::Occupied(handle) => {
+                handle.get().notify.notify_one();
+                return;
+            }
+            Entry::Vacant(slot) => slot,
+        };
         let notify = Arc::new(Notify::new());
         let active_cancel = Arc::new(Mutex::new(None));
         let handle = BoxActorHandle {
             notify: notify.clone(),
             active_cancel: active_cancel.clone(),
         };
-        if self.actors.insert(box_id.to_string(), handle).is_none() {
-            let eng = self.clone();
-            let bid = box_id.to_string();
-            tokio::spawn(async move {
-                eng.box_coordinator_loop(bid, notify, active_cancel).await;
-            });
-        } else if let Some(h) = self.actors.get(box_id) {
-            h.notify.notify_one();
-        }
+        drop(slot.insert(handle));
+        let eng = self.clone();
+        let bid = box_id.to_string();
+        tokio::spawn(async move {
+            eng.box_coordinator_loop(bid, notify, active_cancel).await;
+        });
     }
 
     async fn box_coordinator_loop(
@@ -813,7 +878,7 @@ impl Engine {
                 .read(|conn| {
                     let row = conn
                         .query_row(
-                            "SELECT id FROM executions WHERE box_id = ?1 AND state = 'queued' ORDER BY queued_at ASC, id ASC LIMIT 1",
+                            "SELECT id FROM executions WHERE box_id = ?1 AND state = 'queued' ORDER BY queued_at ASC, rowid ASC LIMIT 1",
                             params![box_id],
                             |r| r.get::<_, String>(0),
                         )
@@ -917,12 +982,11 @@ impl Engine {
             }
         }
 
-        // Acquire resource-class semaphore
-        let _permit = match app.resource_class() {
-            ResourceClass::Io => Some(self.io_sem.clone().acquire_owned().await.ok()),
-            ResourceClass::Ai => Some(self.ai_sem.clone().acquire_owned().await.ok()),
-            ResourceClass::Cpu => Some(self.cpu_sem.clone().acquire_owned().await.ok()),
-            ResourceClass::Fs => Some(self.fs_sem.clone().acquire_owned().await.ok()),
+        let resources = match app.resource_class() {
+            ResourceClass::Io => Some(&self.io_sem),
+            ResourceClass::Ai => Some(&self.ai_sem),
+            ResourceClass::Cpu => Some(&self.cpu_sem),
+            ResourceClass::Fs => Some(&self.fs_sem),
             ResourceClass::Signal => None,
         };
 
@@ -940,6 +1004,10 @@ impl Engine {
         let max_attempts: i64 = 3;
 
         loop {
+            let permit = match resources {
+                Some(pool) => pool.acquire().await.ok(),
+                None => None,
+            };
             attempt_no += 1;
             let attempt_id = new_ulid();
             let boot_id = self.boot_id.clone();
@@ -1104,25 +1172,38 @@ impl Engine {
                 )
                 .await;
             let duration_us = t_start.elapsed().as_micros() as i64;
+            // Neither disk barriers nor retry backoff should monopolize app slots.
+            drop(permit);
 
-            hb_task.abort();
             let _ = stream_task.await;
             *active_cancel.lock() = None;
             self.metrics.active_workers.fetch_sub(1, Ordering::Relaxed);
 
             match exec_res {
-                Ok((staging, output)) => {
+                Ok((staging, mut output)) => {
                     let generation_id = new_ulid();
-                    let promoted = self.fs_store.promote_staging(
-                        staging,
-                        &exec.project_id,
-                        &exec.box_id,
-                        &exec.id,
-                        &attempt_id,
-                        &generation_id,
-                        fence,
-                        output.staged_files.clone(),
-                    );
+                    let store = self.fs_store.clone();
+                    let pid = exec.project_id.clone();
+                    let bid = exec.box_id.clone();
+                    let eid = exec.id.clone();
+                    let aid = attempt_id.clone();
+                    let gid = generation_id.clone();
+                    let files = std::mem::take(&mut output.staged_files);
+                    // Keep the lease alive while queued for the blocking filesystem pool.
+                    let fs_slot = self.fs_sem.clone().acquire_owned().await.ok();
+                    let promoted = tokio::task::spawn_blocking(move || {
+                        let _slot = fs_slot;
+                        let dir = staging.dir().to_owned();
+                        let result = store
+                            .promote_staging(staging, &pid, &bid, &eid, &aid, &gid, fence, files);
+                        if result.is_err() {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        result
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(CoreError::Internal(err.to_string())));
+                    hb_task.abort();
                     match promoted {
                         Ok(prom) => {
                             let total_bytes: i64 =
@@ -1141,6 +1222,7 @@ impl Engine {
                             let prom_sha = prom.manifest_sha256.clone();
                             let prom_files = prom.files.clone();
                             let gid = generation_id.clone();
+                            let is_timer = box_node.app_id == "timer";
 
                             let commit_res = self
                                 .db
@@ -1159,6 +1241,20 @@ impl Engine {
                                     }
 
                                     let now = now_ms();
+                                    // Admission reserves the instant via the trigger dedupe key.
+                                    // Only a fenced commit may mark it fired. Manual runs and
+                                    // pre-upgrade jobs without a schedule version are excluded.
+                                    if is_timer {
+                                        conn.execute(
+                                            "INSERT INTO timer_ticks (box_id,schedule_version,scheduled_at_ms,actual_at_ms,missed_count,disposition)
+                                             SELECT t.box_id,json_extract(t.payload_json,'$.schedule_version'),
+                                               json_extract(t.payload_json,'$.scheduled_at_ms'),t.created_at,
+                                               json_extract(t.payload_json,'$.missed_count'),'fired'
+                                             FROM executions e JOIN triggers t ON e.trigger_id=t.id
+                                             WHERE e.id=?1 AND t.cause='timer' AND t.dedupe_key LIKE 'timer:%'",
+                                            [&eid],
+                                        )?;
+                                    }
                                     let next_seq: i64 = conn.query_row(
                                         "SELECT COALESCE(MAX(gen_seq), 0) + 1 FROM generations WHERE box_id = ?1",
                                         params![bid],
@@ -1290,6 +1386,7 @@ impl Engine {
 
                             match commit_res {
                                 Ok((gen_seq, out_edges, draft_rels, ev_seq)) => {
+                                    crate::crash_point("committed");
                                     for rel in draft_rels {
                                         self.fs_store.remove_draft_file(&rel);
                                     }
@@ -1343,6 +1440,7 @@ impl Engine {
                                         },
                                     });
 
+                                    let has_successors = !out_edges.is_empty();
                                     for (edge_id, ekind) in out_edges {
                                         let _ = self.events_tx.send(EngineEvent::EdgePulse {
                                             project_id: exec.project_id.clone(),
@@ -1352,9 +1450,9 @@ impl Engine {
                                         });
                                     }
 
-                                    // Immediately deliver outbox & reevaluate waiting_inputs (< 500 µs!)
-                                    let _ = self.deliver_pending_outbox().await;
-                                    let _ = self.reevaluate_waiting_inputs(&exec.box_id).await;
+                                    if has_successors {
+                                        let _ = self.deliver_pending_outbox().await;
+                                    }
                                 }
                                 Err(CoreError::Fenced(msg)) => {
                                     tracing::warn!("Attempt fenced out on commit: {msg}");
@@ -1363,6 +1461,17 @@ impl Engine {
                                 Err(e) => {
                                     tracing::error!("Generation commit DB error: {e}");
                                     let _ = self.fs_store.remove_generation_dir(&prom.rel_path);
+                                    self.record_attempt_failure(
+                                        &exec,
+                                        &box_node,
+                                        &attempt_id,
+                                        fence,
+                                        duration_us,
+                                        "generation_commit_error",
+                                        &e.to_string(),
+                                        true,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1384,6 +1493,7 @@ impl Engine {
                     return;
                 }
                 Err((staging_opt, app_err)) => {
+                    hb_task.abort();
                     if let Some(st) = staging_opt {
                         st.cleanup();
                     }
@@ -1759,7 +1869,7 @@ impl Engine {
                 "SELECT id, project_id, source_event_id, source_box_id, source_generation_id,
                         edge_id, dest_box_id, dedupe_key, state, attempts, next_attempt_at, created_at
                  FROM outbox WHERE state = 'pending' AND next_attempt_at <= ?1
-                 ORDER BY created_at ASC LIMIT 128",
+                 ORDER BY created_at ASC, rowid ASC LIMIT 128",
             )?;
             let rows = stmt.query_map(params![now_ms()], |r| {
                 Ok(OutboxEntry {
@@ -1787,11 +1897,15 @@ impl Engine {
         let mut woken_boxes = Vec::new();
         let mut delivered_count = 0;
 
-        for ob in pending {
-            let ob_clone = ob.clone();
-            let res: CoreResult<Option<String>> = self
-                .db
-                .write(move |conn| {
+        // Submit a bounded page in order before awaiting individual replies.
+        // Each destination still has its own writer savepoint on failure.
+        let wait_ms = self.config.wait_deadline_ms.min(i64::MAX as u64) as i64;
+        let deliveries = pending.into_iter().map(|ob_clone| {
+            self.db.write(move |conn| {
+                    // A simultaneous sweeper may have processed this snapshot.
+                    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='pending')",params![ob_clone.id],|r| r.get::<_,bool>(0))? {
+                        return Ok(None);
+                    }
                     // Check edge & destination box still enabled and not deleted
                     let edge = queries::get_edge(conn, &ob_clone.edge_id)?;
                     let dst = queries::get_box(conn, &ob_clone.dest_box_id)?;
@@ -1826,74 +1940,25 @@ impl Engine {
                         return Ok(None);
                     }
 
-                    // Fan-in coalesce mode: supersede unstarted pending executions for this box
                     let now = now_ms();
-                    if dst.fan_in_policy == FanInPolicy::Coalesce {
-                        conn.execute(
-                            "UPDATE executions SET state = 'cancelled', finished_at = ?1, error_code = 'coalesced'
-                             WHERE box_id = ?2 AND state IN ('queued', 'waiting_inputs')",
-                            params![now, dst.id],
-                        )?;
-                        conn.execute(
-                            "DELETE FROM file_pins WHERE holder_kind = 'execution' AND holder_id IN (
-                                SELECT id FROM executions WHERE box_id = ?1 AND error_code = 'coalesced'
-                             )",
-                            params![dst.id],
-                        )?;
-                    }
-
-                    // Capture inputs: triggering data edge uses exact event generation; other data edges use current committed generation
                     let in_edges = queries::incoming_data_edges(conn, &dst.id)?;
-                    let mut pinned_inputs: Vec<(String, String, String, String, String, i64)> =
-                        Vec::new();
-                    let mut missing = false;
-                    let mut ord: i64 = 0;
-
-                    for ie in &in_edges {
-                        let gen_id_opt = if ie.id == edge.id && edge.kind == EdgeKind::Data {
-                            Some(ob_clone.source_generation_id.clone())
-                        } else {
-                            queries::get_box(conn, &ie.source_box_id)?
-                                .and_then(|sb| sb.current_generation_id)
-                        };
-                        let Some(gid) = gen_id_opt else {
-                            missing = true;
-                            continue;
-                        };
-                        let g = queries::get_generation(conn, &gid)?;
-                        if g.as_ref().map(|x| x.lifecycle.as_str()) != Some("committed") {
-                            missing = true;
-                            continue;
-                        }
-                        let files = queries::list_generation_files(conn, &gid)?;
-                        for f in files {
-                            if dag::file_matches_edge_filter(
-                                &f,
-                                ie.filename_filter.as_deref(),
-                                ie.media_type_filter.as_deref(),
-                            ) {
-                                pinned_inputs.push((
-                                    ie.id.clone(),
-                                    ie.alias.clone(),
-                                    ie.dest_port.clone(),
-                                    gid.clone(),
-                                    f.id.clone(),
-                                    ord,
-                                ));
-                                ord += 1;
-                            }
-                        }
-                    }
+                    // Make older FIFO work runnable before exposing the new trigger.
+                    let earlier_ready = if dst.fan_in_policy == FanInPolicy::Coalesce {
+                        fan_in::coalesce(conn,&dst.id,now)?;
+                        false
+                    } else {
+                        fan_in::reconsider(conn,&dst.id,&in_edges,now)?
+                    };
 
                     let trigger_id = new_ulid();
                     let exec_id = new_ulid();
                     let trace_id = new_ulid();
-                    let exec_state = if missing { "waiting_inputs" } else { "queued" };
-                    let wait_deadline = if missing { Some(now + 3_600_000) } else { None };
 
                     conn.execute(
-                        "INSERT INTO triggers (id, project_id, box_id, cause, source_event_id, edge_id, source_generation_id, dedupe_key, trace_id, state, wait_deadline_at, created_at)
-                         VALUES (?1, ?2, ?3, 'upstream', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        "INSERT INTO triggers (id, project_id, box_id, cause, source_event_id, edge_id, source_generation_id, dedupe_key, trace_id, state, wait_deadline_at, created_at,payload_json)
+                         VALUES (?1, ?2, ?3, 'upstream', ?4, ?5, ?6, ?7, ?8, 'queued', NULL, ?9,
+                           CASE WHEN ?10 THEN (SELECT t.payload_json FROM generations g JOIN executions e ON e.id=g.execution_id
+                             JOIN triggers t ON t.id=e.trigger_id WHERE g.id=?6 AND t.cause='timer') END)",
                         params![
                             trigger_id,
                             dst.project_id,
@@ -1903,51 +1968,35 @@ impl Engine {
                             ob_clone.source_generation_id,
                             ob_clone.dedupe_key,
                             trace_id,
-                            exec_state,
-                            wait_deadline,
-                            now
+                            now,
+                            edge.kind == EdgeKind::Trigger
                         ],
                     )?;
 
                     conn.execute(
                         "INSERT INTO executions (id, project_id, box_id, trigger_id, config_version_id, state, trace_id, queued_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)",
                         params![
                             exec_id,
                             dst.project_id,
                             dst.id,
                             trigger_id,
                             dst.current_config_id,
-                            exec_state,
                             trace_id,
                             now
                         ],
                     )?;
 
-                    // Pin triggering generation even when waiting_inputs so it can't be GC'd while waiting
-                    let mut pinned_gens = std::collections::HashSet::new();
-                    if edge.kind == EdgeKind::Data {
-                        pinned_gens.insert(ob_clone.source_generation_id.clone());
-                        conn.execute(
-                            "INSERT OR IGNORE INTO file_pins (generation_id, holder_kind, holder_id, created_at)
-                             VALUES (?1, 'execution', ?2, ?3)",
-                            params![ob_clone.source_generation_id, exec_id, now],
-                        )?;
-                    }
-                    if !missing {
-                        for (eid, ealias, palias, gid, fid, o) in &pinned_inputs {
+                    let ready = fan_in::capture(conn,&in_edges,&exec_id,Some(&edge.id),Some(&ob_clone.source_generation_id),now)?;
+                    if !ready {
+                        conn.execute("UPDATE executions SET state='waiting_inputs' WHERE id=?1",[&exec_id])?;
+                        conn.execute("UPDATE triggers SET state='waiting_inputs',wait_deadline_at=?1 WHERE id=?2",params![now.saturating_add(wait_ms),trigger_id])?;
+                        if edge.kind == EdgeKind::Data {
                             conn.execute(
-                                "INSERT INTO execution_inputs (execution_id, edge_id, edge_alias, port_alias, source_generation_id, file_id, ordinal)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                                params![exec_id, eid, ealias, palias, gid, fid, o],
+                                "INSERT OR IGNORE INTO file_pins (generation_id, holder_kind, holder_id, created_at)
+                                 VALUES (?1, 'execution', ?2, ?3)",
+                                params![ob_clone.source_generation_id, exec_id, now],
                             )?;
-                            if pinned_gens.insert(gid.clone()) {
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO file_pins (generation_id, holder_kind, holder_id, created_at)
-                                     VALUES (?1, 'execution', ?2, ?3)",
-                                    params![gid, exec_id, now],
-                                )?;
-                            }
                         }
                     }
 
@@ -1956,15 +2005,19 @@ impl Engine {
                         params![ob_clone.id],
                     )?;
 
-                    Ok(if missing { None } else { Some(dst.id) })
+                    Ok((ready || earlier_ready).then_some(dst.id))
                 })
-                .await;
-
-            if let Ok(maybe_wake) = res {
-                delivered_count += 1;
-                if let Some(bid) = maybe_wake {
-                    woken_boxes.push(bid);
+        });
+        for res in futures::future::join_all(deliveries).await {
+            match res {
+                Ok(maybe_wake) => {
+                    delivered_count += 1;
+                    if let Some(bid) = maybe_wake {
+                        crate::crash_point("delivered");
+                        woken_boxes.push(bid);
+                    }
                 }
+                Err(e) => tracing::error!("Outbox delivery failed, pending retry: {e}"),
             }
         }
 
@@ -1975,115 +2028,28 @@ impl Engine {
         Ok(delivered_count)
     }
 
-    /// Reevaluate any downstream `waiting_inputs` executions after `source_box_id` commits.
-    pub async fn reevaluate_waiting_inputs(
-        self: &Arc<Self>,
-        source_box_id: &str,
-    ) -> CoreResult<()> {
-        let src_id = source_box_id.to_string();
-        let woken: Vec<String> = self
-            .db
-            .write(move |conn| {
-                let out_edges = queries::outgoing_enabled_edges(conn, &src_id)?;
-                let mut ready_boxes = Vec::new();
-                let now = now_ms();
-
-                for oe in out_edges {
-                    let mut stmt = conn.prepare(
-                        "SELECT e.id, t.edge_id, t.source_generation_id, t.wait_deadline_at
-                         FROM executions e
-                         JOIN triggers t ON t.id = e.trigger_id
-                         WHERE e.box_id = ?1 AND e.state = 'waiting_inputs'
-                         ORDER BY e.queued_at ASC",
-                    )?;
-                    let waiting: Vec<(String, Option<String>, Option<String>, Option<i64>)> = stmt
-                        .query_map(params![oe.dest_box_id], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    if waiting.is_empty() {
-                        continue;
-                    }
-                    let in_edges = queries::incoming_data_edges(conn, &oe.dest_box_id)?;
-
-                    for (eid, trig_edge_id, trig_gen_id, deadline) in waiting {
-                        if let Some(dl) = deadline {
-                            if now > dl {
-                                conn.execute(
-                                    "UPDATE executions SET state = 'expired', finished_at = ?1, error_code = 'wait_deadline_expired' WHERE id = ?2",
-                                    params![now, eid],
-                                )?;
-                                conn.execute(
-                                    "DELETE FROM file_pins WHERE holder_kind = 'execution' AND holder_id = ?1",
-                                    params![eid],
-                                )?;
-                                continue;
-                            }
-                        }
-
-                        let mut pinned_inputs = Vec::new();
-                        let mut missing = false;
-                        let mut ord: i64 = 0;
-
-                        for ie in &in_edges {
-                            let gid_opt = if trig_edge_id.as_deref() == Some(ie.id.as_str()) {
-                                trig_gen_id.clone()
-                            } else {
-                                queries::get_box(conn, &ie.source_box_id)?
-                                    .and_then(|sb| sb.current_generation_id)
-                            };
-                            let Some(gid) = gid_opt else {
-                                missing = true;
-                                break;
-                            };
-                            let files = queries::list_generation_files(conn, &gid)?;
-                            for f in files {
-                                if dag::file_matches_edge_filter(
-                                    &f,
-                                    ie.filename_filter.as_deref(),
-                                    ie.media_type_filter.as_deref(),
-                                ) {
-                                    pinned_inputs.push((
-                                        ie.id.clone(),
-                                        ie.alias.clone(),
-                                        ie.dest_port.clone(),
-                                        gid.clone(),
-                                        f.id.clone(),
-                                        ord,
-                                    ));
-                                    ord += 1;
-                                }
-                            }
-                        }
-
-                        if !missing {
-                            for (edge_id, ealias, palias, gid, fid, o) in &pinned_inputs {
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO execution_inputs (execution_id, edge_id, edge_alias, port_alias, source_generation_id, file_id, ordinal)
-                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                                    params![eid, edge_id, ealias, palias, gid, fid, o],
-                                )?;
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO file_pins (generation_id, holder_kind, holder_id, created_at)
-                                     VALUES (?1, 'execution', ?2, ?3)",
-                                    params![gid, eid, now],
-                                )?;
-                            }
-                            conn.execute(
-                                "UPDATE executions SET state = 'queued' WHERE id = ?1",
-                                params![eid],
-                            )?;
-                            ready_boxes.push(oe.dest_box_id.clone());
-                        }
-                    }
-                }
-                Ok(ready_boxes)
-            })
-            .await?;
-
-        for bid in woken {
-            self.wake_box_actor(&bid);
+    /// Deadlines must fire even when no upstream ever commits again.
+    async fn sweep_waiting_inputs(self: &Arc<Self>) -> CoreResult<()> {
+        let boxes = self.db.read(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT box_id FROM executions WHERE state='waiting_inputs'")?;
+            let ids = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ids)
+        })?;
+        for bid in boxes {
+            let id = bid.clone();
+            let ready = self
+                .db
+                .write(move |conn| {
+                    let edges = queries::incoming_data_edges(conn, &id)?;
+                    fan_in::reconsider(conn, &id, &edges, now_ms())
+                })
+                .await?;
+            if ready {
+                self.wake_box_actor(&bid);
+            }
         }
         Ok(())
     }
@@ -2114,46 +2080,58 @@ impl Engine {
                     ts.next_due_ms,
                     now,
                     ts.misfire_policy,
-                    ts.max_replay,
+                    ts.max_replay.clamp(1, 100),
                 );
                 let ts_clone = ts.clone();
                 let fire_list = plan.fire_instants.clone();
                 let new_next = plan.new_next_due_ms;
+                let global_cap = self.config.global_trigger_watermark as i64;
+                let box_cap = self.config.per_box_queue_cap as i64;
 
                 let fired: CoreResult<Vec<(String, String, i64)>> = self
                     .db
                     .write(move |conn| {
-                        conn.execute(
-                            "UPDATE timer_schedules SET next_due_ms = ?1 WHERE box_id = ?2 AND schedule_version = ?3",
-                            params![new_next, ts_clone.box_id, ts_clone.schedule_version],
+                        let (global, local):(i64,i64) = conn.query_row(
+                            "SELECT count(*),count(*) FILTER (WHERE box_id=?1) FROM executions WHERE state IN ('queued','running')",
+                            [&ts_clone.box_id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                        let capacity=(global_cap-global).min(box_cap-local).max(0) as usize;
+                        // Keep the first unadmitted replay instant due under backpressure.
+                        let cursor=fire_list.get(capacity).map_or(new_next,|tick|tick.0);
+                        if !fire_list.is_empty() && capacity == 0 {
+                            return Ok(Vec::new());
+                        }
+                        let changed=conn.execute(
+                            "UPDATE timer_schedules SET next_due_ms = ?1 WHERE box_id = ?2 AND schedule_version = ?3
+                             AND next_due_ms=?4 AND enabled=1 AND EXISTS (
+                               SELECT 1 FROM boxes b JOIN projects p ON p.id=b.project_id
+                               WHERE b.id=?2 AND b.enabled=1 AND b.deleted_at IS NULL AND p.archived_at IS NULL)",
+                            params![cursor, ts_clone.box_id, ts_clone.schedule_version,ts_clone.next_due_ms],
                         )?;
+                        if changed == 0 {return Ok(Vec::new());}
                         let Some(b) = queries::get_box(conn, &ts_clone.box_id)? else {
                             return Ok(Vec::new());
                         };
                         let mut emitted = Vec::new();
-                        for (sched_ms, missed) in fire_list {
-                            let inserted = conn.execute(
-                                "INSERT OR IGNORE INTO timer_ticks (box_id, schedule_version, scheduled_at_ms, actual_at_ms, missed_count, disposition)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, 'fired')",
-                                params![ts_clone.box_id, ts_clone.schedule_version, sched_ms, now, missed],
-                            )?;
-                            if inserted == 0 {
-                                continue; // Deduplicated tick
-                            }
+                        for (sched_ms, missed) in fire_list.into_iter().take(capacity) {
+                            let dedupe=format!("timer:{}:{}:{sched_ms}",b.id,ts_clone.schedule_version);
                             let trigger_id = new_ulid();
                             let exec_id = new_ulid();
                             let trace_id = new_ulid();
                             let payload = serde_json::json!({
+                                "schedule_version": ts_clone.schedule_version,
                                 "scheduled_at_ms": sched_ms,
                                 "actual_at_ms": now,
                                 "lateness_ms": (now - sched_ms).max(0),
                                 "missed_count": missed,
                             });
-                            conn.execute(
-                                "INSERT INTO triggers (id, project_id, box_id, cause, trace_id, payload_json, state, created_at)
-                                 VALUES (?1, ?2, ?3, 'timer', ?4, ?5, 'accepted', ?6)",
-                                params![trigger_id, b.project_id, b.id, trace_id, payload.to_string(), now],
+                            let inserted=conn.execute(
+                                "INSERT INTO triggers (id, project_id, box_id, cause, trace_id, payload_json, state, created_at,dedupe_key)
+                                 SELECT ?1, ?2, ?3, 'timer', ?4, ?5, 'accepted', ?6,?7
+                                 WHERE NOT EXISTS (SELECT 1 FROM timer_ticks WHERE box_id=?3 AND schedule_version=?8 AND scheduled_at_ms=?9)
+                                 ON CONFLICT(dedupe_key) DO NOTHING",
+                                params![trigger_id, b.project_id, b.id, trace_id, payload.to_string(), now,dedupe,ts_clone.schedule_version,sched_ms],
                             )?;
+                            if inserted == 0 {continue;}
                             conn.execute(
                                 "INSERT INTO executions (id, project_id, box_id, trigger_id, config_version_id, state, trace_id, queued_at)
                                  VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)",
@@ -2165,10 +2143,10 @@ impl Engine {
                     })
                     .await;
 
-                if let Ok(list) = fired {
-                    for (_, bid, _) in list {
-                        self.wake_box_actor(&bid);
-                    }
+                match fired {
+                    Ok(list) if !list.is_empty() => self.wake_box_actor(&ts.box_id),
+                    Ok(_) => (),
+                    Err(e) => tracing::error!("timer admission failed: {e}"),
                 }
             }
 

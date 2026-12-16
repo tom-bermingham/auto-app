@@ -854,22 +854,29 @@ pub async fn run_box_multipart(
     multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     user.require_scope("runs:trigger")?;
-    let payload = parse_form_multipart(&state, &box_id, multipart).await?;
-    let accepted = state
-        .engine
-        .run_box(RunRequest {
-            box_id,
-            actor_user_id: Some(user.user_id),
-            idempotency_key: headers
-                .get("idempotency-key")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from),
-            expected_config_rev: None,
-            cause: TriggerCause::FormSubmit,
-            form_payload: Some(payload),
-        })
-        .await?;
-    Ok((StatusCode::ACCEPTED, Json(json!(accepted))))
+    let (payload, mut drafts) = parse_form_multipart(&state, &box_id, multipart).await?;
+    tokio::spawn(async move {
+        let accepted = state
+            .engine
+            .run_box(RunRequest {
+                box_id,
+                actor_user_id: Some(user.user_id),
+                idempotency_key: headers
+                    .get("idempotency-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from),
+                expected_config_rev: None,
+                cause: TriggerCause::FormSubmit,
+                form_payload: Some(payload),
+            })
+            .await?;
+        if !accepted.deduplicated {
+            drafts.accept();
+        }
+        Ok((StatusCode::ACCEPTED, Json(json!(accepted))))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 pub async fn submit_hitl_json(
@@ -894,12 +901,17 @@ pub async fn submit_hitl_multipart(
     multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("runs:trigger")?;
-    let payload = parse_form_multipart(&state, &box_id, multipart).await?;
-    state
-        .engine
-        .submit_hitl_execution(&run_id, payload, Some(user.user_id))
-        .await?;
-    Ok(Json(json!({ "ok": true, "execution_id": run_id })))
+    let (payload, mut drafts) = parse_form_multipart(&state, &box_id, multipart).await?;
+    tokio::spawn(async move {
+        state
+            .engine
+            .submit_hitl_execution(&run_id, payload, Some(user.user_id))
+            .await?;
+        drafts.accept();
+        Ok(Json(json!({ "ok": true, "execution_id": run_id })))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 pub async fn retry_exact_run(

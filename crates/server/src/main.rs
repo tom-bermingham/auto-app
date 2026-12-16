@@ -1030,6 +1030,10 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             let address = listener.local_addr()?;
+            let mut cfg = cfg;
+            if bind.to_string().ends_with(":0") && cfg.public_url == format!("http://{bind}") {
+                cfg.public_url = format!("http://{address}");
+            }
             let is_loopback = address.ip().is_loopback();
             if no_auth_local && address.ip() != std::net::Ipv4Addr::LOCALHOST {
                 anyhow::bail!(

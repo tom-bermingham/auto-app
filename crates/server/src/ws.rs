@@ -147,6 +147,18 @@ impl ProjectRoom {
         }
     }
 
+    fn move_cursor(&self, cursor: PeerCursorWire) {
+        let mut peers = self.peers.write();
+        let Some(peer) = peers.get_mut(&cursor.peer_id) else {
+            return;
+        };
+        peer.tool_state = cursor.tool_state;
+        peer.world_x = cursor.world_x;
+        peer.world_y = cursor.world_y;
+        drop(peers);
+        self.broadcast_binary(encode_peer_cursors(&[cursor]), Some(cursor.peer_id));
+    }
+
     fn snapshot(&self, state: &AppState) -> CoreResult<GraphSnapshot> {
         let mut snap = state.db.read(|conn| {
             let txn = conn.unchecked_transaction()?;
@@ -231,7 +243,7 @@ impl ProjectRoom {
                     NodeStateWire {
                         box_slot: snap.box_slots[&b.id],
                         state: s.state,
-                        app_flags: 0,
+                        app_flags: s.app_flags,
                         progress: s.progress,
                         gen_seq: s.gen_seq,
                         file_count: s.file_count,
@@ -245,6 +257,7 @@ impl ProjectRoom {
         peers.insert(peer_id, peer);
         drop(peers);
         self.broadcast_roster();
+        self.broadcast_cursors();
         Ok(peer_id)
     }
 }
@@ -435,16 +448,6 @@ impl WsHub {
         });
         let hub = self.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(34));
-            loop {
-                tick.tick().await;
-                for room in hub.rooms.iter() {
-                    room.broadcast_cursors();
-                }
-            }
-        });
-        let hub = self.clone();
-        tokio::spawn(async move {
             let m = &state.engine.metrics;
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             let mut last = Instant::now();
@@ -603,6 +606,11 @@ async fn handle_ws_connection(
         }
     });
     let mut history = History::default();
+    // Forward the leading sample immediately, then coalesce bursts per sender.
+    // No polling idle rooms, and the final pointer position is never discarded.
+    let cursor_period = Duration::from_nanos(1_000_000_000 / 30);
+    let mut next_cursor = tokio::time::Instant::now();
+    let mut pending_cursor = None;
     let mut verify = tokio::time::interval(Duration::from_secs(15));
     verify.tick().await;
     let reauthenticate = || async {
@@ -622,6 +630,11 @@ async fn handle_ws_connection(
         let msg = tokio::select! {
             _=disconnect.cancelled()=>break,
             _=&mut writer=>break,
+            _=tokio::time::sleep_until(next_cursor), if pending_cursor.is_some()=>{
+                room.move_cursor(pending_cursor.take().unwrap());
+                next_cursor=tokio::time::Instant::now()+cursor_period;
+                continue;
+            }
             _=verify.tick()=>{if reauthenticate().await.is_none(){break;}continue;}
             next=stream.next()=>match next {Some(Ok(msg))=>msg,_=>break},
         };
@@ -644,10 +657,19 @@ async fn handle_ws_connection(
                 let x = f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
                 let y = f32::from_le_bytes(bytes[i + 4..].try_into().unwrap());
                 if x.is_finite() && y.is_finite() {
-                    if let Some(p) = room.peers.write().get_mut(&peer_id) {
-                        p.tool_state = bytes[offset];
-                        p.world_x = x;
-                        p.world_y = y;
+                    let cursor = PeerCursorWire {
+                        peer_id,
+                        tool_state: bytes[offset],
+                        world_x: x,
+                        world_y: y,
+                    };
+                    let now = tokio::time::Instant::now();
+                    if now >= next_cursor {
+                        pending_cursor = None;
+                        room.move_cursor(cursor);
+                        next_cursor = now + cursor_period;
+                    } else {
+                        pending_cursor = Some(cursor);
                     }
                 }
             }
@@ -661,6 +683,14 @@ async fn handle_ws_connection(
                     1
                 };
                 if bytes.len() != start + 2 + 12 * bytes[start + 1] as usize {
+                    continue;
+                }
+                if bytes[start] > 2
+                    || bytes[start + 2..].chunks_exact(12).any(|item| {
+                        !f32::from_le_bytes(item[4..8].try_into().unwrap()).is_finite()
+                            || !f32::from_le_bytes(item[8..12].try_into().unwrap()).is_finite()
+                    })
+                {
                     continue;
                 }
                 room.broadcast_binary(
@@ -1646,6 +1676,15 @@ mod tests {
         let pid = db
             .write(|c| {
                 let u = queries::create_user(c, "operator", "test")?;
+                let other = queries::create_user(c, "collaborator", "test")?;
+                queries::create_session(
+                    c,
+                    &sha256_hex(b"second-session"),
+                    &other.id,
+                    "cookie",
+                    Some("csrf-2"),
+                    None,
+                )?;
                 queries::create_session(
                     c,
                     &sha256_hex(b"test-session"),
@@ -1800,6 +1839,84 @@ mod tests {
                 assert_eq!(db.read(|c| project_box(c, &pid, bid))?.name, name);
             }
         }
+        let mut req = format!("ws://{addr}/ws/projects/{pid}").into_client_request()?;
+        req.headers_mut()
+            .insert(COOKIE, "auto_session=second-session".parse()?);
+        req.headers_mut()
+            .insert(ORIGIN, format!("http://{addr}").parse()?);
+        let (mut second, _) = connect_async(req).await?;
+        receive!(second, ws_s2c::GRAPH_DELTA);
+
+        let mut ids = vec![];
+        for _ in 0..2 {
+            socket
+                .send(cmd(json!({"op":"create_box","app_id":"transform_data"})))
+                .await?;
+            let delta = receive!(second, ws_s2c::GRAPH_DELTA);
+            ids.push(
+                serde_json::from_slice::<Value>(&delta[20..])?["box"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            assert_eq!(receive!(ws_s2c::CMD_ACK)[8], 0);
+        }
+        macro_rules! concurrent {
+            ($left:expr,$right:expr,$expected:expr) => {{
+                tokio::try_join!(socket.send(cmd($left)), second.send(cmd($right)))?;
+                let mut replies = [
+                    receive!(ws_s2c::CMD_ACK)[8],
+                    receive!(second, ws_s2c::CMD_ACK)[8],
+                ];
+                replies.sort();
+                assert_eq!(replies, $expected);
+            }};
+        }
+        let change = |idx: usize, rev: i64, expr: &str| json!({"op":"update_config","box_id":ids[idx],"expected_config_rev":rev,"config":{"mode":"collection","expression":expr}});
+        concurrent!(change(0, 1, "."), change(1, 1, ".a"), [0, 0]);
+        concurrent!(change(0, 2, ".b"), change(0, 2, ".c"), [0, 1]);
+        assert_eq!(db.read(|c| project_box(c, &pid, &ids[0]))?.config_rev, 3);
+        let edge = |a: usize, b: usize, kind: &str| json!({"op":"create_edge","source_box_id":ids[a],"dest_box_id":ids[b],"source_port":"out","dest_port":"in","kind":kind});
+        concurrent!(edge(0, 1, "data"), edge(1, 0, "trigger"), [0, 2]);
+        assert_eq!(db.read(|c| queries::list_edges(c, &pid))?.len(), 1);
+
+        let before = db
+            .read(|c| queries::get_project(c, &pid))?
+            .unwrap()
+            .graph_rev;
+        for x in [10.0f32, 11., 12.] {
+            let mut cursor = vec![ws_c2s::CURSOR_MOVE, 0, 0, 0, 1, 0];
+            cursor.extend(x.to_le_bytes());
+            cursor.extend(44f32.to_le_bytes());
+            socket.send(ClientMessage::Binary(cursor)).await?;
+        }
+        loop {
+            let frame = receive!(second, ws_s2c::PEER_CURSORS);
+            if frame[4..].chunks_exact(12).any(|item| {
+                item[2] == 1
+                    && item[4..8] == 12f32.to_le_bytes()
+                    && item[8..] == 44f32.to_le_bytes()
+            }) {
+                break;
+            }
+        }
+        for kind in 0..=2 {
+            let mut frame = vec![ws_c2s::ACTION_PREVIEW, 0, 1, 0, kind, 1];
+            frame.extend(1u32.to_le_bytes());
+            frame.extend(22f32.to_le_bytes());
+            frame.extend(31f32.to_le_bytes());
+            socket.send(ClientMessage::Binary(frame.clone())).await?;
+            assert_eq!(
+                &receive!(second, ws_s2c::PEER_ACTION_PREVIEW)[6..],
+                &frame[4..]
+            );
+        }
+        assert_eq!(
+            db.read(|c| queries::get_project(c, &pid))?
+                .unwrap()
+                .graph_rev,
+            before
+        );
         db.write(|c| queries::revoke_session(c, &sha256_hex(b"test-session")))
             .await?;
         socket
@@ -1814,5 +1931,61 @@ mod tests {
         assert!(db.read(|c| project_box(c, &pid, bid)).is_ok());
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn presence_fanout_in_memory() {
+        // No database or runtime: time the hub handoff, not network scheduling.
+        let room = ProjectRoom::new("presence".into());
+        let mut inboxes = Vec::new();
+        for peer_id in 1..=3 {
+            let (tx, rx) = mpsc::channel(8);
+            room.peers.write().insert(
+                peer_id,
+                PeerConn {
+                    peer_id,
+                    graph_rev: 0,
+                    handle: peer_id.to_string(),
+                    color_idx: 0,
+                    world_x: 0.,
+                    world_y: 0.,
+                    tool_state: 0,
+                    focused_box_id: None,
+                    tx,
+                    disconnect: CancellationToken::new(),
+                },
+            );
+            inboxes.push(rx);
+        }
+        let mut samples = Vec::new();
+        for n in 0..1000 {
+            let start = Instant::now();
+            room.move_cursor(PeerCursorWire {
+                peer_id: 1,
+                tool_state: 1,
+                world_x: n as f32,
+                world_y: 0.,
+            });
+            for kind in [1, 2] {
+                let mut data = [0; 14];
+                data[0] = kind;
+                data[1] = 1;
+                room.broadcast_binary(encode_peer_action_preview(1, &data), Some(1));
+            }
+            samples.push(start.elapsed());
+            assert!(inboxes[0].try_recv().is_err());
+            for rx in &mut inboxes[1..] {
+                assert_eq!(rx.try_recv().unwrap().into_data()[0], ws_s2c::PEER_CURSORS);
+                for kind in [1, 2] {
+                    assert_eq!(rx.try_recv().unwrap().into_data()[6], kind);
+                }
+            }
+        }
+        samples.sort_unstable();
+        assert!(
+            samples[949] < Duration::from_millis(1),
+            "p95: {:?}",
+            samples[949]
+        );
     }
 }

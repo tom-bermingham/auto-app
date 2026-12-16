@@ -1,6 +1,6 @@
 use anyhow::{ensure, Context};
 use auto_apps::build_app_registry;
-use auto_apps::transform::{compile_jaq_filter, eval_jaq_value};
+use auto_apps::transform::{compile_jaq_filter, TransformParser};
 use auto_core::db::{queries, Database};
 use auto_core::engine::{Engine, EngineEvent, RunRequest};
 use auto_core::fs_store::FileStore;
@@ -126,8 +126,12 @@ fn bench_jaq(store: &FileStore) -> anyhow::Result<()> {
         for _ in 0..25 {
             let mut stage = store.create_staging(&auto_core::new_ulid())?;
             let start = Instant::now();
-            let doc = serde_json::from_slice(&std::fs::read(&path)?)?;
-            let out = eval_jaq_value(&filter, doc, start + Duration::from_secs(30), 1)?;
+            let out = TransformParser::default().evaluate(
+                &filter,
+                &mut std::fs::read(&path)?,
+                start + Duration::from_secs(30),
+                1,
+            )?;
             stage.write_bytes("out.json", None, &serde_json::to_vec(&out[0])?)?;
             ring.record(start.elapsed().as_micros() as u64);
             ensure!(
@@ -153,13 +157,9 @@ fn bench_jaq(store: &FileStore) -> anyhow::Result<()> {
     let start = Instant::now();
     let mut output = stage.begin_file("out.jsonl", None)?;
     let mut n = 0;
-    for line in BufReader::new(std::fs::File::open(path)?).lines() {
-        let out = eval_jaq_value(
-            &filter,
-            serde_json::from_str(&line?)?,
-            start + Duration::from_secs(120),
-            1,
-        )?;
+    let mut parser = TransformParser::default();
+    for line in BufReader::new(std::fs::File::open(path)?).split(b'\n') {
+        let out = parser.evaluate(&filter, &mut line?, start + Duration::from_secs(120), 1)?;
         ensure!(
             out.first() == Some(&json!(2 * n)),
             "invalid JSONL output at line {n}"

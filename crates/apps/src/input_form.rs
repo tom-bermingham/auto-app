@@ -137,301 +137,318 @@ impl BoxApp for InputFormApp {
 
     async fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<AppOutput, AppError> {
         self.validate_config(ctx.config)?;
-        let fields = ctx
-            .config
-            .get("fields")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let raw_payload = ctx.trigger.payload.as_ref().unwrap_or(&Value::Null);
+        let normalized = normalize_submission(ctx.config, raw_payload)?;
+        stage_submission(ctx, normalized)
+    }
+}
 
-        let raw_payload = ctx.trigger.payload.clone().unwrap_or_else(|| json!({}));
-        let submitted_values = raw_payload
-            .get("values")
-            .and_then(|v| v.as_object())
-            .or_else(|| raw_payload.as_object())
-            .cloned()
-            .unwrap_or_default();
+/// Validate before accepting multipart submissions and again on execution
+/// against the execution's pinned configuration.
+pub fn normalize_submission(
+    config: &Value,
+    raw_payload: &Value,
+) -> Result<serde_json::Map<String, Value>, AppError> {
+    let fields = config
+        .get("fields")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
 
-        let mut normalized = serde_json::Map::new();
-        let mut staged_files = Vec::new();
-        let mut uploaded_meta = Vec::new();
+    let submitted_values = raw_payload
+        .get("values")
+        .and_then(|v| v.as_object())
+        .or_else(|| raw_payload.as_object())
+        .cloned()
+        .unwrap_or_default();
 
-        // 1. Validate & normalize typed fields
-        for field in &fields {
-            let name = field.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let ftype = field.get("type").and_then(|v| v.as_str()).unwrap_or("text");
-            let required = field
-                .get("required")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let val = submitted_values
-                .get(name)
-                .cloned()
-                .or_else(|| field.get("default").cloned());
-
-            if ftype == "file" {
-                let uploads = raw_payload["uploaded_files"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|u| u["field"].as_str().unwrap_or("file") == name)
-                    .collect::<Vec<_>>();
-                if (required && uploads.is_empty())
-                    || (uploads.len() > 1 && field["multiple"] == false)
-                {
-                    return Err(AppError::Validation(format!(
-                        "Invalid file count for field '{name}'"
-                    )));
-                }
-                if let Some(types) = field["accept_mime"].as_array().filter(|a| !a.is_empty()) {
-                    for upload in uploads {
-                        let mime = upload["media_type"]
-                            .as_str()
-                            .unwrap_or("application/octet-stream");
-                        if !types.iter().filter_map(Value::as_str).any(|t| {
-                            t == mime
-                                || t == "*/*"
-                                || t.strip_suffix("/*").is_some_and(|p| {
-                                    mime.split_once('/').is_some_and(|(prefix, _)| prefix == p)
-                                })
-                        }) {
-                            return Err(AppError::Validation(format!(
-                                "Unsupported file type for '{name}'"
-                            )));
-                        }
-                    }
-                }
-                continue; // Handled below in uploaded files section
-            }
-
-            let is_empty = match &val {
-                None | Some(Value::Null) => true,
-                Some(Value::String(s)) => s.trim().is_empty(),
-                Some(Value::Array(a)) => a.is_empty(),
-                _ => false,
-            };
-
-            if required && is_empty {
-                return Err(AppError::Validation(format!(
-                    "required form field '{}' is missing",
-                    name
-                )));
-            }
-
-            if let Some(v) = val {
-                let coerced = match ftype {
-                    "select" | "multiselect" if !is_empty => {
-                        let choices = field["options"].as_array();
-                        let allowed =
-                            |x: &Value| x.is_string() && choices.is_none_or(|a| a.contains(x));
-                        if !(if ftype == "select" {
-                            allowed(&v)
-                        } else {
-                            v.as_array().is_some_and(|a| a.iter().all(allowed))
-                        }) {
-                            return Err(AppError::Validation(format!(
-                                "Invalid option for '{name}'"
-                            )));
-                        }
-                        v
-                    }
-                    "number" => {
-                        if let Some(n) = v.as_f64() {
-                            json!(n)
-                        } else if let Some(s) = v.as_str() {
-                            if s.trim().is_empty() {
-                                Value::Null
-                            } else {
-                                let n: f64 = s.trim().parse().map_err(|_| {
-                                    AppError::Validation(format!(
-                                        "field '{}' must be a valid number",
-                                        name
-                                    ))
-                                })?;
-                                if !n.is_finite() {
-                                    return Err(AppError::Validation(format!(
-                                        "Invalid number for '{name}'"
-                                    )));
-                                }
-                                json!(n)
-                            }
-                        } else {
-                            return Err(AppError::Validation(format!(
-                                "field '{}' must be a number",
-                                name
-                            )));
-                        }
-                    }
-                    "boolean" => {
-                        if let Some(b) = v.as_bool() {
-                            json!(b)
-                        } else if let Some(s) = v.as_str() {
-                            json!(matches!(
-                                s.to_ascii_lowercase().as_str(),
-                                "true" | "1" | "yes" | "on"
-                            ))
-                        } else {
-                            json!(false)
-                        }
-                    }
-                    "url" => {
-                        if let Some(s) = v.as_str() {
-                            if !s.trim().is_empty() {
-                                url::Url::parse(s.trim()).map_err(|_| {
-                                    AppError::Validation(format!(
-                                        "field '{}' must be a valid URL",
-                                        name
-                                    ))
-                                })?;
-                            }
-                            json!(s.trim())
-                        } else {
-                            v
-                        }
-                    }
-                    "json" => {
-                        if let Some(s) = v.as_str() {
-                            if s.trim().is_empty() {
-                                Value::Null
-                            } else {
-                                serde_json::from_str::<Value>(s).map_err(|e| {
-                                    AppError::Validation(format!(
-                                        "field '{}' invalid JSON: {e}",
-                                        name
-                                    ))
-                                })?
-                            }
-                        } else {
-                            v
-                        }
-                    }
-                    _ => v,
-                };
-                normalized.insert(name.to_string(), coerced);
-            }
+    let mut normalized = serde_json::Map::new();
+    if let Some(uploads) = raw_payload["uploaded_files"].as_array() {
+        if (!uploads.is_empty() && config["allow_files"] == false)
+            || uploads.len() as u64 > config["max_files"].as_u64().unwrap_or(128)
+        {
+            return Err(AppError::Validation("file upload limit exceeded".into()));
         }
+    }
 
-        // Preserve any extra submitted keys not in schema (useful for CLI `--input key=val`)
-        for (k, v) in &submitted_values {
-            if k != "uploaded_files" && !normalized.contains_key(k) {
-                normalized.insert(k.clone(), v.clone());
-            }
-        }
-
-        // 2. Stage any arbitrary uploaded files (from multipart pre-staged paths OR base64 payloads)
-        if let Some(uploads) = raw_payload.get("uploaded_files").and_then(|v| v.as_array()) {
-            for up in uploads {
-                let fname = up
-                    .get("display_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("upload.bin");
-                let mime = up.get("media_type").and_then(|v| v.as_str());
-                let sf = if let Some(rel_path) = up.get("staged_rel_path").and_then(|v| v.as_str())
-                {
-                    let id = rel_path
-                        .strip_prefix(&format!("drafts/{}/", ctx.box_id))
-                        .and_then(|n| n.strip_suffix(".part"));
-                    if id.is_none_or(|s| auto_core::fs_store::validate_ulid_segment(s).is_err()) {
-                        return Err(AppError::Validation("Invalid form upload reference".into()));
-                    }
-                    let abs = ctx.file_store.resolve_rel(rel_path);
-                    if !abs.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                        return Err(AppError::Validation("Upload is not a regular file".into()));
-                    }
-                    let cloned = ctx
-                        .staging
-                        .clone_existing_file(&abs, fname, mime, None, None)
-                        .map_err(|e| AppError::Permanent {
-                            code: "upload_clone_error".into(),
-                            message: e.to_string(),
-                        })?;
-                    ctx.file_store.remove_draft_file(rel_path);
-                    cloned
-                } else if let Some(b64) = up.get("data_base64").and_then(|v| v.as_str()) {
-                    let bytes = STANDARD.decode(b64).map_err(|e| {
-                        AppError::Validation(format!("invalid base64 file '{}': {e}", fname))
-                    })?;
-                    ctx.staging
-                        .write_bytes(fname, mime, &bytes)
-                        .map_err(|e| AppError::Validation(e.to_string()))?
-                } else {
-                    return Err(AppError::Validation("Missing upload data".into()));
-                };
-                uploaded_meta.push(json!({
-                    "field": up.get("field").and_then(|v| v.as_str()).unwrap_or("file"),
-                    "display_name": sf.display_name,
-                    "media_type": sf.media_type,
-                    "byte_size": sf.byte_size,
-                    "sha256": sf.sha256,
-                    "meta": sf.meta_json,
-                }));
-                staged_files.push(sf);
-            }
-        }
-
-        // 3. Optional HITL passthrough of pinned upstream files (zero-copy reflink!)
-        let passthrough = ctx
-            .config
-            .get("passthrough_upstream")
+    // 1. Validate & normalize typed fields
+    for field in &fields {
+        let name = field.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let ftype = field.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+        let required = field
+            .get("required")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if passthrough {
-            for inp in ctx.inputs {
-                if inp.file.display_name == "input.json" {
-                    continue;
+        let val = submitted_values
+            .get(name)
+            .cloned()
+            .or_else(|| field.get("default").cloned());
+
+        if ftype == "file" {
+            let uploads = raw_payload["uploaded_files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|u| u["field"].as_str().unwrap_or("file") == name)
+                .collect::<Vec<_>>();
+            if (required && uploads.is_empty()) || (uploads.len() > 1 && field["multiple"] == false)
+            {
+                return Err(AppError::Validation(format!(
+                    "Invalid file count for field '{name}'"
+                )));
+            }
+            if let Some(types) = field["accept_mime"].as_array().filter(|a| !a.is_empty()) {
+                for upload in uploads {
+                    let mime = upload["media_type"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream");
+                    if !types.iter().filter_map(Value::as_str).any(|t| {
+                        t == mime
+                            || t == "*/*"
+                            || t.strip_suffix("/*").is_some_and(|p| {
+                                mime.split_once('/').is_some_and(|(prefix, _)| prefix == p)
+                            })
+                    }) {
+                        return Err(AppError::Validation(format!(
+                            "Unsupported file type for '{name}'"
+                        )));
+                    }
+                }
+            }
+            continue; // Handled below in uploaded files section
+        }
+
+        let is_empty = match &val {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.trim().is_empty(),
+            Some(Value::Array(a)) => a.is_empty(),
+            _ => false,
+        };
+
+        if required && is_empty {
+            return Err(AppError::Validation(format!(
+                "required form field '{}' is missing",
+                name
+            )));
+        }
+
+        if let Some(v) = val {
+            let coerced = match ftype {
+                "select" | "multiselect" if !is_empty => {
+                    let choices = field["options"].as_array();
+                    let allowed =
+                        |x: &Value| x.is_string() && choices.is_none_or(|a| a.contains(x));
+                    if !(if ftype == "select" {
+                        allowed(&v)
+                    } else {
+                        v.as_array().is_some_and(|a| a.iter().all(allowed))
+                    }) {
+                        return Err(AppError::Validation(format!("Invalid option for '{name}'")));
+                    }
+                    v
+                }
+                "number" => {
+                    if let Some(n) = v.as_f64() {
+                        json!(n)
+                    } else if let Some(s) = v.as_str() {
+                        if s.trim().is_empty() {
+                            Value::Null
+                        } else {
+                            let n: f64 = s.trim().parse().map_err(|_| {
+                                AppError::Validation(format!(
+                                    "field '{}' must be a valid number",
+                                    name
+                                ))
+                            })?;
+                            if !n.is_finite() {
+                                return Err(AppError::Validation(format!(
+                                    "Invalid number for '{name}'"
+                                )));
+                            }
+                            json!(n)
+                        }
+                    } else {
+                        return Err(AppError::Validation(format!(
+                            "field '{}' must be a number",
+                            name
+                        )));
+                    }
+                }
+                "boolean" => {
+                    if let Some(b) = v.as_bool() {
+                        json!(b)
+                    } else if let Some(s) = v.as_str() {
+                        json!(matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "on"
+                        ))
+                    } else {
+                        json!(false)
+                    }
+                }
+                "url" => {
+                    if let Some(s) = v.as_str() {
+                        if !s.trim().is_empty() {
+                            url::Url::parse(s.trim()).map_err(|_| {
+                                AppError::Validation(format!(
+                                    "field '{}' must be a valid URL",
+                                    name
+                                ))
+                            })?;
+                        }
+                        json!(s.trim())
+                    } else {
+                        v
+                    }
+                }
+                "json" => {
+                    if let Some(s) = v.as_str() {
+                        if s.trim().is_empty() {
+                            Value::Null
+                        } else {
+                            serde_json::from_str::<Value>(s).map_err(|e| {
+                                AppError::Validation(format!("field '{}' invalid JSON: {e}", name))
+                            })?
+                        }
+                    } else {
+                        v
+                    }
+                }
+                _ => v,
+            };
+            normalized.insert(name.to_string(), coerced);
+        }
+    }
+
+    // Preserve any extra submitted keys not in schema (useful for CLI `--input key=val`)
+    for (k, v) in &submitted_values {
+        if k != "uploaded_files" && !normalized.contains_key(k) {
+            normalized.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(normalized)
+}
+
+fn stage_submission(
+    ctx: &mut ExecutionContext<'_>,
+    normalized: serde_json::Map<String, Value>,
+) -> Result<AppOutput, AppError> {
+    let raw_payload = ctx.trigger.payload.as_ref().unwrap_or(&Value::Null);
+    let mut staged_files = Vec::new();
+    let mut uploaded_meta = Vec::new();
+    // 2. Stage any arbitrary uploaded files (from multipart pre-staged paths OR base64 payloads)
+    if let Some(uploads) = raw_payload.get("uploaded_files").and_then(|v| v.as_array()) {
+        for up in uploads {
+            let fname = up
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("upload.bin");
+            let mime = up.get("media_type").and_then(|v| v.as_str());
+            let sf = if let Some(rel_path) = up.get("staged_rel_path").and_then(|v| v.as_str()) {
+                let id = rel_path
+                    .strip_prefix(&format!("drafts/{}/", ctx.box_id))
+                    .and_then(|n| n.strip_suffix(".part"));
+                if id.is_none_or(|s| auto_core::fs_store::validate_ulid_segment(s).is_err()) {
+                    return Err(AppError::Validation("Invalid form upload reference".into()));
+                }
+                let abs = ctx.file_store.resolve_rel(rel_path);
+                if !abs.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return Err(AppError::Validation("Upload is not a regular file".into()));
                 }
                 let cloned = ctx
                     .staging
-                    .clone_existing_file(
-                        &inp.abs_path,
-                        &inp.file.display_name,
-                        Some(&inp.file.media_type),
-                        Some(&inp.file.sha256),
-                        inp.file.meta_json.clone(),
-                    )
+                    .clone_existing_file(&abs, fname, mime, None, None)
                     .map_err(|e| AppError::Permanent {
-                        code: "passthrough_clone".into(),
+                        code: "upload_clone_error".into(),
                         message: e.to_string(),
                     })?;
-                staged_files.push(cloned);
-            }
+                ctx.file_store.remove_draft_file(rel_path);
+                cloned
+            } else if let Some(b64) = up.get("data_base64").and_then(|v| v.as_str()) {
+                let bytes = STANDARD.decode(b64).map_err(|e| {
+                    AppError::Validation(format!("invalid base64 file '{}': {e}", fname))
+                })?;
+                ctx.staging
+                    .write_bytes(fname, mime, &bytes)
+                    .map_err(|e| AppError::Validation(e.to_string()))?
+            } else {
+                return Err(AppError::Validation("Missing upload data".into()));
+            };
+            uploaded_meta.push(json!({
+                "field": up.get("field").and_then(|v| v.as_str()).unwrap_or("file"),
+                "display_name": sf.display_name,
+                "media_type": sf.media_type,
+                "byte_size": sf.byte_size,
+                "sha256": sf.sha256,
+                "meta": sf.meta_json,
+            }));
+            staged_files.push(sf);
         }
-
-        // 4. Write primary `input.json` (merge flat fields + `values` + `files` + metadata)
-        let mut root = normalized.clone();
-        root.insert("values".into(), Value::Object(normalized));
-        root.insert("files".into(), Value::Array(uploaded_meta));
-        root.insert(
-            "_meta".into(),
-            json!({
-                "submitted_at": chrono::Utc::now().to_rfc3339(),
-                "cause": ctx.trigger.cause.as_str(),
-                "trace_id": ctx.trigger.trace_id,
-            }),
-        );
-        let input_bytes =
-            serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| AppError::Permanent {
-                code: "json_encode".into(),
-                message: e.to_string(),
-            })?;
-        let input_file = ctx
-            .staging
-            .write_bytes("input.json", Some("application/json"), &input_bytes)
-            .map_err(|e| AppError::Permanent {
-                code: "staging_write".into(),
-                message: e.to_string(),
-            })?;
-
-        let mut all_files = Vec::with_capacity(1 + staged_files.len());
-        all_files.push(input_file);
-        all_files.extend(staged_files);
-
-        Ok(AppOutput {
-            staged_files: all_files,
-            ai: AiTelemetry::default(),
-            publication: None,
-            clear_asset_drafts: false,
-            cache_write: None,
-        })
     }
+
+    // 3. Optional HITL passthrough of pinned upstream files (zero-copy reflink!)
+    let passthrough = ctx
+        .config
+        .get("passthrough_upstream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if passthrough {
+        for inp in ctx.inputs {
+            if inp.file.display_name == "input.json" {
+                continue;
+            }
+            let cloned = ctx
+                .staging
+                .clone_existing_file(
+                    &inp.abs_path,
+                    &inp.file.display_name,
+                    Some(&inp.file.media_type),
+                    Some(&inp.file.sha256),
+                    inp.file.meta_json.clone(),
+                )
+                .map_err(|e| AppError::Permanent {
+                    code: "passthrough_clone".into(),
+                    message: e.to_string(),
+                })?;
+            staged_files.push(cloned);
+        }
+    }
+
+    // 4. Write primary `input.json` (merge flat fields + `values` + `files` + metadata)
+    let mut root = normalized.clone();
+    root.insert("values".into(), Value::Object(normalized));
+    root.insert("files".into(), Value::Array(uploaded_meta));
+    root.insert(
+        "_meta".into(),
+        json!({
+            "submitted_at": chrono::Utc::now().to_rfc3339(),
+            "cause": ctx.trigger.cause.as_str(),
+            "trace_id": ctx.trigger.trace_id,
+        }),
+    );
+    let input_bytes =
+        serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| AppError::Permanent {
+            code: "json_encode".into(),
+            message: e.to_string(),
+        })?;
+    let input_file = ctx
+        .staging
+        .write_bytes("input.json", Some("application/json"), &input_bytes)
+        .map_err(|e| AppError::Permanent {
+            code: "staging_write".into(),
+            message: e.to_string(),
+        })?;
+
+    let mut all_files = Vec::with_capacity(1 + staged_files.len());
+    all_files.push(input_file);
+    all_files.extend(staged_files);
+
+    Ok(AppOutput {
+        staged_files: all_files,
+        ai: AiTelemetry::default(),
+        publication: None,
+        clear_asset_drafts: false,
+        cache_write: None,
+    })
 }

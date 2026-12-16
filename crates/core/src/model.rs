@@ -287,6 +287,8 @@ pub struct BoxNode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoxRuntimeSummary {
     pub state: u8, // 0 = idle, 1..7 = ExecutionState::to_wire_u8
+    #[serde(default)]
+    pub app_flags: u8, // app kind in low bits, cache hit in bit 7
     pub progress: f32,
     pub gen_seq: u32,
     pub file_count: u32,
@@ -302,6 +304,7 @@ impl Default for BoxRuntimeSummary {
     fn default() -> Self {
         Self {
             state: 0,
+            app_flags: 0,
             progress: 0.0,
             gen_seq: 0,
             file_count: 0,

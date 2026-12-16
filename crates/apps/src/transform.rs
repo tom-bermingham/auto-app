@@ -8,6 +8,7 @@ use jaq_json::Val;
 use lru::LruCache;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use simd_json::{Node, StaticNode};
 use std::fs::{self, File as StdFile};
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroUsize;
@@ -57,6 +58,67 @@ pub fn compile_jaq_filter(expr: &str) -> Result<CompiledFilter, AppError> {
     Ok(arc)
 }
 
+/// Decode directly into jaq values, without a second serde_json object tree.
+/// The parser unescapes strings in place; the staging inputs remain immutable.
+#[derive(Default)]
+pub struct TransformParser(simd_json::Buffers);
+
+impl TransformParser {
+    fn parse(&mut self, raw: &mut [u8]) -> Result<Val, AppError> {
+        let tape = simd_json::to_tape_with_buffers(raw, &mut self.0)
+            .map_err(|e| AppError::Validation(format!("malformed JSON: {e}")))?;
+        decode(&mut tape.0.into_iter(), 0)
+    }
+
+    pub fn evaluate(
+        &mut self,
+        filter: &Filter<Native<Val>>,
+        raw: &mut [u8],
+        deadline: Instant,
+        max_outputs: usize,
+    ) -> Result<Vec<Value>, AppError> {
+        eval_native(filter, self.parse(raw)?, deadline, max_outputs)
+    }
+}
+
+fn decode<'a>(nodes: &mut impl Iterator<Item = Node<'a>>, depth: usize) -> Result<Val, AppError> {
+    if depth > 128 {
+        return Err(AppError::Validation(
+            "JSON nesting exceeds 128 levels".into(),
+        ));
+    }
+    let invalid = || AppError::Validation("invalid JSON structure".into());
+    Ok(match nodes.next().ok_or_else(invalid)? {
+        Node::String(s) => Val::from(s.to_owned()),
+        Node::Static(StaticNode::Null) => Val::Null,
+        Node::Static(StaticNode::Bool(b)) => Val::Bool(b),
+        Node::Static(StaticNode::F64(n)) => Val::Float(n),
+        Node::Static(StaticNode::I64(n)) => isize::try_from(n)
+            .map(Val::Int)
+            .unwrap_or_else(|_| Val::Num(n.to_string().into())),
+        Node::Static(StaticNode::U64(n)) => isize::try_from(n)
+            .map(Val::Int)
+            .unwrap_or_else(|_| Val::Num(n.to_string().into())),
+        Node::Array { len, .. } => {
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(decode(nodes, depth + 1)?);
+            }
+            Val::Arr(items.into())
+        }
+        Node::Object { len, .. } => Val::obj(
+            (0..len)
+                .map(|_| {
+                    let Some(Node::String(key)) = nodes.next() else {
+                        return Err(invalid());
+                    };
+                    Ok((key.to_owned().into(), decode(nodes, depth + 1)?))
+                })
+                .collect::<Result<_, AppError>>()?,
+        ),
+    })
+}
+
 /// Evaluate a compiled `jaq` filter on a single JSON Value with a cooperative deadline & output cap.
 pub fn eval_jaq_value(
     filter: &Filter<Native<Val>>,
@@ -64,9 +126,17 @@ pub fn eval_jaq_value(
     deadline: Instant,
     max_outputs: usize,
 ) -> Result<Vec<Value>, AppError> {
+    eval_native(filter, input.into(), deadline, max_outputs)
+}
+
+fn eval_native(
+    filter: &Filter<Native<Val>>,
+    val: Val,
+    deadline: Instant,
+    max_outputs: usize,
+) -> Result<Vec<Value>, AppError> {
     let inputs = RcIter::new(core::iter::empty());
     let ctx = Ctx::new([], &inputs);
-    let val: Val = input.into();
     let mut results = Vec::new();
 
     for item in filter.run((ctx, val)) {
@@ -293,7 +363,7 @@ impl BoxApp for TransformDataApp {
                 // Edge-aliased collection: { "<edge_alias>": { "<filename>": <json>, ... }, ... }
                 let mut total_bytes = 0u64;
                 let max_collection_bytes = 64 * 1024 * 1024u64;
-                let mut root = serde_json::Map::new();
+                let mut inputs = Vec::new();
 
                 for inp in ctx.inputs {
                     if !(inp.file.media_type.contains("json")
@@ -307,28 +377,36 @@ impl BoxApp for TransformDataApp {
                             "collection mode exceeded 64 MB total input limit".into(),
                         ));
                     }
-                    let raw = fs::read(&inp.abs_path).map_err(|e| AppError::Permanent {
-                        code: "input_read".into(),
-                        message: e.to_string(),
-                    })?;
-                    let doc: Value = serde_json::from_slice(&raw).map_err(|e| {
-                        AppError::Validation(format!(
-                            "malformed JSON in '{}': {e}",
-                            inp.file.display_name
-                        ))
-                    })?;
-                    let entry = root
-                        .entry(inp.edge_alias.clone())
-                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                    if let Some(map) = entry.as_object_mut() {
-                        map.insert(inp.file.display_name.clone(), doc);
-                    }
+                    inputs.push((
+                        inp.edge_alias.clone(),
+                        inp.file.display_name.clone(),
+                        inp.abs_path.clone(),
+                    ));
                 }
 
                 let f_clone = filter.clone();
                 let fmt_clone = output_format.clone();
                 let formatted = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
-                    let vals = eval_jaq_value(&f_clone, Value::Object(root), deadline, 50_000)?;
+                    let mut parser = TransformParser::default();
+                    let mut root = std::collections::BTreeMap::new();
+                    for (alias, name, path) in inputs {
+                        let mut raw = fs::read(path).map_err(|e| AppError::Permanent {
+                            code: "input_read".into(),
+                            message: e.to_string(),
+                        })?;
+                        let doc = parser
+                            .parse(&mut raw)
+                            .map_err(|e| AppError::Validation(format!("'{name}': {e}")))?;
+                        root.entry(alias)
+                            .or_insert_with(Vec::new)
+                            .push((name.into(), doc));
+                    }
+                    let root = Val::obj(
+                        root.into_iter()
+                            .map(|(k, v)| (k.into(), Val::obj(v.into_iter().collect())))
+                            .collect(),
+                    );
+                    let vals = eval_native(&f_clone, root, deadline, 50_000)?;
                     format_outputs(&vals, &fmt_clone)
                 })
                 .await
@@ -369,7 +447,8 @@ impl BoxApp for TransformDataApp {
                     let mut emitted = 0u64;
                     let mut skipped = 0u64;
 
-                    for (line_no, line_res) in reader.lines().enumerate() {
+                    let mut parser = TransformParser::default();
+                    for (line_no, line_res) in reader.split(b'\n').enumerate() {
                         if ctx.cancel.is_cancelled() {
                             return Err(AppError::Cancelled);
                         }
@@ -381,22 +460,21 @@ impl BoxApp for TransformDataApp {
                                 ),
                             });
                         }
-                        let line = line_res.map_err(|e| AppError::Permanent {
+                        let mut line = line_res.map_err(|e| AppError::Permanent {
                             code: "read_line".into(),
                             message: e.to_string(),
                         })?;
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
+                        if line.iter().all(u8::is_ascii_whitespace) {
                             continue;
                         }
-                        let doc: Value = serde_json::from_str(trimmed).map_err(|e| {
+                        let doc = parser.parse(&mut line).map_err(|e| {
                             AppError::Validation(format!(
                                 "malformed JSONL line {} in '{}': {e}",
                                 line_no + 1,
                                 inp.file.display_name
                             ))
                         })?;
-                        let vals = eval_jaq_value(&filter, doc, deadline, 1000)?;
+                        let vals = eval_native(&filter, doc, deadline, 1000)?;
                         if vals.is_empty() {
                             skipped += 1;
                             continue;
@@ -463,22 +541,20 @@ impl BoxApp for TransformDataApp {
                     if ctx.cancel.is_cancelled() {
                         return Err(AppError::Cancelled);
                     }
-                    let raw = fs::read(&inp.abs_path).map_err(|e| AppError::Permanent {
-                        code: "input_read".into(),
-                        message: e.to_string(),
-                    })?;
-                    let doc: Value = serde_json::from_slice(&raw).map_err(|e| {
-                        AppError::Validation(format!(
-                            "malformed JSON in '{}': {e}",
-                            inp.file.display_name
-                        ))
-                    })?;
-
+                    let path = inp.abs_path.clone();
+                    let name = inp.file.display_name.clone();
                     let f_clone = filter.clone();
                     let fmt_clone = output_format.clone();
                     let formatted =
                         tokio::task::spawn_blocking(move || -> Result<String, AppError> {
-                            let vals = eval_jaq_value(&f_clone, doc, deadline, 50_000)?;
+                            let mut raw = fs::read(path).map_err(|e| AppError::Permanent {
+                                code: "input_read".into(),
+                                message: e.to_string(),
+                            })?;
+                            let doc = TransformParser::default()
+                                .parse(&mut raw)
+                                .map_err(|e| AppError::Validation(format!("'{name}': {e}")))?;
+                            let vals = eval_native(&f_clone, doc, deadline, 50_000)?;
                             format_outputs(&vals, &fmt_clone)
                         })
                         .await

@@ -58,9 +58,9 @@ export class Nodes {
       (this.u[p + 4] & 0x13f0) |
       (s.state ?? 0) |
       (s.state === 3 ? 1024 : 0) |
-      (s.app_flags & 1 || s.cache_hit ? 2048 : 0) |
+      (s.app_flags & 0x80 ? 2048 : 0) |
       (s.draft_asset_count ? 8192 : 0);
-    this.f[p + 5] = s.progress || -1;
+    this.f[p + 5] = s.progress ?? -1;
     this.u[p + 9] = (s.gen_seq & 65535) | (s.file_count << 16);
     this.dirty(i);
   }

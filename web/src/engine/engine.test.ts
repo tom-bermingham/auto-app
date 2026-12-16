@@ -37,6 +37,16 @@ const graph: Graph = {
   box_states: {},
 };
 describe("spatial editing", () => {
+  it("keeps the cache hit bit separate from the app kind", () => {
+    const nodes = new Nodes(graph.boxes, {});
+    for (let app = 0; app < 8; app++) {
+      nodes.state(0, { state: 5, app_flags: app, progress: 0 });
+      expect(nodes.u[4] & 2048).toBe(0);
+      expect(nodes.f[5]).toBe(0);
+      nodes.state(0, { state: 5, app_flags: app | 0x80 });
+      expect(nodes.u[4] & 2048).toBe(2048);
+    }
+  });
   it("rebuilds only incident curve hits when a node moves", () => {
     const s = new Spatial(graph);
     const p = { x: 561, y: -100 + H / 2 };

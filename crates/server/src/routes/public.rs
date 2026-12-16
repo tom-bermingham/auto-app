@@ -321,7 +321,7 @@ pub async fn get_public_form_page(
 }
 
 struct FormContext {
-    cap_id: String,
+    token_hash: String,
     node: auto_core::model::BoxNode,
     waiting: Option<String>,
     has_inputs: bool,
@@ -344,7 +344,7 @@ fn form_context(state: &AppState, token: &str) -> ApiResult<FormContext> {
         .db
         .read(|c| Ok(!queries::incoming_data_edges(c, &node.id)?.is_empty()))?;
     Ok(FormContext {
-        cap_id: cap.id,
+        token_hash: hash,
         node,
         waiting,
         has_inputs,
@@ -414,44 +414,70 @@ pub async fn submit_public_form(
         return Err(ApiError::conflict("nothing is awaiting review"));
     }
 
-    let payload = parse_form_multipart(&state, &box_node.id, multipart).await?;
+    let (payload, mut drafts) = parse_form_multipart(&state, &box_node.id, multipart).await?;
+    // Finish ownership transfer even if the HTTP client disconnects while
+    // the database writer is committing the trigger.
+    tokio::spawn(async move {
+        if let Some(eid) = ctx.waiting {
+            state
+                .engine
+                .submit_hitl_with_form_link(&eid, payload, None, Some(ctx.token_hash))
+                .await?;
+            drafts.accept();
+            Ok(Json(json!({
+                "status": "resumed",
+                "execution_id": eid,
+                "submitted_at": now_ms(),
+            })))
+        } else {
+            let accepted = state
+                .engine
+                .run_box_with_form_link(
+                    RunRequest {
+                        box_id: box_node.id,
+                        actor_user_id: None,
+                        idempotency_key: None,
+                        expected_config_rev: Some(box_node.config_rev),
+                        cause: TriggerCause::FormSubmit,
+                        form_payload: Some(payload),
+                    },
+                    Some(ctx.token_hash),
+                )
+                .await?;
+            drafts.accept();
+            Ok(Json(json!({
+                "status": "accepted",
+                "execution_id": accepted.execution_id,
+                "trace_id": accepted.trace_id,
+            })))
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+}
 
-    consume(&state, &ctx.cap_id).await?;
-    if let Some(eid) = ctx.waiting {
-        state
-            .engine
-            .submit_hitl_execution(&eid, payload, None)
-            .await?;
-        Ok(Json(json!({
-            "status": "resumed",
-            "execution_id": eid,
-            "submitted_at": now_ms(),
-        })))
-    } else {
-        let accepted = state
-            .engine
-            .run_box(RunRequest {
-                box_id: box_node.id,
-                actor_user_id: None,
-                idempotency_key: None,
-                expected_config_rev: None,
-                cause: TriggerCause::FormSubmit,
-                form_payload: Some(payload),
-            })
-            .await?;
-        Ok(Json(json!({
-            "status": "accepted",
-            "execution_id": accepted.execution_id,
-            "trace_id": accepted.trace_id,
-        })))
+pub(crate) struct PendingDrafts {
+    state: AppState,
+    paths: Vec<String>,
+}
+impl PendingDrafts {
+    pub(crate) fn accept(&mut self) {
+        self.paths.clear();
+    }
+}
+impl Drop for PendingDrafts {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            self.state.fs_store.remove_draft_file(path);
+        }
     }
 }
 
-pub async fn parse_form_multipart(
+pub(crate) async fn parse_form_multipart(
     state: &AppState,
     box_id: &str,
     mut multipart: Multipart,
-) -> ApiResult<Value> {
+) -> ApiResult<(Value, PendingDrafts)> {
     let form = state
         .db
         .read(|c| queries::get_box(c, box_id))?
@@ -459,6 +485,10 @@ pub async fn parse_form_multipart(
         .ok_or_else(|| ApiError::not_found("input form not found"))?;
     let mut fields = serde_json::Map::new();
     let mut uploads = Vec::new();
+    let mut drafts = PendingDrafts {
+        state: state.clone(),
+        paths: vec![],
+    };
 
     while let Some(mut field) = multipart
         .next_field()
@@ -477,6 +507,7 @@ pub async fn parse_form_multipart(
                 .fs_store
                 .begin_draft_file(box_id, &orig_fname, mime.as_deref())
                 .map_err(|e| ApiError::internal(e.to_string()))?;
+            drafts.paths.push(rel_path.clone());
 
             while let Some(chunk) = field
                 .chunk()
@@ -505,27 +536,17 @@ pub async fn parse_form_multipart(
                 .await
                 .map_err(|e| ApiError::bad_request(format!("field read error: {e}")))?;
             if name == "_fields_json" {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&txt) {
-                    for (k, v) in map {
-                        fields.insert(k, v);
-                    }
-                }
+                let map: serde_json::Map<String, Value> = serde_json::from_str(&txt)
+                    .map_err(|_| ApiError::bad_request("_fields_json must be a JSON object"))?;
+                fields.extend(map);
             } else {
                 fields.insert(name, Value::String(txt));
             }
         }
     }
 
-    for field in form.config["fields"].as_array().into_iter().flatten() {
-        if field["type"] == "file"
-            && field["required"] == true
-            && !uploads.iter().any(|u| u["field"] == field["name"])
-        {
-            return Err(ApiError::bad_request(format!(
-                "missing required file {}",
-                field["name"]
-            )));
-        }
-    }
-    Ok(json!({"values":fields,"uploaded_files":uploads}))
+    let payload = json!({"values":fields,"uploaded_files":uploads});
+    auto_apps::input_form::normalize_submission(&form.config, &payload)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok((payload, drafts))
 }
