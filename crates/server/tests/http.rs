@@ -543,10 +543,51 @@ async fn public_review_exposes_only_waiting_inputs_and_resumes_once() {
         body(h.client.get(&file).send().await.unwrap()).await["query"],
         "review me"
     );
-    let accepted = body(submit().send().await.unwrap()).await;
+    let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
+    h.post(
+        &format!("boxes/{source}/runs"),
+        json!({"form_payload":{"query":"second"}}),
+    )
+    .await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM executions WHERE state='waiting_human'",
+        2,
+    )
+    .await;
+    let decide = |id: &str, reject: bool| {
+        h.client
+            .post(format!("{url}/submit?execution_id={id}&reject={reject}"))
+            .multipart(Form::new().text("approval", "yes"))
+    };
+    let first = waiting["waiting_execution_id"].as_str().unwrap();
+    assert_eq!(submit().send().await.unwrap().status(), 409);
+    let accepted = body(decide(first, false).send().await.unwrap()).await;
     assert_eq!(accepted["execution_id"], waiting["waiting_execution_id"]);
     h.generation(review).await;
     assert_eq!(h.client.get(&file).send().await.unwrap().status(), 404);
+    for reject in [true, false] {
+        assert_eq!(decide(first, reject).send().await.unwrap().status(), 409);
+    }
+    let second = body(h.client.get(&schema).send().await.unwrap()).await;
+    let next = second["waiting_execution_id"].as_str().unwrap();
+    assert_ne!(next, first);
+    let rejected = body(decide(next, true).send().await.unwrap()).await;
+    assert_eq!(rejected["status"], "rejected");
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM executions WHERE state='cancelled'",
+        1,
+    )
+    .await;
+    wait_for_count(
+        &db,
+        "SELECT count(*) FROM file_pins WHERE holder_kind='execution'",
+        0,
+    )
+    .await;
+    wait_for_count(&db, "SELECT count(*) FROM generations", 3).await;
+    wait_for_count(&db, "SELECT count(*) FROM outbox", 2).await;
     assert_eq!(submit().send().await.unwrap().status(), 409);
 }
 

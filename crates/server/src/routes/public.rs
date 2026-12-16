@@ -6,7 +6,7 @@ use auto_core::model::{CapabilityKind, CapabilitySlotTarget, TriggerCause};
 use auto_core::now_ms;
 use auto_core::vault::sha256_hex;
 use axum::body::Body;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     IF_NONE_MATCH, RANGE, REFERRER_POLICY,
@@ -421,15 +421,38 @@ pub async fn get_public_form_schema(
     })))
 }
 
+#[derive(serde::Deserialize)]
+pub struct ReviewDecision {
+    execution_id: Option<String>,
+    #[serde(default)]
+    reject: bool,
+}
+
 pub async fn submit_public_form(
     Path(token): Path<String>,
     State(state): State<AppState>,
+    Query(decision): Query<ReviewDecision>,
     multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
     let ctx = form_context(&state, &token)?;
     let box_node = ctx.node;
     if ctx.has_inputs && ctx.waiting.is_none() {
         return Err(ApiError::conflict("nothing is awaiting review"));
+    }
+    if decision.execution_id != ctx.waiting {
+        return Err(ApiError::conflict(
+            "Review changed. Reload to inspect the current submission.",
+        ));
+    }
+    if decision.reject {
+        let eid = ctx
+            .waiting
+            .ok_or_else(|| ApiError::conflict("nothing is awaiting review"))?;
+        state
+            .engine
+            .reject_public_review(&eid, ctx.token_hash)
+            .await?;
+        return Ok(Json(json!({"status":"rejected","execution_id":eid})));
     }
 
     let (payload, mut drafts) = parse_form_multipart(&state, &box_node.id, multipart).await?;

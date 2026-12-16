@@ -4,20 +4,22 @@ import { ArrowRight, Check, Paperclip } from "lucide-react";
 export function Submission({
   config,
   send,
+  reject,
 }: {
   config: any;
   send: (form: FormData) => Promise<void>;
+  reject?: () => Promise<void>;
 }) {
   const [pending, busy] = useState(false),
     [error, fail] = useState("");
   const fields: any[] = config.fields || [];
-  async function submit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function decide(element?: HTMLFormElement) {
     if (pending) return;
     busy(true);
     fail("");
     try {
-      const form = new FormData(e.currentTarget);
+      if (!element) return await reject?.();
+      const form = new FormData(element);
       for (const [key, value] of [...form])
         if (value instanceof File && !value.name) form.delete(key);
       const values: Record<string, unknown> = Object.create(null);
@@ -55,7 +57,10 @@ export function Submission({
   }
   return (
     <form
-      onSubmit={submit}
+      onSubmit={(e: FormEvent<HTMLFormElement>) => {
+        e.preventDefault();
+        void decide(e.currentTarget);
+      }}
       onKeyDown={(e) => {
         if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
           e.currentTarget.requestSubmit();
@@ -129,6 +134,11 @@ export function Submission({
         {pending ? "Submitting…" : config.submit_label || "Submit"}{" "}
         <ArrowRight size={15} />
       </button>
+      {reject && (
+        <button type="button" disabled={pending} onClick={() => void decide()}>
+          Reject
+        </button>
+      )}
     </form>
   );
 }
@@ -136,7 +146,9 @@ export function Submission({
 export function PublicPage({ token }: { token: string }) {
   const [schema, set] = useState<any>(),
     [error, fail] = useState(""),
-    [done, finish] = useState(false);
+    [done, finish] = useState("");
+  const review = schema?.waiting_execution_id;
+  const endpoint = `/f/${token}/submit${review ? `?execution_id=${encodeURIComponent(review)}` : ""}`;
   async function request(path: string, body?: FormData) {
     const res = await fetch(path, {
       credentials: "omit",
@@ -160,7 +172,7 @@ export function PublicPage({ token }: { token: string }) {
         ) : done ? (
           <>
             <Check />
-            <h1>Submission received</h1>
+            <h1>{done}</h1>
             <p>You can close this page.</p>
           </>
         ) : schema ? (
@@ -177,9 +189,20 @@ export function PublicPage({ token }: { token: string }) {
               <Submission
                 config={schema.config}
                 send={async (form) => {
-                  await request(`/f/${token}/submit`, form);
-                  finish(true);
+                  await request(endpoint, form);
+                  finish("Submission received");
                 }}
+                reject={
+                  review
+                    ? async () => {
+                        await request(
+                          `${endpoint}&reject=true`,
+                          new FormData(),
+                        );
+                        finish("Submission rejected");
+                      }
+                    : undefined
+                }
               />
             )}
           </>

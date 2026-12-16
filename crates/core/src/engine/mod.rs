@@ -701,12 +701,39 @@ impl Engine {
         execution_id: &str,
         actor_user_id: Option<String>,
     ) -> CoreResult<String> {
+        self.cancel_inner(execution_id, actor_user_id, None).await
+    }
+
+    pub async fn reject_public_review(
+        self: &Arc<Self>,
+        execution_id: &str,
+        token_hash: String,
+    ) -> CoreResult<String> {
+        if self.is_restored_paused()? {
+            return Err(CoreError::RestoredPaused);
+        }
+        self.cancel_inner(execution_id, None, Some(token_hash))
+            .await
+    }
+
+    async fn cancel_inner(
+        self: &Arc<Self>,
+        execution_id: &str,
+        actor_user_id: Option<String>,
+        review_token: Option<String>,
+    ) -> CoreResult<String> {
         let eid = execution_id.to_string();
         let (box_id, project_id, outcome) = self
             .db
             .write(move |conn| {
                 let ex = queries::get_execution(conn, &eid)?
                     .ok_or_else(|| CoreError::NotFound(format!("execution '{eid}'")))?;
+                if let Some(hash) = review_token {
+                    if ex.state != ExecutionState::WaitingHuman {
+                        return Err(CoreError::Conflict("review no longer pending".into()));
+                    }
+                    consume_form_link(conn, &hash, &ex.box_id)?;
+                }
                 if ex.state == ExecutionState::Succeeded {
                     return Ok((ex.box_id, ex.project_id, "already_completed".to_string()));
                 }
