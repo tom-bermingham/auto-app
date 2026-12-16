@@ -1,0 +1,41 @@
+[package]
+name = "auto-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+rusqlite.workspace = true
+r2d2.workspace = true
+r2d2_sqlite.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ulid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+chacha20poly1305.workspace = true
+argon2.workspace = true
+dashmap.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+glob.workspace = true
+mime_guess.workspace = true
+imagesize.workspace = true
+tar.workspace = true
+zstd.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

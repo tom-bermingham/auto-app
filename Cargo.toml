@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/apps",
+    "crates/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["AUTO Contributors"]
+
+[workspace.dependencies]
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+futures = "0.3"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["ws", "multipart", "macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "limit"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "modern_sqlite"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.25"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ulid = { version = "1.1", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "brotli", "deflate", "multipart"] }
+jaq-core = "2.1"
+jaq-std = "2.1"
+jaq-json = { version = "1.1", features = ["serde_json"] }
+jsonschema = "=0.18.3"
+dashmap = "6"
+lru = "0.12"
+parking_lot = "0.12"
+bytes = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+chrono = { version = "0.4", features = ["serde"] }
+glob = "0.3"
+mime_guess = "2"
+imagesize = "0.13"
+tar = "=0.4.43"
+zstd = "0.13"
+rust-embed = "8"
+libc = "0.2"
+tempfile = "3"
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

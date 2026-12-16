@@ -1,0 +1,172 @@
+use auto_core::app_contract::AppError;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use url::Url;
+
+/// Checks whether an IP address falls into loopback, private, link-local,
+/// cloud metadata, multicast, or unspecified ranges.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_v4(v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula_v6(v6)
+                || is_link_local_v6(v6)
+        }
+    }
+}
+
+fn is_blocked_v4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        // 100.64.0.0/10 CGNAT / Tailscale
+        || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        // 192.0.0.0/24, 198.18.0.0/15
+        || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+}
+
+fn is_ula_v6(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_link_local_v6(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+pub fn is_allowlisted(host: &str, ip: Option<IpAddr>, allowlist: &[String]) -> bool {
+    let h_lower = host.to_ascii_lowercase();
+    for entry in allowlist {
+        let e = entry.trim().to_ascii_lowercase();
+        if e.is_empty() {
+            continue;
+        }
+        if e == "*" {
+            return true;
+        }
+        // Match host or host:port prefix
+        let e_host = e.split(':').next().unwrap_or(&e);
+        if h_lower == e || h_lower == e_host {
+            return true;
+        }
+        if let Some(ip_addr) = ip {
+            if ip_addr.to_string() == e_host || ip_addr.to_string() == e {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validate URL scheme, reject embedded userinfo credentials, and reject blocked literal IPs.
+pub fn validate_url_static(raw_url: &str, allowlist: &[String]) -> Result<Url, AppError> {
+    let url = Url::parse(raw_url)
+        .map_err(|e| AppError::Validation(format!("invalid URL '{raw_url}': {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AppError::Validation(format!(
+            "disallowed URL scheme '{}' (only http and https are allowed)",
+            url.scheme()
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::Validation(
+            "URL credentials (user:pass@host) are disallowed; use Vault secrets in headers".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::Validation("URL missing host".into()))?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_blocked_ip(ip) && !is_allowlisted(host, Some(ip), allowlist) {
+            return Err(AppError::Validation(format!(
+                "SSRF guard blocked private/loopback IP '{ip}'"
+            )));
+        }
+    }
+    Ok(url)
+}
+
+/// Custom `reqwest::dns::Resolve` implementation that resolves DNS once,
+/// rejects any blocked private/loopback/metadata IPs (unless explicitly allowlisted),
+/// and returns the validated `SocketAddr`s directly to `reqwest` so a second DNS
+/// resolution (DNS rebinding) can never occur!
+pub struct SsrfSafeResolver {
+    allowlist: Arc<Vec<String>>,
+}
+
+impl SsrfSafeResolver {
+    pub fn new(allowlist: Vec<String>) -> Self {
+        Self {
+            allowlist: Arc::new(allowlist),
+        }
+    }
+}
+
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allowlist = self.allowlist.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let mut safe: Vec<SocketAddr> = Vec::new();
+            for addr in addrs {
+                let ip = addr.ip();
+                if is_blocked_ip(ip) && !is_allowlisted(&host, Some(ip), &allowlist) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("SSRF guard blocked resolved IP {ip} for host '{host}'"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe.push(addr);
+            }
+            if safe.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(safe.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+pub fn build_ssrf_safe_client(
+    allowlist: &[String],
+    connect_timeout_ms: u64,
+    total_timeout_ms: u64,
+    max_redirects: usize,
+) -> Result<reqwest::Client, AppError> {
+    let allow_copy = allowlist.to_vec();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_redirects {
+            return attempt.error("exceeded max redirect hops");
+        }
+        if let Err(e) = validate_url_static(attempt.url().as_str(), &allow_copy) {
+            return attempt.error(e.to_string());
+        }
+        attempt.follow()
+    });
+
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(SsrfSafeResolver::new(allowlist.to_vec())))
+        .connect_timeout(std::time::Duration::from_millis(connect_timeout_ms.max(500)))
+        .timeout(std::time::Duration::from_millis(total_timeout_ms.max(1000)))
+        .redirect(policy)
+        .user_agent("AUTO-Engine/0.1")
+        .build()
+        .map_err(|e| AppError::Permanent {
+            code: "http_client_init".into(),
+            message: e.to_string(),
+        })
+}

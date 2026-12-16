@@ -1,0 +1,10 @@
+/target
+/.cargo
+/.auto-data
+/web/node_modules
+/web/dist
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+master.key
+.DS_Store

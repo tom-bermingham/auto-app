@@ -1,0 +1,108 @@
+use crate::model::MisfirePolicy;
+
+/// Exact UTC elapsed-time schedule math:
+///   tick(n) = anchor_utc_ms + offset_ms + n * interval_ms
+///   interval_ms >= 1000, 0 <= offset_ms < interval_ms
+/// Returns the smallest tick strictly greater than `after_ms`.
+pub fn next_tick_after(anchor_utc_ms: i64, offset_ms: i64, interval_ms: i64, after_ms: i64) -> i64 {
+    let interval = interval_ms.max(1000);
+    let offset = offset_ms.rem_euclid(interval);
+    let base = anchor_utc_ms + offset;
+    if after_ms < base {
+        return base;
+    }
+    let elapsed = after_ms - base;
+    let n = (elapsed / interval) + 1;
+    base + n * interval
+}
+
+/// Compute the next `count` scheduled UTC instants strictly after `after_ms`.
+pub fn preview_next_ticks(
+    anchor_utc_ms: i64,
+    offset_ms: i64,
+    interval_ms: i64,
+    after_ms: i64,
+    count: usize,
+) -> Vec<i64> {
+    let interval = interval_ms.max(1000);
+    let first = next_tick_after(anchor_utc_ms, offset_ms, interval, after_ms);
+    (0..count).map(|i| first + (i as i64) * interval).collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct DueTickPlan {
+    /// Scheduled UTC instants to fire now (each with its missed_count metadata)
+    pub fire_instants: Vec<(i64, i64)>, // (scheduled_at_ms, missed_count)
+    /// Next due cursor to persist transactionally
+    pub new_next_due_ms: i64,
+    /// Number of skipped ticks (for audit logging)
+    pub skipped_count: i64,
+}
+
+/// Given `next_due_ms <= now_ms`, compute which ticks to fire under `misfire_policy`
+/// and what the next cursor should advance to.
+pub fn plan_due_ticks(
+    anchor_utc_ms: i64,
+    offset_ms: i64,
+    interval_ms: i64,
+    next_due_ms: i64,
+    now_ms: i64,
+    misfire_policy: MisfirePolicy,
+    max_replay: i64,
+) -> DueTickPlan {
+    let interval = interval_ms.max(1000);
+    if next_due_ms > now_ms {
+        return DueTickPlan {
+            fire_instants: Vec::new(),
+            new_next_due_ms: next_due_ms,
+            skipped_count: 0,
+        };
+    }
+
+    let total_due = ((now_ms - next_due_ms) / interval) + 1;
+    let latest_due = next_due_ms + (total_due - 1) * interval;
+    let new_next_due_ms = next_tick_after(anchor_utc_ms, offset_ms, interval, now_ms);
+
+    if total_due == 1 {
+        return DueTickPlan {
+            fire_instants: vec![(next_due_ms, 0)],
+            new_next_due_ms,
+            skipped_count: 0,
+        };
+    }
+
+    match misfire_policy {
+        MisfirePolicy::Coalesce => DueTickPlan {
+            fire_instants: vec![(latest_due, total_due - 1)],
+            new_next_due_ms,
+            skipped_count: total_due - 1,
+        },
+        MisfirePolicy::Skip => {
+            // Fire only if within 1 second of latest_due, else skip all missed
+            let fire = if now_ms - latest_due <= 1000 {
+                vec![(latest_due, total_due - 1)]
+            } else {
+                Vec::new()
+            };
+            let skipped = total_due - fire.len() as i64;
+            DueTickPlan {
+                fire_instants: fire,
+                new_next_due_ms,
+                skipped_count: skipped,
+            }
+        }
+        MisfirePolicy::BoundedReplay => {
+            let cap = max_replay.max(1).min(total_due);
+            let start_idx = total_due - cap;
+            let mut fire = Vec::with_capacity(cap as usize);
+            for i in start_idx..total_due {
+                fire.push((next_due_ms + i * interval, if i == start_idx { start_idx } else { 0 }));
+            }
+            DueTickPlan {
+                fire_instants: fire,
+                new_next_due_ms,
+                skipped_count: start_idx,
+            }
+        }
+    }
+}
