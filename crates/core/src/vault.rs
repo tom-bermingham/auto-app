@@ -26,10 +26,13 @@ impl Vault {
         if let Some(hex_str) = key_hex {
             let bytes = hex::decode(hex_str.trim())
                 .map_err(|e| CoreError::Vault(format!("invalid AUTO_MASTER_KEY hex: {e}")))?;
-            let key: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| CoreError::Vault("AUTO_MASTER_KEY must be 32 bytes (64 hex chars)".into()))?;
-            return Ok(Self { key, key_version: 1 });
+            let key: [u8; 32] = bytes.try_into().map_err(|_| {
+                CoreError::Vault("AUTO_MASTER_KEY must be 32 bytes (64 hex chars)".into())
+            })?;
+            return Ok(Self {
+                key,
+                key_version: 1,
+            });
         }
 
         let path = key_file
@@ -44,7 +47,10 @@ impl Vault {
             let key: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| CoreError::Vault("master.key must be 32 bytes".into()))?;
-            Ok(Self { key, key_version: 1 })
+            Ok(Self {
+                key,
+                key_version: 1,
+            })
         } else {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
@@ -52,13 +58,21 @@ impl Vault {
             let mut key = [0u8; 32];
             rand::thread_rng().fill_bytes(&mut key);
             let encoded = hex::encode(key);
-            fs::write(&path, &encoded)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
             }
-            Ok(Self { key, key_version: 1 })
+            use std::io::Write;
+            let mut output = options.open(&path)?;
+            output.write_all(encoded.as_bytes())?;
+            output.sync_all()?;
+            Ok(Self {
+                key,
+                key_version: 1,
+            })
         }
     }
 
@@ -68,6 +82,65 @@ impl Vault {
 
     pub fn key_version(&self) -> i64 {
         self.key_version
+    }
+
+    pub fn verified(mut self, conn: &rusqlite::Connection) -> CoreResult<Self> {
+        use crate::db::queries;
+        self.key_version = queries::get_system_state(conn, "vault_version")?
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        if let Some(marker) = queries::get_system_state(conn, "vault_check")? {
+            let (cipher, nonce): (Vec<u8>, Vec<u8>) = serde_json::from_value(marker)?;
+            if self.decrypt(&cipher, &nonce)? != b"AUTO" {
+                return Err(CoreError::Vault("invalid key".into()));
+            }
+        } else {
+            use rusqlite::OptionalExtension;
+            let sample:Option<(Vec<u8>,Vec<u8>)>=conn.query_row("SELECT ciphertext,nonce FROM secrets UNION ALL SELECT token_ciphertext,token_nonce FROM capabilities LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((cipher, nonce)) = sample {
+                self.decrypt(&cipher, &nonce)?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// Called offline, inside a single writer transaction. The caller retains
+    /// both key files, so a process crash never leaves a half-rotated vault.
+    pub fn rotate(&self, conn: &rusqlite::Connection, next: &Vault) -> CoreResult<i64> {
+        use crate::db::queries;
+        if self.key == next.key {
+            return Err(CoreError::Validation("new key matches current key".into()));
+        }
+        let version = self.key_version + 1;
+        for (table, data, iv) in [
+            ("secrets", "ciphertext", "nonce"),
+            ("capabilities", "token_ciphertext", "token_nonce"),
+        ] {
+            let mut stmt = conn.prepare(&format!("SELECT id,{data},{iv} FROM {table}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut update = conn.prepare(&format!(
+                "UPDATE {table} SET {data}=?1,{iv}=?2,key_version=?3 WHERE id=?4"
+            ))?;
+            for (id, ct, nonce) in rows {
+                let (new_ct, new_nonce) = next.encrypt(&self.decrypt(&ct, &nonce)?)?;
+                update.execute(rusqlite::params![new_ct, new_nonce, version, id])?;
+            }
+        }
+        queries::set_system_state(
+            conn,
+            "vault_check",
+            &serde_json::to_value(next.encrypt(b"AUTO")?)?,
+        )?;
+        queries::set_system_state(conn, "vault_version", &serde_json::json!(version))?;
+        Ok(version)
     }
 
     pub fn encrypt(&self, plaintext: &[u8]) -> CoreResult<(Vec<u8>, Vec<u8>)> {

@@ -2,7 +2,7 @@ use crate::routes::embed::serve_embedded_spa;
 use crate::state::{ApiError, ApiResult, AppState};
 use auto_core::db::queries;
 use auto_core::engine::RunRequest;
-use auto_core::model::{CapabilityKind, CapabilitySlotTarget, ExecutionState, TriggerCause};
+use auto_core::model::{CapabilityKind, CapabilitySlotTarget, TriggerCause};
 use auto_core::now_ms;
 use auto_core::vault::sha256_hex;
 use axum::body::Body;
@@ -14,9 +14,22 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+fn encode_slot(name: &str) -> String {
+    let mut url = reqwest::Url::parse("http://localhost/").unwrap();
+    url.path_segments_mut().unwrap().push(name);
+    url.path()[1..].to_string()
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
 
 fn is_active_content(media_type: &str) -> bool {
     let mt = media_type.to_ascii_lowercase();
@@ -54,25 +67,32 @@ pub async fn get_public_root(
         .read(|conn| queries::lookup_active_capability_by_hash(conn, &hash))
     {
         Ok(Some(c)) => c,
-        _ => return ApiError::not_found("published link not found, expired, or revoked").into_response(),
+        _ => {
+            return ApiError::not_found("published link not found, expired, or revoked")
+                .into_response()
+        }
     };
 
-    if cap.kind == CapabilityKind::Form {
+    if cap.kind == CapabilityKind::PublicForm {
         return ApiError::not_found("not a published file capability").into_response();
     }
 
-    if let Some(target) = cap.slots.get("_default") {
+    if let Some(target) = cap
+        .slots
+        .get("_default")
+        .filter(|_| cap.kind != CapabilityKind::PublishDirectory)
+    {
         return serve_slot_file(&state, &cap.id, target, &headers).await;
     }
 
     let mut entries: Vec<Value> = cap
         .slots
         .iter()
-        .filter(|(k, _)| !k.starts_with('_'))
+        .filter(|(k, _)| k.as_str()!="_default")
         .map(|(k, t)| {
             json!({
                 "name": k,
-                "url": format!("{}/p/{}/{}", state.config.public_url.trim_end_matches('/'), token, k),
+                "url": format!("{}/p/{}/{}", state.config.public_url.trim_end_matches('/'), token, encode_slot(k)),
                 "media_type": t.media_type,
                 "byte_size": t.byte_size,
                 "sha256": t.sha256,
@@ -90,8 +110,8 @@ pub async fn get_public_root(
             StatusCode::OK,
             [
                 (CONTENT_TYPE, "application/json; charset=utf-8"),
-                ("x-content-type-options", "nosniff"),
-                ("referrer-policy", "no-referrer"),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (REFERRER_POLICY, "no-referrer"),
             ],
             Json(json!({
                 "kind": cap.kind.as_str(),
@@ -105,10 +125,12 @@ pub async fn get_public_root(
     let mut rows_html = String::new();
     for e in &entries {
         let name = e["name"].as_str().unwrap_or("");
-        let mt = e["media_type"].as_str().unwrap_or("");
+        let slot = escape(&encode_slot(name));
+        let name = escape(name);
+        let mt = escape(e["media_type"].as_str().unwrap_or(""));
         let sz = e["byte_size"].as_i64().unwrap_or(0);
         rows_html.push_str(&format!(
-            "<tr><td><a href=\"/p/{token}/{name}\">{name}</a></td><td>{mt}</td><td class=\"r\">{sz} B</td></tr>"
+            "<tr><td><a href=\"/p/{token}/{slot}\">{name}</a></td><td>{mt}</td><td class=\"r\">{sz} B</td></tr>"
         ));
     }
     let html = format!(
@@ -149,7 +171,10 @@ pub async fn get_public_slot(
         .read(|conn| queries::lookup_active_capability_by_hash(conn, &hash))
     {
         Ok(Some(c)) => c,
-        _ => return ApiError::not_found("published link not found, expired, or revoked").into_response(),
+        _ => {
+            return ApiError::not_found("published link not found, expired, or revoked")
+                .into_response()
+        }
     };
 
     let Some(target) = cap.slots.get(&slot) else {
@@ -166,7 +191,27 @@ async fn serve_slot_file(
     target: &CapabilitySlotTarget,
     req_headers: &HeaderMap,
 ) -> Response {
-    let file_rec = match state.db.read(|conn| queries::get_file_record(conn, &target.file_id)) {
+    stream_file(
+        state,
+        Some(cap_id),
+        &target.file_id,
+        &target.content_disposition,
+        req_headers,
+    )
+    .await
+}
+
+pub(super) async fn stream_file(
+    state: &AppState,
+    cap_id: Option<&str>,
+    file_id: &str,
+    disposition: &str,
+    req_headers: &HeaderMap,
+) -> Response {
+    let file_rec = match state
+        .db
+        .read(|conn| queries::get_file_record(conn, file_id))
+    {
         Ok(Some(f)) => f,
         _ => return ApiError::not_found("published file record missing").into_response(),
     };
@@ -187,120 +232,174 @@ async fn serve_slot_file(
         }
     }
 
-    let cid = cap_id.to_string();
-    let _ = state
-        .db
-        .write_sync(move |conn| queries::increment_capability_use(conn, &cid));
-
-    let total_size = file_rec.byte_size.max(0) as u64;
-    let disp_mode = if is_active_content(&file_rec.media_type) {
-        "attachment"
-    } else if target.content_disposition == "attachment" {
-        "attachment"
-    } else if target.content_disposition == "inline" || is_safe_inline(&file_rec.media_type) {
+    let mut file = match tokio::fs::File::open(abs_path).await {
+        Ok(f) => f,
+        Err(_) => return ApiError::not_found("file not found").into_response(),
+    };
+    let size = file_rec.byte_size as u64;
+    let mut builder = Response::builder();
+    let len = if let Some(range) = req_headers.get(RANGE) {
+        let Some((start, end)) = range.to_str().ok().and_then(|s| parse_range(s, size)) else {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{size}"))],
+            )
+                .into_response();
+        };
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        builder = builder
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+        end - start + 1
+    } else {
+        size
+    };
+    if let Some(cap_id) = cap_id {
+        if let Err(err) = consume(state, cap_id).await {
+            return err.into_response();
+        }
+    }
+    let mode = if disposition != "attachment" && is_safe_inline(&file_rec.media_type) {
         "inline"
     } else {
         "attachment"
     };
-    let safe_fname = file_rec.display_name.replace('"', "_");
-    let content_disp = format!("{disp_mode}; filename=\"{safe_fname}\"");
-
-    if let Some(range_hdr) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-            let parts: Vec<&str> = spec.split('-').collect();
-            if parts.len() == 2 && total_size > 0 {
-                let start = parts[0].parse::<u64>().unwrap_or(0);
-                let end = parts[1]
-                    .parse::<u64>()
-                    .unwrap_or(total_size - 1)
-                    .min(total_size - 1);
-                if start <= end && start < total_size {
-                    let len = end - start + 1;
-                    let mut buf = vec![0u8; len as usize];
-                    if let Ok(mut f) = File::open(&abs_path) {
-                        if f.seek(SeekFrom::Start(start)).is_ok() && f.read_exact(&mut buf).is_ok() {
-                            return Response::builder()
-                                .status(StatusCode::PARTIAL_CONTENT)
-                                .header(CONTENT_TYPE, file_rec.media_type.as_str())
-                                .header(CONTENT_DISPOSITION, content_disp)
-                                .header(CONTENT_LENGTH, len.to_string())
-                                .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_size}"))
-                                .header("accept-ranges", "bytes")
-                                .header(ETAG, etag_val)
-                                .header("x-content-type-options", "nosniff")
-                                .header(REFERRER_POLICY, "no-referrer")
-                                .body(Body::from(buf))
-                                .unwrap();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let bytes = match std::fs::read(&abs_path) {
-        Ok(b) => b,
-        Err(e) => {
-            return ApiError::internal(format!("failed to read published file: {e}"))
-                .into_response()
-        }
-    };
-
-    let mut resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, file_rec.media_type.as_str())
-        .header(CONTENT_DISPOSITION, content_disp)
-        .header(CONTENT_LENGTH, bytes.len().to_string())
+    let name = file_rec.display_name.replace(['"', '\\', '\r', '\n'], "_");
+    let mime = HeaderValue::from_str(&file_rec.media_type)
+        .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+    builder
+        .header(CONTENT_TYPE, mime)
+        .header(CONTENT_DISPOSITION, format!("{mode}; filename=\"{name}\""))
+        .header(CONTENT_LENGTH, len)
         .header("accept-ranges", "bytes")
         .header(ETAG, etag_val)
-        .header(CACHE_CONTROL, "public, max-age=60")
+        .header(CACHE_CONTROL, "private, no-store")
         .header("x-content-type-options", "nosniff")
         .header(REFERRER_POLICY, "no-referrer")
-        .body(Body::from(bytes))
-        .unwrap();
-
-    if is_active_content(&file_rec.media_type) {
-        resp.headers_mut().insert(
-            "content-security-policy",
-            HeaderValue::from_static("sandbox; default-src 'none'"),
-        );
-    }
-    resp
+        .header("content-security-policy", "sandbox; default-src 'none'")
+        .body(Body::from_stream(tokio_util::io::ReaderStream::new(
+            file.take(len),
+        )))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-pub async fn get_public_form_page() -> Response {
-    serve_embedded_spa(Uri::from_static("/index.html")).await
+fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    let last = size.checked_sub(1)?;
+    let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
+    let (start, end) = if a.is_empty() {
+        (size.saturating_sub(b.parse().ok()?), last)
+    } else {
+        (
+            a.parse().ok()?,
+            if b.is_empty() {
+                last
+            } else {
+                last.min(b.parse().ok()?)
+            },
+        )
+    };
+    (start <= end).then_some((start, end))
+}
+
+async fn consume(state: &AppState, id: &str) -> ApiResult<()> {
+    let id = id.to_owned();
+    let n=state.db.write(move |conn|Ok(conn.execute("UPDATE capabilities SET use_count=use_count+1 WHERE id=?1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?2) AND (max_uses IS NULL OR use_count<max_uses)",rusqlite::params![id,now_ms()])?)).await?;
+    if n == 0 {
+        return Err(ApiError::not_found("link no longer available"));
+    }
+    Ok(())
+}
+
+pub async fn get_public_form_page(
+    Path(token): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
+    form_context(&state, &token)?;
+    Ok(serve_embedded_spa(Uri::from_static("/index.html")).await)
+}
+
+struct FormContext {
+    cap_id: String,
+    node: auto_core::model::BoxNode,
+    waiting: Option<String>,
+    has_inputs: bool,
+}
+
+fn form_context(state: &AppState, token: &str) -> ApiResult<FormContext> {
+    let hash = sha256_hex(token.as_bytes());
+    let cap = state
+        .db
+        .read(|c| queries::lookup_active_capability_by_hash(c, &hash))?
+        .filter(|c| c.kind == CapabilityKind::PublicForm)
+        .ok_or_else(|| ApiError::not_found("form link not found, expired, or revoked"))?;
+    let node = state
+        .db
+        .read(|c| queries::get_box(c, &cap.box_id))?
+        .filter(|b| b.enabled && b.app_id == "input_form")
+        .ok_or_else(|| ApiError::not_found("form unavailable"))?;
+    let waiting=state.db.read(|c|Ok(c.query_row("SELECT id FROM executions WHERE box_id=?1 AND state='waiting_human' ORDER BY queued_at,id LIMIT 1",[&node.id],|r|r.get(0)).optional()?))?;
+    let has_inputs = state
+        .db
+        .read(|c| Ok(!queries::incoming_data_edges(c, &node.id)?.is_empty()))?;
+    Ok(FormContext {
+        cap_id: cap.id,
+        node,
+        waiting,
+        has_inputs,
+    })
+}
+
+pub async fn review_file(
+    Path((token, id)): Path<(String, String)>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let ctx = form_context(&state, &token)?;
+    let missing = || ApiError::not_found("review file unavailable");
+    let eid = ctx.waiting.ok_or_else(missing)?;
+    if ctx.node.config["hitl_review_files"] != true
+        || !state
+            .db
+            .read(|c| queries::list_execution_inputs(c, &eid))?
+            .iter()
+            .any(|i| i.file_id == id)
+    {
+        return Err(missing());
+    }
+    Ok(stream_file(&state, None, &id, "auto", &headers).await)
 }
 
 pub async fn get_public_form_schema(
     Path(token): Path<String>,
     State(state): State<AppState>,
 ) -> ApiResult<Json<Value>> {
-    let hash = sha256_hex(token.as_bytes());
-    let cap = state
-        .db
-        .read(|conn| queries::lookup_active_capability_by_hash(conn, &hash))?
-        .ok_or_else(|| ApiError::not_found("form link not found, expired, or revoked"))?;
-    if cap.kind != CapabilityKind::Form {
-        return Err(ApiError::not_found("not a form capability"));
+    let ctx = form_context(&state, &token)?;
+    let box_node = ctx.node;
+    let mut files = Vec::new();
+    if let Some(eid) = ctx
+        .waiting
+        .as_ref()
+        .filter(|_| box_node.config["hitl_review_files"] == true)
+    {
+        state.db.read(|c|{
+            for input in queries::list_execution_inputs(c,eid)?{
+                if let Some(f)=queries::get_file_record(c,&input.file_id)?{
+                    files.push(json!({"display_name":f.display_name,"media_type":f.media_type,"byte_size":f.byte_size,"url":format!("/api/public/forms/{token}/inputs/{}",f.id)}));
+                }
+            }
+            Ok(())
+        })?;
     }
-    let box_node = state
-        .db
-        .read(|conn| queries::get_box(conn, &cap.box_id))?
-        .ok_or_else(|| ApiError::not_found("form box not found"))?;
-
-    let waiting_exec = state.db.read(|conn| {
-        let execs = queries::list_box_executions(conn, &box_node.id, 10)?;
-        Ok(execs
-            .into_iter()
-            .find(|e| e.state == ExecutionState::WaitingHuman))
-    })?;
 
     Ok(Json(json!({
         "box_id": box_node.id,
         "box_name": box_node.name,
-        "config": box_node.config_json,
-        "waiting_execution_id": waiting_exec.map(|e| e.id),
+        "config": box_node.config,
+        "waiting_execution_id": ctx.waiting,
+        "review_files":files,
+        "requires_review":ctx.has_inputs,
     })))
 }
 
@@ -309,39 +408,23 @@ pub async fn submit_public_form(
     State(state): State<AppState>,
     multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
-    let hash = sha256_hex(token.as_bytes());
-    let cap = state
-        .db
-        .read(|conn| queries::lookup_active_capability_by_hash(conn, &hash))?
-        .ok_or_else(|| ApiError::not_found("form link not found, expired, or revoked"))?;
-    if cap.kind != CapabilityKind::Form {
-        return Err(ApiError::not_found("not a form capability"));
+    let ctx = form_context(&state, &token)?;
+    let box_node = ctx.node;
+    if ctx.has_inputs && ctx.waiting.is_none() {
+        return Err(ApiError::conflict("nothing is awaiting review"));
     }
-
-    let box_node = state
-        .db
-        .read(|conn| queries::get_box(conn, &cap.box_id))?
-        .ok_or_else(|| ApiError::not_found("form box not found"))?;
 
     let payload = parse_form_multipart(&state, &box_node.id, multipart).await?;
 
-    let cid = cap.id.clone();
-    let _ = state
-        .db
-        .write_sync(move |conn| queries::increment_capability_use(conn, &cid));
-
-    let waiting_exec = state.db.read(|conn| {
-        let execs = queries::list_box_executions(conn, &box_node.id, 10)?;
-        Ok(execs
-            .into_iter()
-            .find(|e| e.state == ExecutionState::WaitingHuman))
-    })?;
-
-    if let Some(we) = waiting_exec {
-        state.engine.submit_hitl_execution(&we.id, payload).await?;
+    consume(&state, &ctx.cap_id).await?;
+    if let Some(eid) = ctx.waiting {
+        state
+            .engine
+            .submit_hitl_execution(&eid, payload, None)
+            .await?;
         Ok(Json(json!({
             "status": "resumed",
-            "execution_id": we.id,
+            "execution_id": eid,
             "submitted_at": now_ms(),
         })))
     } else {
@@ -369,6 +452,11 @@ pub async fn parse_form_multipart(
     box_id: &str,
     mut multipart: Multipart,
 ) -> ApiResult<Value> {
+    let form = state
+        .db
+        .read(|c| queries::get_box(c, box_id))?
+        .filter(|b| b.app_id == "input_form")
+        .ok_or_else(|| ApiError::not_found("input form not found"))?;
     let mut fields = serde_json::Map::new();
     let mut uploads = Vec::new();
 
@@ -379,6 +467,11 @@ pub async fn parse_form_multipart(
     {
         let name = field.name().unwrap_or("field").to_string();
         if let Some(orig_fname) = field.file_name().map(|s| s.to_string()) {
+            if form.config["allow_files"] == false
+                || uploads.len() as u64 >= form.config["max_files"].as_u64().unwrap_or(128)
+            {
+                return Err(ApiError::bad_request("file upload limit exceeded"));
+            }
             let mime = field.content_type().map(|s| s.to_string());
             let (_draft_id, rel_path, mut writer) = state
                 .fs_store
@@ -397,14 +490,13 @@ pub async fn parse_form_multipart(
             let staged = writer
                 .finish()
                 .map_err(|e| ApiError::internal(e.to_string()))?;
-            let abs_path = state.fs_store.resolve_rel(&rel_path);
             uploads.push(json!({
-                "field_name": name,
+                "field": name,
                 "display_name": staged.display_name,
                 "media_type": staged.media_type,
                 "byte_size": staged.byte_size,
                 "sha256": staged.sha256,
-                "abs_path": abs_path.to_string_lossy(),
+                "staged_rel_path": rel_path,
                 "meta_json": staged.meta_json,
             }));
         } else {
@@ -419,14 +511,21 @@ pub async fn parse_form_multipart(
                     }
                 }
             } else {
-                let val = serde_json::from_str::<Value>(&txt).unwrap_or(Value::String(txt));
-                fields.insert(name, val);
+                fields.insert(name, Value::String(txt));
             }
         }
     }
 
-    Ok(json!({
-        "fields": Value::Object(fields),
-        "uploads": uploads,
-    }))
+    for field in form.config["fields"].as_array().into_iter().flatten() {
+        if field["type"] == "file"
+            && field["required"] == true
+            && !uploads.iter().any(|u| u["field"] == field["name"])
+        {
+            return Err(ApiError::bad_request(format!(
+                "missing required file {}",
+                field["name"]
+            )));
+        }
+    }
+    Ok(json!({"values":fields,"uploaded_files":uploads}))
 }

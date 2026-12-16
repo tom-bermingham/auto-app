@@ -178,11 +178,54 @@ pub struct BackupManifest {
     pub generations: Vec<BackupGenEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupGenEntry {
     pub generation_id: String,
     pub rel_path: String,
     pub files: Vec<(String, String)>, // (rel_path, sha256)
+}
+
+fn snapshot_entries(path: &Path) -> CoreResult<Vec<BackupGenEntry>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut generations = db.prepare(
+        "SELECT id, rel_path, manifest_sha256 FROM generations WHERE lifecycle = 'committed' ORDER BY id",
+    )?;
+    let mut files = db
+        .prepare("SELECT rel_path, sha256 FROM files WHERE generation_id = ?1 ORDER BY rel_path")?;
+    let mut rows = generations.query([])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let generation_id: String = row.get(0)?;
+        let rel_path: String = row.get(1)?;
+        let mut files = files
+            .query_map([&generation_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        files.push((format!("{rel_path}/manifest.json"), row.get(2)?));
+        files.sort();
+        let dir = Path::new(&rel_path);
+        if !dir.starts_with("store")
+            || dir.components().count() != 4
+            || !dir
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || dir.file_name() != Some(generation_id.as_ref())
+            || files
+                .iter()
+                .any(|(p, _)| Path::new(p).parent() != Some(dir))
+        {
+            return Err(CoreError::Validation(
+                "invalid backup generation path".into(),
+            ));
+        }
+        entries.push(BackupGenEntry {
+            generation_id,
+            rel_path,
+            files,
+        });
+    }
+    Ok(entries)
 }
 
 /// Consistent online SQLite backup + GC pin barrier + immutable file copy (SPEC.md Section 10).
@@ -213,17 +256,11 @@ pub async fn create_online_backup(
         .map_err(|e| CoreError::Internal(e.to_string()))??;
 
         // Read snapshot to enumerate all committed generations
-        let snap_conn = Connection::open(&db_snap_path)?;
-        let mut stmt = snap_conn.prepare(
-            "SELECT id, rel_path FROM generations WHERE lifecycle = 'committed'",
-        )?;
-        let gens: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let gens = snapshot_entries(&db_snap_path)?;
 
         // Insert temporary backup pins into live DB before releasing GC barrier
         let bid = backup_id.clone();
-        let gids: Vec<String> = gens.iter().map(|(id, _)| id.clone()).collect();
+        let gids: Vec<String> = gens.iter().map(|g| g.generation_id.clone()).collect();
         db.write(move |conn| {
             let now = now_ms();
             for gid in gids {
@@ -241,41 +278,34 @@ pub async fn create_online_backup(
     };
 
     // Step 4: Copy immutable files outside GC barrier (normal execution continues uninterrupted!)
-    let mut entries = Vec::with_capacity(gens_to_copy.len());
-    for (gid, rel_path) in gens_to_copy {
-        let src_dir = fs_store.resolve_rel(&rel_path);
-        let dst_dir = dest_dir.join(&rel_path);
-        fs::create_dir_all(&dst_dir)?;
-        let mut copied_files = Vec::new();
-        if let Ok(rd) = fs::read_dir(&src_dir) {
-            for ent in rd.flatten() {
-                let fname = ent.file_name().to_string_lossy().to_string();
-                let sp = ent.path();
-                let dp = dst_dir.join(&fname);
-                fast_clone_file(&sp, &dp)?;
-                let sha = compute_file_sha256(&dp)?;
-                copied_files.push((format!("{rel_path}/{fname}"), sha));
+    let result = (|| -> CoreResult<BackupManifest> {
+        for entry in &gens_to_copy {
+            fs::create_dir_all(dest_dir.join(&entry.rel_path))?;
+            for (rel, expected) in &entry.files {
+                let dp = dest_dir.join(rel);
+                fast_clone_file(&fs_store.resolve_rel(rel), &dp)?;
+                if compute_file_sha256(&dp)? != *expected {
+                    return Err(CoreError::Validation(format!(
+                        "backup file checksum mismatch for '{rel}'"
+                    )));
+                }
             }
         }
-        entries.push(BackupGenEntry {
-            generation_id: gid,
-            rel_path,
-            files: copied_files,
-        });
-    }
 
-    let sqlite_sha256 = compute_file_sha256(&db_snap_path)?;
-    let manifest = BackupManifest {
-        backup_id: backup_id.clone(),
-        created_at_ms: now_ms(),
-        sqlite_sha256,
-        generations: entries,
-    };
+        let sqlite_sha256 = compute_file_sha256(&db_snap_path)?;
+        let manifest = BackupManifest {
+            backup_id: backup_id.clone(),
+            created_at_ms: now_ms(),
+            sqlite_sha256,
+            generations: gens_to_copy,
+        };
 
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    let mut mf = File::create(dest_dir.join("backup_manifest.json"))?;
-    mf.write_all(&manifest_bytes)?;
-    mf.sync_all()?;
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        let mut mf = File::create(dest_dir.join("backup_manifest.json"))?;
+        mf.write_all(&manifest_bytes)?;
+        mf.sync_all()?;
+        Ok(manifest)
+    })();
 
     // Step 5: Release backup pins
     db.write(move |conn| {
@@ -287,13 +317,13 @@ pub async fn create_online_backup(
     })
     .await?;
 
-    Ok(manifest)
+    result
 }
 
 /// Restore a verified backup into a fresh data directory and arm `restored_paused = true`.
 pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<BackupManifest> {
     let manifest_raw = fs::read(backup_dir.join("backup_manifest.json"))?;
-    let manifest: BackupManifest = serde_json::from_slice(&manifest_raw)?;
+    let mut manifest: BackupManifest = serde_json::from_slice(&manifest_raw)?;
 
     // Verify SQLite snapshot checksum
     let src_db = backup_dir.join("auto.sqlite3");
@@ -304,6 +334,18 @@ pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<B
         ));
     }
 
+    // Older manifests used filesystem order. Compare complete sorted inventories.
+    manifest
+        .generations
+        .sort_by(|a, b| a.generation_id.cmp(&b.generation_id));
+    for entry in &mut manifest.generations {
+        entry.files.sort();
+    }
+    if manifest.generations != snapshot_entries(&src_db)? {
+        return Err(CoreError::Validation(
+            "backup inventory differs from SQLite snapshot".into(),
+        ));
+    }
     // Verify every file checksum before touching target
     for gen in &manifest.generations {
         for (rel, expected_sha) in &gen.files {
@@ -326,6 +368,7 @@ pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<B
     fs::copy(&src_db, &dst_db)?;
 
     for gen in &manifest.generations {
+        fs::create_dir_all(target_data_dir.join(&gen.rel_path))?;
         for (rel, _) in &gen.files {
             let sp = backup_dir.join(rel);
             let dp = target_data_dir.join(rel);

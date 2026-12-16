@@ -20,11 +20,7 @@ pub fn get_system_state(conn: &Connection, key: &str) -> CoreResult<Option<serde
     }
 }
 
-pub fn set_system_state(
-    conn: &Connection,
-    key: &str,
-    value: &serde_json::Value,
-) -> CoreResult<()> {
+pub fn set_system_state(conn: &Connection, key: &str, value: &serde_json::Value) -> CoreResult<()> {
     let json = serde_json::to_string(value)?;
     conn.execute(
         "INSERT INTO system_state (key, value_json, updated_at)
@@ -339,8 +335,8 @@ pub fn create_box(
     }
 
     let rev = bump_project_graph_rev(conn, project_id)?;
-    let node = get_box(conn, &box_id)?
-        .ok_or_else(|| CoreError::Internal("created box missing".into()))?;
+    let node =
+        get_box(conn, &box_id)?.ok_or_else(|| CoreError::Internal("created box missing".into()))?;
     Ok((node, rev))
 }
 
@@ -487,8 +483,8 @@ pub fn update_box_config(
     new_fan_in: Option<FanInPolicy>,
     new_enabled: Option<bool>,
 ) -> CoreResult<(BoxNode, i64)> {
-    let existing = get_box(conn, box_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("box '{box_id}'")))?;
+    let existing =
+        get_box(conn, box_id)?.ok_or_else(|| CoreError::NotFound(format!("box '{box_id}'")))?;
     if let Some(exp) = expected_config_rev {
         if existing.config_rev != exp {
             return Err(CoreError::Conflict(format!(
@@ -549,8 +545,7 @@ pub fn move_boxes(
 }
 
 pub fn tombstone_box(conn: &Connection, box_id: &str) -> CoreResult<(String, i64)> {
-    let b = get_box(conn, box_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("box '{box_id}'")))?;
+    let b = get_box(conn, box_id)?.ok_or_else(|| CoreError::NotFound(format!("box '{box_id}'")))?;
     let now = now_ms();
     conn.execute(
         "UPDATE boxes SET deleted_at = ?1, enabled = 0, fence = fence + 1 WHERE id = ?2",
@@ -573,12 +568,18 @@ pub fn tombstone_box(conn: &Connection, box_id: &str) -> CoreResult<(String, i64
         "UPDATE outbox SET state = 'suppressed' WHERE (source_box_id = ?1 OR dest_box_id = ?1) AND state = 'pending'",
         params![box_id],
     )?;
-    conn.execute("DELETE FROM asset_drafts WHERE box_id = ?1", params![box_id])?;
+    conn.execute(
+        "DELETE FROM asset_drafts WHERE box_id = ?1",
+        params![box_id],
+    )?;
     let rev = bump_project_graph_rev(conn, &b.project_id)?;
     Ok((b.project_id, rev))
 }
 
-pub fn get_config_version(conn: &Connection, config_version_id: &str) -> CoreResult<serde_json::Value> {
+pub fn get_config_version(
+    conn: &Connection,
+    config_version_id: &str,
+) -> CoreResult<serde_json::Value> {
     let raw: String = conn
         .query_row(
             "SELECT config_json FROM box_config_versions WHERE id = ?1",
@@ -709,8 +710,8 @@ pub fn update_edge(
     media_type_filter: Option<Option<&str>>,
     enabled: Option<bool>,
 ) -> CoreResult<(Edge, i64)> {
-    let mut edge = get_edge(conn, edge_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("edge '{edge_id}'")))?;
+    let mut edge =
+        get_edge(conn, edge_id)?.ok_or_else(|| CoreError::NotFound(format!("edge '{edge_id}'")))?;
     if let Some(a) = alias {
         edge.alias = crate::engine::dag::slugify_alias(a);
     }
@@ -775,8 +776,8 @@ pub fn get_edge(conn: &Connection, edge_id: &str) -> CoreResult<Option<Edge>> {
 }
 
 pub fn delete_edge(conn: &Connection, edge_id: &str) -> CoreResult<(String, i64)> {
-    let e = get_edge(conn, edge_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("edge '{edge_id}'")))?;
+    let e =
+        get_edge(conn, edge_id)?.ok_or_else(|| CoreError::NotFound(format!("edge '{edge_id}'")))?;
     conn.execute(
         "UPDATE edges SET deleted_at = ?1, enabled = 0 WHERE id = ?2",
         params![now_ms(), edge_id],
@@ -913,7 +914,10 @@ pub fn clear_asset_drafts(conn: &Connection, box_id: &str) -> CoreResult<Vec<Str
         .filter(|d| !d.rel_path.is_empty())
         .map(|d| d.rel_path)
         .collect();
-    conn.execute("DELETE FROM asset_drafts WHERE box_id = ?1", params![box_id])?;
+    conn.execute(
+        "DELETE FROM asset_drafts WHERE box_id = ?1",
+        params![box_id],
+    )?;
     Ok(rels)
 }
 
@@ -1412,7 +1416,11 @@ pub fn list_secrets(conn: &Connection, project_id: Option<&str>) -> CoreResult<V
     Ok(out)
 }
 
-pub fn delete_secret(conn: &Connection, id_or_name: &str, project_id: Option<&str>) -> CoreResult<()> {
+pub fn delete_secret(
+    conn: &Connection,
+    id_or_name: &str,
+    project_id: Option<&str>,
+) -> CoreResult<()> {
     let n = conn.execute(
         "DELETE FROM secrets WHERE id = ?1 OR (name = ?1 AND COALESCE(project_id, '') = COALESCE(?2, ''))",
         params![id_or_name, project_id],

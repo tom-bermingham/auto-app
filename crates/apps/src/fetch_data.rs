@@ -1,4 +1,4 @@
-use crate::ssrf::{build_ssrf_safe_client, validate_url_static};
+use crate::ssrf::{client_for, retry_after, validate_url_static};
 use crate::template::render_template;
 use async_trait::async_trait;
 use auto_core::app_contract::*;
@@ -36,7 +36,8 @@ impl BoxApp for FetchDataApp {
                     required: false,
                     min_edges: 0,
                     max_edges: None,
-                    description: "Optional upstream JSON inputs for {{inputs...}} templating".into(),
+                    description: "Optional upstream JSON inputs for {{inputs...}} templating"
+                        .into(),
                 },
                 PortDef {
                     name: "trigger".into(),
@@ -83,6 +84,7 @@ impl BoxApp for FetchDataApp {
                 "total_timeout_ms": { "type": "integer", "default": 120000 },
                 "max_bytes": { "type": "integer", "default": 268435456 },
                 "max_redirects": { "type": "integer", "default": 5 },
+                "allow_status_codes":{"type":"array","items":{"type":"integer","minimum":100,"maximum":599}},
                 "pagination": {
                     "type": "object",
                     "properties": {
@@ -94,7 +96,7 @@ impl BoxApp for FetchDataApp {
                 },
                 "retry_mutating": { "type": "boolean", "default": false }
             },
-            "required": ["url"]
+            "anyOf":[{"required":["url"]},{"required":["url_template"]}]
         })
     }
 
@@ -118,22 +120,52 @@ impl BoxApp for FetchDataApp {
 
     fn validate_config(&self, raw: &Value) -> Result<Value, AppError> {
         let url = raw
-            .get("url")
-            .or_else(|| raw.get("url_template"))
+            .get("url_template")
+            .or_else(|| raw.get("url"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
         if url.is_empty() {
-            return Err(AppError::Validation("fetch_data requires a non-empty 'url'".into()));
+            return Err(AppError::Validation(
+                "fetch_data requires a non-empty 'url'".into(),
+            ));
+        }
+        if !matches!(
+            raw["method"]
+                .as_str()
+                .unwrap_or("GET")
+                .to_ascii_uppercase()
+                .as_str(),
+            "GET" | "POST" | "PUT" | "DELETE" | "PATCH"
+        ) {
+            return Err(AppError::Validation("Unsupported HTTP method".into()));
         }
         Ok(raw.clone())
     }
 
+    fn retry_policy(&self, cfg: &Value, err: &AppError) -> RetryDecision {
+        let safe = cfg["method"]
+            .as_str()
+            .unwrap_or("GET")
+            .eq_ignore_ascii_case("GET")
+            || cfg["retry_mutating"] == true;
+        match err {
+            AppError::Transient { retry_after_ms, .. } if safe => {
+                RetryDecision::RetryAfterMs(retry_after_ms.unwrap_or(1000).min(60000))
+            }
+            AppError::Transient { .. } | AppError::Uncertain { .. } => {
+                RetryDecision::UncertainOutcome
+            }
+            _ => RetryDecision::NoRetry,
+        }
+    }
+
     async fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<AppOutput, AppError> {
+        self.validate_config(ctx.config)?;
         let url_tpl = ctx
             .config
-            .get("url")
-            .or_else(|| ctx.config.get("url_template"))
+            .get("url_template")
+            .or_else(|| ctx.config.get("url"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let method_str = ctx
@@ -151,12 +183,36 @@ impl BoxApp for FetchDataApp {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let connect_ms = ctx.config.get("connect_timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
-        let ttfb_ms = ctx.config.get("ttfb_timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
-        let idle_ms = ctx.config.get("idle_timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
-        let total_ms = ctx.config.get("total_timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000);
-        let max_bytes = ctx.config.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(256 * 1024 * 1024);
-        let max_redirects = ctx.config.get("max_redirects").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+        let connect_ms = ctx
+            .config
+            .get("connect_timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10_000);
+        let ttfb_ms = ctx
+            .config
+            .get("ttfb_timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30_000);
+        let idle_ms = ctx
+            .config
+            .get("idle_timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30_000);
+        let total_ms = ctx
+            .config
+            .get("total_timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120_000);
+        let max_bytes = ctx
+            .config
+            .get("max_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(256 * 1024 * 1024);
+        let max_redirects = ctx
+            .config
+            .get("max_redirects")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5) as usize;
         let out_name = ctx
             .config
             .get("output_filename")
@@ -164,8 +220,8 @@ impl BoxApp for FetchDataApp {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("response.json");
 
-        let rendered_url = render_template(url_tpl, ctx.inputs, ctx.trigger, Some(ctx.secrets.as_ref())).await?;
-        validate_url_static(&rendered_url, ctx.http_allowlist)?;
+        let rendered_url = render_template(url_tpl, ctx.inputs, ctx.trigger, None).await?;
+        let origin = validate_url_static(&rendered_url, ctx.http_allowlist)?;
 
         // Render headers
         let mut headers = Vec::new();
@@ -174,7 +230,32 @@ impl BoxApp for FetchDataApp {
                 let k = h.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                 let v_tpl = h.get("value").and_then(|v| v.as_str()).unwrap_or("");
                 if !k.is_empty() {
-                    let v = render_template(v_tpl, ctx.inputs, ctx.trigger, Some(ctx.secrets.as_ref())).await?;
+                    if v_tpl.contains("secret.") && url_tpl.contains("{{") {
+                        let fixed = url_tpl.split("{{").next().unwrap_or("");
+                        if !fixed
+                            .split_once("://")
+                            .is_some_and(|(_, rest)| rest.contains(['/', '?', '#']))
+                            || validate_url_static(fixed, ctx.http_allowlist)?.origin()
+                                != origin.origin()
+                        {
+                            return Err(AppError::Validation(
+                                "Vault headers require a fixed destination origin".into(),
+                            ));
+                        }
+                    }
+                    if matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "proxy-authorization"
+                            | "connection"
+                    ) {
+                        return Err(AppError::Validation("Reserved request header".into()));
+                    }
+                    let v =
+                        render_template(v_tpl, ctx.inputs, ctx.trigger, Some(ctx.secrets.as_ref()))
+                            .await?;
                     headers.push((k.to_string(), v));
                 }
             }
@@ -182,14 +263,14 @@ impl BoxApp for FetchDataApp {
 
         let body_tpl = ctx
             .config
-            .get("body")
-            .or_else(|| ctx.config.get("body_template"))
+            .get("body_template")
+            .or_else(|| ctx.config.get("body"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let rendered_body = if body_tpl.is_empty() {
             None
         } else {
-            Some(render_template(body_tpl, ctx.inputs, ctx.trigger, Some(ctx.secrets.as_ref())).await?)
+            Some(render_template(body_tpl, ctx.inputs, ctx.trigger, None).await?)
         };
 
         let pag = ctx.config.get("pagination");
@@ -211,7 +292,31 @@ impl BoxApp for FetchDataApp {
             .and_then(|v| v.as_str())
             .unwrap_or("cursor");
 
-        let client = build_ssrf_safe_client(ctx.http_allowlist, connect_ms, total_ms, max_redirects)?;
+        let unsafe_retry = is_mutating && !retry_mutating;
+        let client = client_for(
+            &origin,
+            ctx.http_allowlist,
+            connect_ms,
+            total_ms,
+            if unsafe_retry { 0 } else { max_redirects },
+        )?;
+        let network_error = |code: &str, msg: &str| {
+            if unsafe_retry {
+                AppError::Uncertain {
+                    code: code.into(),
+                    message: msg.into(),
+                }
+            } else {
+                AppError::Transient {
+                    code: code.into(),
+                    message: msg.into(),
+                    retry_after_ms: None,
+                }
+            }
+        };
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(total_ms.min(86_400_000));
+        let mut remaining = max_bytes;
 
         let mut next_url = Some(rendered_url);
         let mut page = 0usize;
@@ -225,10 +330,14 @@ impl BoxApp for FetchDataApp {
             if ctx.cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
-            validate_url_static(&current_url, ctx.http_allowlist)?;
+            if validate_url_static(&current_url, ctx.http_allowlist)?.origin() != origin.origin() {
+                return Err(AppError::Validation(
+                    "Cross-origin pagination refused".into(),
+                ));
+            }
 
             ctx.stream
-                .emit(StreamChunkKind::LogLine, format!("{method} {current_url} (page {page})"))
+                .emit(StreamChunkKind::LogLine, format!("{method} (page {page})"))
                 .await;
 
             let mut req_builder = client.request(method.clone(), &current_url);
@@ -241,27 +350,20 @@ impl BoxApp for FetchDataApp {
 
             let resp_res = tokio::select! {
                 _ = ctx.cancel.cancelled() => return Err(AppError::Cancelled),
+                _ = tokio::time::sleep_until(deadline)=>return Err(network_error("http_timeout","Total timeout exceeded")),
                 r = tokio::time::timeout(Duration::from_millis(ttfb_ms), req_builder.send()) => r,
             };
 
             let resp = match resp_res {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    if msg.contains("SSRF guard") || msg.contains("disallowed URL") {
-                        return Err(AppError::Validation(msg));
+                    if e.is_builder() || e.is_redirect() || format!("{e:?}").contains("SSRF guard")
+                    {
+                        return Err(AppError::Validation(
+                            "Invalid HTTP request or blocked destination".into(),
+                        ));
                     }
-                    if is_mutating && !retry_mutating {
-                        return Err(AppError::Uncertain {
-                            code: "http_uncertain".into(),
-                            message: msg,
-                        });
-                    }
-                    return Err(AppError::Transient {
-                        code: "http_network_error".into(),
-                        message: msg,
-                        retry_after_ms: None,
-                    });
+                    return Err(network_error("http_network_error", "HTTP request failed"));
                 }
                 Err(_) => {
                     if is_mutating && !retry_mutating {
@@ -279,33 +381,34 @@ impl BoxApp for FetchDataApp {
             };
 
             let status = resp.status();
-            let retry_after_ms = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(|secs| secs * 1000);
+            let retry_after_ms = retry_after(resp.headers());
+            let effective_url = resp.url().clone();
 
-            if !status.is_success() {
+            if !ctx.config["allow_status_codes"]
+                .as_array()
+                .map_or(status.is_success(), |codes| {
+                    codes
+                        .iter()
+                        .any(|n| n.as_u64() == Some(status.as_u16() as u64))
+                })
+            {
                 let code_num = status.as_u16();
-                let body_snippet = resp.text().await.unwrap_or_default();
-                let snippet: String = body_snippet.chars().take(400).collect();
                 if code_num == 429 || (500..=599).contains(&code_num) {
                     if is_mutating && !retry_mutating {
                         return Err(AppError::Uncertain {
                             code: format!("http_{code_num}"),
-                            message: format!("HTTP {code_num}: {snippet}"),
+                            message: format!("HTTP {code_num}"),
                         });
                     }
                     return Err(AppError::Transient {
                         code: format!("http_{code_num}"),
-                        message: format!("HTTP {code_num}: {snippet}"),
+                        message: format!("HTTP {code_num}"),
                         retry_after_ms,
                     });
                 }
                 return Err(AppError::Permanent {
                     code: format!("http_{code_num}"),
-                    message: format!("HTTP {code_num}: {snippet}"),
+                    message: format!("HTTP {code_num}"),
                 });
             }
 
@@ -321,7 +424,7 @@ impl BoxApp for FetchDataApp {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
 
-            let page_filename = if pag_mode == "none" || (page == 1 && pag_mode == "none") {
+            let page_filename = if pag_mode == "none" {
                 out_name.to_string()
             } else if let Some((stem, ext)) = out_name.rsplit_once('.') {
                 format!("{stem}_p{page}.{ext}")
@@ -344,17 +447,21 @@ impl BoxApp for FetchDataApp {
             loop {
                 let next_chunk = tokio::select! {
                     _ = ctx.cancel.cancelled() => return Err(AppError::Cancelled),
+                    _ = tokio::time::sleep_until(deadline)=>return Err(network_error("http_timeout","Total timeout exceeded")),
                     c = tokio::time::timeout(Duration::from_millis(idle_ms), stream.next()) => c,
                 };
                 match next_chunk {
                     Ok(Some(Ok(chunk))) => {
                         total_read += chunk.len() as u64;
-                        if total_read > max_bytes {
+                        if chunk.len() as u64 > remaining {
                             return Err(AppError::Validation(format!(
                                 "HTTP response exceeded max_bytes limit ({max_bytes} bytes)"
                             )));
                         }
-                        writer.write_chunk(&chunk).map_err(|e| AppError::Validation(e.to_string()))?;
+                        remaining -= chunk.len() as u64;
+                        writer
+                            .write_chunk(&chunk)
+                            .map_err(|e| AppError::Validation(e.to_string()))?;
                         if last_report.elapsed() >= Duration::from_millis(150) {
                             last_report = std::time::Instant::now();
                             let prog = content_len
@@ -366,20 +473,15 @@ impl BoxApp for FetchDataApp {
                                 .await;
                         }
                     }
-                    Ok(Some(Err(e))) => {
-                        return Err(AppError::Transient {
-                            code: "http_stream_error".into(),
-                            message: e.to_string(),
-                            retry_after_ms: None,
-                        });
+                    Ok(Some(Err(_))) => {
+                        return Err(network_error(
+                            "http_stream_error",
+                            "HTTP response interrupted",
+                        ));
                     }
                     Ok(None) => break,
                     Err(_) => {
-                        return Err(AppError::Transient {
-                            code: "http_idle_timeout".into(),
-                            message: format!("idle read timeout after {idle_ms}ms"),
-                            retry_after_ms: None,
-                        });
+                        return Err(network_error("http_idle_timeout", "Idle read timeout"));
                     }
                 }
             }
@@ -392,48 +494,65 @@ impl BoxApp for FetchDataApp {
             // Resolve next page URL if pagination enabled
             if pag_mode == "next_link_header" {
                 if let Some(lh) = link_header {
-                    next_url = parse_next_link(&lh);
+                    next_url = parse_next_link(&lh)
+                        .map(|next| {
+                            effective_url
+                                .join(&next)
+                                .map(|u| u.to_string())
+                                .map_err(|_| AppError::Validation("Invalid pagination URL".into()))
+                        })
+                        .transpose()?;
                 }
-            } else if pag_mode == "json_cursor" && staged.byte_size <= 16 * 1024 * 1024 {
+            } else if pag_mode == "json_cursor" {
+                if staged.byte_size > 16 * 1024 * 1024 {
+                    return Err(AppError::Validation(
+                        "JSON cursor page exceeds 16 MiB".into(),
+                    ));
+                }
                 let fp = ctx.staging.dir().join(&staged.staging_rel_name);
-                if let Ok(raw) = std::fs::read(&fp) {
-                    if let Ok(doc) = serde_json::from_slice::<Value>(&raw) {
-                        let mut cur = &doc;
-                        for seg in cursor_path.split('.') {
-                            cur = match cur.get(seg) {
-                                Some(v) => v,
-                                None => {
-                                    cur = &Value::Null;
-                                    break;
-                                }
-                            };
+                let raw = tokio::fs::read(&fp)
+                    .await
+                    .map_err(|_| AppError::Validation("Cannot read cursor page".into()))?;
+                let doc = serde_json::from_slice::<Value>(&raw)
+                    .map_err(|_| AppError::Validation("Invalid JSON cursor page".into()))?;
+                let mut cur = &doc;
+                for seg in cursor_path.split('.') {
+                    cur = match cur.get(seg) {
+                        Some(v) => v,
+                        None => {
+                            cur = &Value::Null;
+                            break;
                         }
-                        if let Some(cursor_val) = cur.as_str().filter(|s| !s.is_empty()) {
-                            if let Ok(mut parsed) = url::Url::parse(&current_url) {
-                                let pairs: Vec<(String, String)> = parsed
-                                    .query_pairs()
-                                    .filter(|(k, _)| k != cursor_param)
-                                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                                    .collect();
-                                {
-                                    let mut qp = parsed.query_pairs_mut();
-                                    qp.clear();
-                                    for (k, v) in pairs {
-                                        qp.append_pair(&k, &v);
-                                    }
-                                    qp.append_pair(cursor_param, cursor_val);
-                                }
-                                next_url = Some(parsed.to_string());
-                            }
+                    };
+                }
+                if let Some(cursor_val) = cur.as_str().filter(|s| !s.is_empty()) {
+                    let mut parsed = effective_url;
+                    let pairs: Vec<(String, String)> = parsed
+                        .query_pairs()
+                        .filter(|(k, _)| k != cursor_param)
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                    {
+                        let mut qp = parsed.query_pairs_mut();
+                        qp.clear();
+                        for (k, v) in pairs {
+                            qp.append_pair(&k, &v);
                         }
+                        qp.append_pair(cursor_param, cursor_val);
                     }
+                    next_url = Some(parsed.to_string());
                 }
             }
 
             ctx.stream
                 .emit(
                     StreamChunkKind::Status,
-                    format!("HTTP {} · {} bytes -> {}", status.as_u16(), staged.byte_size, staged.display_name),
+                    format!(
+                        "HTTP {} · {} bytes -> {}",
+                        status.as_u16(),
+                        staged.byte_size,
+                        staged.display_name
+                    ),
                 )
                 .await;
             staged_files.push(staged);

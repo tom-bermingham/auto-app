@@ -318,8 +318,8 @@ pub async fn import_project_bundle(
         }
     }
 
-    let toml_str = toml_str
-        .ok_or_else(|| CoreError::Validation("bundle missing project.auto.toml".into()))?;
+    let toml_str =
+        toml_str.ok_or_else(|| CoreError::Validation("bundle missing project.auto.toml".into()))?;
     let (proj, key_map) = import_project_toml(db, &toml_str, slug_override).await?;
 
     // Stage extracted binary assets as drafts for their respective `asset_table` boxes

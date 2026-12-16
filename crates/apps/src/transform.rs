@@ -230,7 +230,9 @@ impl BoxApp for TransformDataApp {
             .unwrap_or("")
             .trim();
         if expr.is_empty() {
-            return Err(AppError::Validation("transform_data requires a non-empty 'expression'".into()));
+            return Err(AppError::Validation(
+                "transform_data requires a non-empty 'expression'".into(),
+            ));
         }
         compile_jaq_filter(expr)?;
         Ok(raw.clone())
@@ -281,12 +283,13 @@ impl BoxApp for TransformDataApp {
             .clamp(50, 60_000);
 
         let filter = compile_jaq_filter(&expr)?;
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = || Instant::now() + Duration::from_millis(timeout_ms);
 
         let mut staged_files = Vec::new();
 
         match mode.as_str() {
             "collection" => {
+                let deadline = deadline();
                 // Edge-aliased collection: { "<edge_alias>": { "<filename>": <json>, ... }, ... }
                 let mut total_bytes = 0u64;
                 let max_collection_bytes = 64 * 1024 * 1024u64;
@@ -347,6 +350,7 @@ impl BoxApp for TransformDataApp {
             }
             "jsonl_stream" => {
                 for (idx, inp) in ctx.inputs.iter().enumerate() {
+                    let deadline = deadline();
                     if ctx.cancel.is_cancelled() {
                         return Err(AppError::Cancelled);
                     }
@@ -355,13 +359,7 @@ impl BoxApp for TransformDataApp {
                     } else {
                         format!("p{idx}_{}", inp.file.display_name)
                     };
-                    let mut writer = ctx
-                        .staging
-                        .begin_file(&out_fname, Some(&output_mime))
-                        .map_err(|e| AppError::Permanent {
-                            code: "staging_open".into(),
-                            message: e.to_string(),
-                        })?;
+                    let mut writer = None;
 
                     let file = StdFile::open(&inp.abs_path).map_err(|e| AppError::Permanent {
                         code: "input_open".into(),
@@ -378,7 +376,9 @@ impl BoxApp for TransformDataApp {
                         if Instant::now() > deadline {
                             return Err(AppError::Permanent {
                                 code: "transform_timeout".into(),
-                                message: format!("jsonl_stream exceeded {timeout_ms}ms at line {line_no}"),
+                                message: format!(
+                                    "jsonl_stream exceeded {timeout_ms}ms at line {line_no}"
+                                ),
                             });
                         }
                         let line = line_res.map_err(|e| AppError::Permanent {
@@ -401,6 +401,17 @@ impl BoxApp for TransformDataApp {
                             skipped += 1;
                             continue;
                         }
+                        let writer = match &mut writer {
+                            Some(w) => w,
+                            None => writer.insert(
+                                ctx.staging
+                                    .begin_file(&out_fname, Some(&output_mime))
+                                    .map_err(|e| AppError::Permanent {
+                                        code: "staging_open".into(),
+                                        message: e.to_string(),
+                                    })?,
+                            ),
+                        };
                         for v in vals {
                             let s = if output_format == "raw_text" {
                                 match v {
@@ -413,23 +424,28 @@ impl BoxApp for TransformDataApp {
                                     message: e.to_string(),
                                 })?
                             };
-                            writer.write_chunk(s.as_bytes()).map_err(|e| AppError::Validation(e.to_string()))?;
-                            writer.write_chunk(b"\n").map_err(|e| AppError::Validation(e.to_string()))?;
+                            writer
+                                .write_chunk(s.as_bytes())
+                                .map_err(|e| AppError::Validation(e.to_string()))?;
+                            writer
+                                .write_chunk(b"\n")
+                                .map_err(|e| AppError::Validation(e.to_string()))?;
                             emitted += 1;
                         }
                     }
 
-                    let sf = writer.finish().map_err(|e| AppError::Permanent {
-                        code: "staging_finish".into(),
-                        message: e.to_string(),
-                    })?;
                     ctx.stream
                         .emit(
                             StreamChunkKind::Status,
                             format!("jsonl_stream: emitted {emitted} records, skipped {skipped}"),
                         )
                         .await;
-                    staged_files.push(sf);
+                    if let Some(writer) = writer {
+                        staged_files.push(writer.finish().map_err(|e| AppError::Permanent {
+                            code: "staging_finish".into(),
+                            message: e.to_string(),
+                        })?);
+                    }
                 }
             }
             _ => {
@@ -443,6 +459,7 @@ impl BoxApp for TransformDataApp {
                     .collect();
 
                 for (idx, inp) in json_inputs.iter().enumerate() {
+                    let deadline = deadline();
                     if ctx.cancel.is_cancelled() {
                         return Err(AppError::Cancelled);
                     }
@@ -459,15 +476,16 @@ impl BoxApp for TransformDataApp {
 
                     let f_clone = filter.clone();
                     let fmt_clone = output_format.clone();
-                    let formatted = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
-                        let vals = eval_jaq_value(&f_clone, doc, deadline, 50_000)?;
-                        format_outputs(&vals, &fmt_clone)
-                    })
-                    .await
-                    .map_err(|e| AppError::Permanent {
-                        code: "cpu_join".into(),
-                        message: e.to_string(),
-                    })??;
+                    let formatted =
+                        tokio::task::spawn_blocking(move || -> Result<String, AppError> {
+                            let vals = eval_jaq_value(&f_clone, doc, deadline, 50_000)?;
+                            format_outputs(&vals, &fmt_clone)
+                        })
+                        .await
+                        .map_err(|e| AppError::Permanent {
+                            code: "cpu_join".into(),
+                            message: e.to_string(),
+                        })??;
 
                     if !formatted.is_empty() {
                         let fname = if json_inputs.len() == 1 {

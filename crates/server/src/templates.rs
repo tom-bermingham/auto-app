@@ -119,7 +119,7 @@ pub async fn instantiate_template(
                         "output_format": "json",
                         "output_filename": "offers_feed.json",
                         "output_media_type": "application/json",
-                        "expression": "(.pub[\"manifest.json\"].files // {}) as $urls | { generated_at: (.pub[\"manifest.json\"].published_at // null), offers: [(.pub[\"table.json\"].rows // [])[] | select(.active != false) | . + { asset_url: ($urls[.hero_asset].url // null) }] }"
+                        "expression": ".pub as $feed | { generated_at: $feed[\"manifest.json\"].published_at, offers: [$feed[\"table.json\"].rows[] | select(.active != false) | .hero_asset as $name | . + { asset_url: ($feed[\"manifest.json\"].files[$name]?.url? // null) }] }"
                     }),
                     200.0,
                     -40.0,
@@ -210,7 +210,8 @@ pub async fn instantiate_template(
                             { "name": "approved", "label": "Approved", "type": "boolean", "default": true },
                             { "name": "editorial_notes", "label": "Editorial Notes", "type": "textarea", "required": false }
                         ],
-                        "allow_files": false
+                        "allow_files": false,
+                        "passthrough_upstream": true
                     }),
                     60.0,
                     -40.0,
@@ -228,7 +229,7 @@ pub async fn instantiate_template(
                         "model": "gpt-4o",
                         "api_key_secret": "OPENAI_API_KEY",
                         "system_prompt": "Write a crisp, high-signal markdown brief preserving all citations.",
-                        "user_prompt_template": "Editorial notes: {{inputs.editorial_notes}}\nSynthesize the attached search results into a clear executive brief.",
+                        "user_prompt_template": "Editorial notes: {{inputs.review.editorial_notes}}\nSynthesize the attached search results into a clear executive brief.",
                         "attach_inputs": "multimodal_auto",
                         "output_mode": "markdown",
                         "output_filename": "brief.md"
@@ -263,7 +264,7 @@ pub async fn instantiate_template(
                 Ok(proj)
             }
 
-            _ => {
+            "subms-scheduled-pipeline" => {
                 let name = custom_name.unwrap_or("Sub-ms Scheduled Pipeline");
                 let pslug = make_unique_slug(name)?;
                 let proj = queries::create_project(conn, name, &pslug, Some(7))?;
@@ -343,6 +344,7 @@ pub async fn instantiate_template(
                 queries::create_edge(conn, &proj.id, &b3.id, "out", &b4.id, "in", EdgeKind::Data, Some("norm"), None, None)?;
                 Ok(proj)
             }
+            _=>Err(auto_core::error::CoreError::NotFound("unknown starter template".into()))
         }
     })
     .await

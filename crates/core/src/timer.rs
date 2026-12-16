@@ -96,7 +96,10 @@ pub fn plan_due_ticks(
             let start_idx = total_due - cap;
             let mut fire = Vec::with_capacity(cap as usize);
             for i in start_idx..total_due {
-                fire.push((next_due_ms + i * interval, if i == start_idx { start_idx } else { 0 }));
+                fire.push((
+                    next_due_ms + i * interval,
+                    if i == start_idx { start_idx } else { 0 },
+                ));
             }
             DueTickPlan {
                 fire_instants: fire,

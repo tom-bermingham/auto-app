@@ -63,11 +63,19 @@ impl BoxApp for TimerApp {
     }
 
     fn validate_config(&self, raw: &Value) -> Result<Value, AppError> {
-        let interval = raw
-            .get("interval_ms")
-            .and_then(|v| v.as_i64())
-            .or_else(|| raw.get("interval_seconds").and_then(|v| v.as_i64()).map(|s| s * 1000))
-            .unwrap_or(900_000);
+        if !jsonschema::JSONSchema::compile(&self.config_schema())
+            .unwrap()
+            .is_valid(raw)
+        {
+            return Err(AppError::Validation("Invalid timer configuration".into()));
+        }
+        let interval = if let Some(ms) = raw.get("interval_ms") {
+            ms.as_i64()
+        } else {
+            raw.get("interval_seconds")
+                .map_or(Some(900_000), |s| s.as_i64()?.checked_mul(1000))
+        }
+        .ok_or_else(|| AppError::Validation("Invalid timer interval".into()))?;
         if interval < 1000 {
             return Err(AppError::Validation(
                 "timer interval must be at least 1 second (1000 ms)".into(),

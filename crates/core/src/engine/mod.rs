@@ -256,10 +256,8 @@ impl Engine {
         if self.is_restored_paused()? {
             return Err(CoreError::RestoredPaused);
         }
-        self.fs_store.check_disk_headroom(
-            self.config.disk_reserve_bytes,
-            self.config.disk_reserve_pct,
-        )?;
+        self.fs_store
+            .check_disk_headroom(self.config.disk_reserve_bytes, self.config.disk_reserve_pct)?;
 
         let apps = self.apps.clone();
         let per_box_cap = self.config.per_box_queue_cap as i64;
@@ -505,7 +503,9 @@ impl Engine {
             })
             .await?;
 
-        self.metrics.run_ack_us.record(t0.elapsed().as_micros() as u64);
+        self.metrics
+            .run_ack_us
+            .record(t0.elapsed().as_micros() as u64);
 
         if let Some(ev) = event_opt {
             self.metrics.queued_triggers.fetch_add(1, Ordering::Relaxed);
@@ -846,7 +846,12 @@ impl Engine {
         exec: Execution,
         active_cancel: &Arc<Mutex<Option<(String, CancellationToken)>>>,
     ) {
-        let Some(box_node) = self.db.read(|c| queries::get_box(c, &exec.box_id)).ok().flatten() else {
+        let Some(box_node) = self
+            .db
+            .read(|c| queries::get_box(c, &exec.box_id))
+            .ok()
+            .flatten()
+        else {
             return;
         };
         let Some(app) = self.apps.get(&box_node.app_id) else {
@@ -1002,7 +1007,9 @@ impl Engine {
             let dispatch_lag_us = (now_ms() - exec.queued_at).max(0) as u64 * 1000;
             self.metrics.dispatch_us.record(dispatch_lag_us);
             self.metrics.active_workers.fetch_add(1, Ordering::Relaxed);
-            self.metrics.executions_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .executions_total
+                .fetch_add(1, Ordering::Relaxed);
 
             // Reset 64 KB active stream ring buffer for this box
             let ring = Arc::new(Mutex::new(StreamRing::new(64 * 1024)));
@@ -1286,11 +1293,21 @@ impl Engine {
                                     for rel in draft_rels {
                                         self.fs_store.remove_draft_file(&rel);
                                     }
-                                    self.metrics.executions_succeeded.fetch_add(1, Ordering::Relaxed);
-                                    self.metrics.bytes_written_total.fetch_add(total_bytes as u64, Ordering::Relaxed);
-                                    self.metrics.ai_tokens_in_total.fetch_add(output.ai.tokens_in, Ordering::Relaxed);
-                                    self.metrics.ai_tokens_out_total.fetch_add(output.ai.tokens_out, Ordering::Relaxed);
-                                    self.metrics.ai_cost_microusd_total.fetch_add(output.ai.cost_microusd, Ordering::Relaxed);
+                                    self.metrics
+                                        .executions_succeeded
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.metrics
+                                        .bytes_written_total
+                                        .fetch_add(total_bytes as u64, Ordering::Relaxed);
+                                    self.metrics
+                                        .ai_tokens_in_total
+                                        .fetch_add(output.ai.tokens_in, Ordering::Relaxed);
+                                    self.metrics
+                                        .ai_tokens_out_total
+                                        .fetch_add(output.ai.tokens_out, Ordering::Relaxed);
+                                    self.metrics
+                                        .ai_cost_microusd_total
+                                        .fetch_add(output.ai.cost_microusd, Ordering::Relaxed);
                                     if output.ai.cache_hit {
                                         self.metrics.ai_cache_hits.fetch_add(1, Ordering::Relaxed);
                                     }
@@ -1304,8 +1321,10 @@ impl Engine {
                                         progress: 1.0,
                                         gen_seq: gen_seq as u32,
                                         file_count: file_count as u32,
-                                        last_duration_us: duration_us.clamp(0, u32::MAX as i64) as u32,
-                                        cost_microusd: output.ai.cost_microusd.min(u32::MAX as u64) as u32,
+                                        last_duration_us: duration_us.clamp(0, u32::MAX as i64)
+                                            as u32,
+                                        cost_microusd: output.ai.cost_microusd.min(u32::MAX as u64)
+                                            as u32,
                                     });
                                     let _ = self.events_tx.send(EngineEvent::EventAppended {
                                         project_id: exec.project_id.clone(),
@@ -1401,7 +1420,8 @@ impl Engine {
                             RetryDecision::RetryAfterMs(ms) => ms,
                             _ => 1000,
                         };
-                        let backoff_ms = (base_ms * (1u64 << ((attempt_no - 1) * 2).min(6))).min(60_000);
+                        let backoff_ms =
+                            (base_ms * (1u64 << ((attempt_no - 1) * 2).min(6))).min(60_000);
                         let eid = exec.id.clone();
                         let _ = self
                             .db
@@ -1436,24 +1456,50 @@ impl Engine {
         app: Arc<dyn BoxApp>,
         stream_tx: mpsc::Sender<StreamEvent>,
         cancel: CancellationToken,
-    ) -> Result<(crate::fs_store::StagingArea, AppOutput), (Option<crate::fs_store::StagingArea>, AppError)>
-    {
+    ) -> Result<
+        (crate::fs_store::StagingArea, AppOutput),
+        (Option<crate::fs_store::StagingArea>, AppError),
+    > {
         let config = self
             .db
             .read(|c| queries::get_config_version(c, &exec.config_version_id))
-            .map_err(|e| (None, AppError::Permanent { code: "config_missing".into(), message: e.to_string() }))?;
+            .map_err(|e| {
+                (
+                    None,
+                    AppError::Permanent {
+                        code: "config_missing".into(),
+                        message: e.to_string(),
+                    },
+                )
+            })?;
 
         let raw_inputs = self
             .db
             .read(|c| queries::list_execution_inputs(c, &exec.id))
-            .map_err(|e| (None, AppError::Permanent { code: "inputs_error".into(), message: e.to_string() }))?;
+            .map_err(|e| {
+                (
+                    None,
+                    AppError::Permanent {
+                        code: "inputs_error".into(),
+                        message: e.to_string(),
+                    },
+                )
+            })?;
 
         let mut input_handles = Vec::with_capacity(raw_inputs.len());
         for ri in raw_inputs {
             let f = self
                 .db
                 .read(|c| queries::get_file_record(c, &ri.file_id))
-                .map_err(|e| (None, AppError::Permanent { code: "file_lookup".into(), message: e.to_string() }))?
+                .map_err(|e| {
+                    (
+                        None,
+                        AppError::Permanent {
+                            code: "file_lookup".into(),
+                            message: e.to_string(),
+                        },
+                    )
+                })?
                 .ok_or_else(|| {
                     (
                         None,
@@ -1484,21 +1530,20 @@ impl Engine {
         }
 
         // Previous generation files (used by `asset_table` for zero-copy reflink retention)
-        let prev_gen_files: Vec<(FileRecord, PathBuf)> = if let Some(ref last_gid) =
-            box_node.last_success_generation_id
-        {
-            self.db
-                .read(|c| queries::list_generation_files(c, last_gid))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| {
-                    let p = self.fs_store.resolve_rel(&f.rel_path);
-                    (f, p)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let prev_gen_files: Vec<(FileRecord, PathBuf)> =
+            if let Some(ref last_gid) = box_node.last_success_generation_id {
+                self.db
+                    .read(|c| queries::list_generation_files(c, last_gid))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|f| {
+                        let p = self.fs_store.resolve_rel(&f.rel_path);
+                        (f, p)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let drafts = if box_node.app_id == "asset_table" {
             self.db
@@ -1508,10 +1553,15 @@ impl Engine {
             Vec::new()
         };
 
-        let mut staging = self
-            .fs_store
-            .create_staging(attempt_id)
-            .map_err(|e| (None, AppError::Permanent { code: "staging_error".into(), message: e.to_string() }))?;
+        let mut staging = self.fs_store.create_staging(attempt_id).map_err(|e| {
+            (
+                None,
+                AppError::Permanent {
+                    code: "staging_error".into(),
+                    message: e.to_string(),
+                },
+            )
+        })?;
 
         let redactor = Arc::new(SecretRedactor::new());
         let secrets = Arc::new(DbSecretResolver {
@@ -1531,8 +1581,12 @@ impl Engine {
         let fs_for_cache = self.fs_store.clone();
         let cache_lookup: Arc<dyn Fn(&str) -> Option<Vec<(FileRecord, PathBuf)>> + Send + Sync> =
             Arc::new(move |key: &str| {
-                let gid = db_for_cache.read(|c| queries::lookup_ai_cache(c, key)).ok()??;
-                let files = db_for_cache.read(|c| queries::list_generation_files(c, &gid)).ok()?;
+                let gid = db_for_cache
+                    .read(|c| queries::lookup_ai_cache(c, key))
+                    .ok()??;
+                let files = db_for_cache
+                    .read(|c| queries::list_generation_files(c, &gid))
+                    .ok()?;
                 let mapped: Vec<_> = files
                     .into_iter()
                     .map(|f| {
@@ -1678,7 +1732,9 @@ impl Engine {
             .await;
 
         if terminal {
-            self.metrics.executions_failed.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .executions_failed
+                .fetch_add(1, Ordering::Relaxed);
             let _ = self.events_tx.send(EngineEvent::BoxState {
                 project_id: exec.project_id.clone(),
                 box_id: exec.box_id.clone(),
@@ -1920,7 +1976,10 @@ impl Engine {
     }
 
     /// Reevaluate any downstream `waiting_inputs` executions after `source_box_id` commits.
-    pub async fn reevaluate_waiting_inputs(self: &Arc<Self>, source_box_id: &str) -> CoreResult<()> {
+    pub async fn reevaluate_waiting_inputs(
+        self: &Arc<Self>,
+        source_box_id: &str,
+    ) -> CoreResult<()> {
         let src_id = source_box_id.to_string();
         let woken: Vec<String> = self
             .db
@@ -2043,7 +2102,10 @@ impl Engine {
             }
 
             let now = now_ms();
-            let due = self.db.read(|c| queries::list_due_timers(c, now)).unwrap_or_default();
+            let due = self
+                .db
+                .read(|c| queries::list_due_timers(c, now))
+                .unwrap_or_default();
             for ts in due {
                 let plan = crate::timer::plan_due_ticks(
                     ts.anchor_utc_ms,
@@ -2200,13 +2262,13 @@ impl SecretResolver for DbSecretResolver {
             })?
             .ok_or_else(|| AppError::Validation(format!("secret '{}' not found in vault", name)))?;
 
-        let plaintext = self
-            .vault
-            .decrypt_string(&row.0, &row.1)
-            .map_err(|e| AppError::Permanent {
-                code: "secret_decrypt_error".into(),
-                message: e.to_string(),
-            })?;
+        let plaintext =
+            self.vault
+                .decrypt_string(&row.0, &row.1)
+                .map_err(|e| AppError::Permanent {
+                    code: "secret_decrypt_error".into(),
+                    message: e.to_string(),
+                })?;
         self.redactor.register(name, plaintext.clone());
         Ok(plaintext)
     }
@@ -2261,13 +2323,13 @@ impl CapabilityProvider for DbCapabilityProvider {
 
         let token_plain = generate_capability_token();
         let token_hash = sha256_hex(token_plain.as_bytes());
-        let (ct, nonce) = self
-            .vault
-            .encrypt_string(&token_plain)
-            .map_err(|e| AppError::Permanent {
-                code: "capability_encrypt".into(),
-                message: e.to_string(),
-            })?;
+        let (ct, nonce) =
+            self.vault
+                .encrypt_string(&token_plain)
+                .map_err(|e| AppError::Permanent {
+                    code: "capability_encrypt".into(),
+                    message: e.to_string(),
+                })?;
         let kv = self.vault.key_version();
         let pid = self.project_id.clone();
         let bid = self.box_id.clone();

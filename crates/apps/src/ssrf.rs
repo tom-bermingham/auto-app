@@ -13,7 +13,10 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_blocked_v4(v4);
             }
-            v6.is_loopback()
+            v6.to_ipv4().is_some()
+                || v6.segments()[..2] == [0x64, 0xff9b]
+                || v6.segments()[0] == 0x2002
+                || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_ula_v6(v6)
@@ -25,6 +28,7 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 fn is_blocked_v4(v4: Ipv4Addr) -> bool {
     let oct = v4.octets();
     v4.is_loopback()
+        || oct[0] == 0 || oct[0] >= 240 || oct[..3] == [192,0,0]
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
@@ -54,13 +58,11 @@ pub fn is_allowlisted(host: &str, ip: Option<IpAddr>, allowlist: &[String]) -> b
         if e == "*" {
             return true;
         }
-        // Match host or host:port prefix
-        let e_host = e.split(':').next().unwrap_or(&e);
-        if h_lower == e || h_lower == e_host {
+        if h_lower == e {
             return true;
         }
         if let Some(ip_addr) = ip {
-            if ip_addr.to_string() == e_host || ip_addr.to_string() == e {
+            if ip_addr.to_string() == e || cidr_contains(&e, ip_addr) {
                 return true;
             }
         }
@@ -68,10 +70,45 @@ pub fn is_allowlisted(host: &str, ip: Option<IpAddr>, allowlist: &[String]) -> b
     false
 }
 
+fn cidr_contains(entry: &str, ip: IpAddr) -> bool {
+    let Some((net, bits)) = entry.split_once('/') else {
+        return false;
+    };
+    let Ok(bits) = bits.parse::<u32>() else {
+        return false;
+    };
+    match (net.parse::<IpAddr>(), ip) {
+        (Ok(IpAddr::V4(net)), IpAddr::V4(addr)) => {
+            (u32::from(net) ^ u32::from(addr)).leading_zeros() >= bits
+        }
+        (Ok(IpAddr::V6(net)), IpAddr::V6(addr)) => {
+            (u128::from(net) ^ u128::from(addr)).leading_zeros() >= bits
+        }
+        _ => false,
+    }
+}
+
+// reqwest's DNS callback receives only the hostname. Scope port-specific
+// exceptions to this origin before constructing its resolver.
+fn scoped(allowlist: &[String], url: &Url) -> Vec<String> {
+    allowlist
+        .iter()
+        .filter_map(|entry| {
+            let e = entry.trim();
+            if e.parse::<IpAddr>().is_err() && !e.contains('/') {
+                if let Some((host, port)) = e.rsplit_once(':') {
+                    return (port.parse::<u16>().ok() == url.port_or_known_default())
+                        .then(|| host.to_owned());
+                }
+            }
+            Some(e.to_owned())
+        })
+        .collect()
+}
+
 /// Validate URL scheme, reject embedded userinfo credentials, and reject blocked literal IPs.
 pub fn validate_url_static(raw_url: &str, allowlist: &[String]) -> Result<Url, AppError> {
-    let url = Url::parse(raw_url)
-        .map_err(|e| AppError::Validation(format!("invalid URL '{raw_url}': {e}")))?;
+    let url = Url::parse(raw_url).map_err(|_| AppError::Validation("invalid URL".into()))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(AppError::Validation(format!(
             "disallowed URL scheme '{}' (only http and https are allowed)",
@@ -87,7 +124,7 @@ pub fn validate_url_static(raw_url: &str, allowlist: &[String]) -> Result<Url, A
         .host_str()
         .ok_or_else(|| AppError::Validation("URL missing host".into()))?;
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        if is_blocked_ip(ip) && !is_allowlisted(host, Some(ip), allowlist) {
+        if is_blocked_ip(ip) && !is_allowlisted(host, Some(ip), &scoped(allowlist, &url)) {
             return Err(AppError::Validation(format!(
                 "SSRF guard blocked private/loopback IP '{ip}'"
             )));
@@ -125,7 +162,8 @@ impl Resolve for SsrfSafeResolver {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!("SSRF guard blocked resolved IP {ip} for host '{host}'"),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
                 safe.push(addr);
             }
@@ -133,7 +171,8 @@ impl Resolve for SsrfSafeResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     format!("DNS returned no addresses for '{host}'"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let iter: Addrs = Box::new(safe.into_iter());
             Ok(iter)
@@ -149,8 +188,15 @@ pub fn build_ssrf_safe_client(
 ) -> Result<reqwest::Client, AppError> {
     let allow_copy = allowlist.to_vec();
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max_redirects {
+        if attempt.previous().len() > max_redirects {
             return attempt.error("exceeded max redirect hops");
+        }
+        if attempt
+            .previous()
+            .iter()
+            .any(|u| u.origin() != attempt.url().origin())
+        {
+            return attempt.error("cross-origin redirect refused");
         }
         if let Err(e) = validate_url_static(attempt.url().as_str(), &allow_copy) {
             return attempt.error(e.to_string());
@@ -159,9 +205,12 @@ pub fn build_ssrf_safe_client(
     });
 
     reqwest::Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .referer(false)
         .dns_resolver(Arc::new(SsrfSafeResolver::new(allowlist.to_vec())))
-        .connect_timeout(std::time::Duration::from_millis(connect_timeout_ms.max(500)))
-        .timeout(std::time::Duration::from_millis(total_timeout_ms.max(1000)))
+        .connect_timeout(std::time::Duration::from_millis(connect_timeout_ms))
+        .timeout(std::time::Duration::from_millis(total_timeout_ms))
         .redirect(policy)
         .user_agent("AUTO-Engine/0.1")
         .build()
@@ -169,4 +218,23 @@ pub fn build_ssrf_safe_client(
             code: "http_client_init".into(),
             message: e.to_string(),
         })
+}
+
+pub(crate) fn client_for(
+    url: &Url,
+    allowlist: &[String],
+    connect: u64,
+    total: u64,
+    hops: usize,
+) -> Result<reqwest::Client, AppError> {
+    build_ssrf_safe_client(&scoped(allowlist, url), connect, total, hops)
+}
+
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    if let Ok(s) = raw.parse::<u64>() {
+        return Some(s.min(60) * 1000);
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    Some((date.timestamp_millis() - chrono::Utc::now().timestamp_millis()).clamp(0, 60000) as u64)
 }

@@ -12,7 +12,7 @@ use auto_core::model::*;
 use auto_core::portable::{
     export_project_bundle, export_project_toml, import_project_bundle, import_project_toml,
 };
-use auto_core::vault::{generate_capability_token, generate_session_token, sha256_hex};
+use auto_core::vault::{generate_api_token, generate_capability_token, sha256_hex};
 use auto_core::{new_ulid, now_ms};
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
@@ -38,27 +38,45 @@ pub async fn auth_login(
     State(state): State<AppState>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<Response> {
-    let user = state
+    let (user, password_hash) = state
         .db
         .read(|conn| queries::get_user_by_username(conn, req.username.trim()))?
         .ok_or_else(|| ApiError::unauthorized("invalid username or password"))?;
-    if user.disabled_at.is_some() || !verify_password(&req.password, &user.password_hash) {
+    if user.disabled_at.is_some()
+        || !tokio::task::spawn_blocking(move || verify_password(&req.password, &password_hash))
+            .await
+            .map_err(|_| ApiError::internal("password verification failed"))?
+    {
         return Err(ApiError::unauthorized("invalid username or password"));
     }
 
-    let raw_token = generate_session_token();
+    let raw_token = generate_api_token();
     let token_hash = sha256_hex(raw_token.as_bytes());
-    let csrf_token = generate_session_token();
+    let csrf_token = generate_api_token();
     let uid = user.id.clone();
     let csrf_c = csrf_token.clone();
     let ttl_ms = 14 * 86_400_000i64;
     state
         .db
-        .write(move |conn| queries::create_session(conn, &uid, &token_hash, &csrf_c, ttl_ms))
+        .write(move |conn| {
+            queries::create_session(
+                conn,
+                &token_hash,
+                &uid,
+                "cookie",
+                Some(&csrf_c),
+                Some(now_ms() + ttl_ms),
+            )
+        })
         .await?;
 
+    let secure = if state.config.public_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "{SESSION_COOKIE_NAME}={raw_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
+        "{SESSION_COOKIE_NAME}={raw_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{secure}"
     );
     let body = Json(json!({
         "user": { "id": user.id, "username": user.username },
@@ -68,6 +86,7 @@ pub async fn auth_login(
 }
 
 pub async fn auth_logout(
+    _user: AuthUser,
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> ApiResult<Response> {
@@ -110,7 +129,7 @@ pub async fn auth_status(State(state): State<AppState>) -> ApiResult<Json<Value>
 // =========================================================================
 
 pub async fn list_apps(_user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({ "apps": state.apps.catalog() })))
+    Ok(Json(json!({ "apps": state.apps.list_meta() })))
 }
 
 pub async fn get_templates(_user: AuthUser) -> ApiResult<Json<Value>> {
@@ -130,7 +149,7 @@ pub async fn post_instantiate_template(
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:write")?;
     let custom_name = body.and_then(|b| b.0.name);
-    let proj = instantiate_template(&state.db, &slug, custom_name.as_deref())?;
+    let proj = instantiate_template(&state.db, &slug, custom_name.as_deref()).await?;
     Ok(Json(json!({ "project": proj })))
 }
 
@@ -138,10 +157,26 @@ pub async fn post_instantiate_template(
 // Projects & Graph
 // =========================================================================
 
-pub async fn list_projects(user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<Value>> {
+pub async fn list_projects(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Value>> {
     user.require_scope("projects:read")?;
     let projects = state.db.read(queries::list_projects)?;
     Ok(Json(json!({ "projects": projects })))
+}
+
+pub async fn get_project(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Value>> {
+    user.require_scope("projects:read")?;
+    let project = state
+        .db
+        .read(|c| queries::get_project(c, &id))?
+        .ok_or_else(|| ApiError::not_found("project not found"))?;
+    Ok(Json(json!({"project":project})))
 }
 
 #[derive(Deserialize)]
@@ -162,7 +197,7 @@ pub async fn create_project(
         return Err(ApiError::bad_request("project name cannot be empty"));
     }
     let proj = if let Some(ref tpl) = req.template {
-        instantiate_template(&state.db, tpl, Some(req.name.trim()))?
+        instantiate_template(&state.db, tpl, Some(req.name.trim())).await?
     } else {
         let nm = req.name.trim().to_string();
         let slug = req
@@ -203,18 +238,14 @@ pub async fn patch_project(
     let proj = state
         .db
         .write(move |conn| {
-            let dur = req
-                .durability_override
-                .as_ref()
-                .map(|o| o.as_deref());
-            queries::update_project(
-                conn,
-                &id,
-                req.name.as_deref(),
-                dur,
-                req.retention_days,
-                req.disk_quota_bytes,
-            )
+            let dur = req.durability_override.as_ref().map(|o| o.as_deref());
+            if let Some(quota) = req.disk_quota_bytes {
+                conn.execute(
+                    "UPDATE projects SET disk_quota_bytes=?1 WHERE id=?2",
+                    params![quota.unwrap_or(10737418240), id],
+                )?;
+            }
+            queries::update_project(conn, &id, req.name.as_deref(), dur, req.retention_days)
         })
         .await?;
     Ok(Json(json!({ "project": proj })))
@@ -231,6 +262,23 @@ pub async fn delete_project(
         .write(move |conn| queries::archive_project(conn, &id))
         .await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn patch_graph(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<GraphSnapshot>> {
+    user.require_scope("projects:write")?;
+    user.require_scope("projects:read")?;
+    crate::ws::patch_graph(&state, id.clone(), user.user_id, body)
+        .await
+        .map_err(|e| match e {
+            auto_core::error::CoreError::Json(e) => ApiError::bad_request(e.to_string()),
+            other => other.into(),
+        })?;
+    Ok(Json(build_graph_snapshot(&state, &id)?))
 }
 
 pub async fn get_project_graph(
@@ -253,7 +301,8 @@ pub struct CreateBoxReq {
     pub name: Option<String>,
     pub pos_x: Option<f64>,
     pub pos_y: Option<f64>,
-    pub config_json: Option<Value>,
+    #[serde(alias = "config_json")]
+    pub config: Option<Value>,
     pub fan_in_policy: Option<String>,
 }
 
@@ -268,7 +317,12 @@ pub async fn create_box(
         .apps
         .get(&req.app_id)
         .ok_or_else(|| ApiError::bad_request(format!("unknown app_id '{}'", req.app_id)))?;
-    let cfg = req.config_json.unwrap_or_else(|| app.default_config());
+    let cfg = match req.config {
+        Some(raw) => app
+            .validate_config(&raw)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?,
+        None => app.default_config(),
+    };
     let name = req
         .name
         .filter(|s| !s.trim().is_empty())
@@ -279,7 +333,7 @@ pub async fn create_box(
         .fan_in_policy
         .as_deref()
         .map(FanInPolicy::from_str)
-        .unwrap_or(FanInPolicy::LatestAll);
+        .unwrap_or(FanInPolicy::Fifo);
     let pid = project_id.clone();
     let app_id = req.app_id.clone();
 
@@ -288,7 +342,30 @@ pub async fn create_box(
         .write(move |conn| {
             let proj = queries::get_project(conn, &pid)?
                 .ok_or_else(|| auto_core::error::CoreError::NotFound("project not found".into()))?;
-            queries::create_box(conn, &proj.id, &name, &app_id, 1, &cfg, x, y, fan_in)
+            let result = queries::create_box(
+                conn,
+                &proj.id,
+                &name,
+                &app_id,
+                app.version().into(),
+                &cfg,
+                x,
+                y,
+                fan_in,
+            )?;
+            queries::append_event(
+                conn,
+                &proj.id,
+                Some(&result.0.id),
+                None,
+                None,
+                Some(&user.user_id),
+                "box.created",
+                None,
+                None,
+                &json!({"graph_rev":result.1}),
+            )?;
+            Ok(result)
         })
         .await?;
 
@@ -329,8 +406,14 @@ pub async fn get_box_detail(
                 .decrypt(&c.token_ciphertext, &c.token_nonce)
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok());
-            let prefix = if c.kind == CapabilityKind::Form { "f" } else { "p" };
-            let url = token_opt.as_ref().map(|t| format!("{pub_base}/{prefix}/{t}"));
+            let prefix = if c.kind == CapabilityKind::PublicForm {
+                "f"
+            } else {
+                "p"
+            };
+            let url = token_opt
+                .as_ref()
+                .map(|t| format!("{pub_base}/{prefix}/{t}"));
             json!({
                 "id": c.id,
                 "kind": c.kind.as_str(),
@@ -360,7 +443,8 @@ pub struct PatchBoxReq {
     pub name: Option<String>,
     pub pos_x: Option<f64>,
     pub pos_y: Option<f64>,
-    pub config_json: Option<Value>,
+    #[serde(alias = "config_json")]
+    pub config: Option<Value>,
     pub fan_in_policy: Option<String>,
     pub enabled: Option<bool>,
 }
@@ -378,7 +462,7 @@ pub async fn patch_box(
         .read(|conn| queries::get_box(conn, &box_id))?
         .ok_or_else(|| ApiError::not_found("box not found"))?;
 
-    if let Some(ref cfg) = req.config_json {
+    if let Some(ref cfg) = req.config {
         if let Some(app) = state.apps.get(&existing.app_id) {
             app.validate_config(cfg)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -386,26 +470,63 @@ pub async fn patch_box(
     }
 
     let fp = req.fan_in_policy.as_deref().map(FanInPolicy::from_str);
-    let cfg_to_save = req.config_json.unwrap_or_else(|| existing.config_json.clone());
+    let position_only =
+        req.config.is_none() && req.name.is_none() && fp.is_none() && req.enabled.is_none();
+    let cfg_to_save = req.config.unwrap_or_else(|| existing.config.clone());
     let bid = box_id.clone();
 
     let (updated, rev) = state
         .db
         .write(move |conn| {
-            let (mut b, mut rev) = queries::update_box_config(
+            if position_only {
+                let mut b = queries::get_box(conn, &bid)?
+                    .ok_or_else(|| auto_core::error::CoreError::NotFound("box not found".into()))?;
+                b.pos_x = req.pos_x.unwrap_or(b.pos_x);
+                b.pos_y = req.pos_y.unwrap_or(b.pos_y);
+                let rev = queries::move_boxes(conn, &b.project_id, &[(bid, b.pos_x, b.pos_y)])?;
+                queries::append_event(
+                    conn,
+                    &b.project_id,
+                    Some(&b.id),
+                    None,
+                    None,
+                    Some(&user.user_id),
+                    "box.moved",
+                    None,
+                    None,
+                    &json!({"graph_rev":rev}),
+                )?;
+                return Ok((b, rev));
+            }
+            let (mut b, rev) = queries::update_box_config(
                 conn,
                 &bid,
-                req.expected_config_rev,
+                req.expected_config_rev.or(Some(existing.config_rev)),
                 &cfg_to_save,
                 req.name.as_deref(),
                 fp,
                 req.enabled,
             )?;
-            if let (Some(x), Some(y)) = (req.pos_x, req.pos_y) {
-                rev = queries::move_boxes(conn, &b.project_id, &[(b.id.clone(), x, y)])?;
-                b.pos_x = x;
-                b.pos_y = y;
+            if req.pos_x.is_some() || req.pos_y.is_some() {
+                b.pos_x = req.pos_x.unwrap_or(b.pos_x);
+                b.pos_y = req.pos_y.unwrap_or(b.pos_y);
+                conn.execute(
+                    "UPDATE boxes SET pos_x=?1,pos_y=?2 WHERE id=?3",
+                    params![b.pos_x, b.pos_y, b.id],
+                )?;
             }
+            queries::append_event(
+                conn,
+                &b.project_id,
+                Some(&b.id),
+                None,
+                None,
+                Some(&user.user_id),
+                "box.updated",
+                None,
+                None,
+                &json!({"graph_rev":rev}),
+            )?;
             Ok((b, rev))
         })
         .await?;
@@ -431,7 +552,22 @@ pub async fn delete_box(
     let bid = box_id.clone();
     let (project_id, rev) = state
         .db
-        .write(move |conn| queries::tombstone_box(conn, &bid))
+        .write(move |conn| {
+            let result = queries::tombstone_box(conn, &bid)?;
+            queries::append_event(
+                conn,
+                &result.0,
+                Some(&bid),
+                None,
+                None,
+                Some(&user.user_id),
+                "box.deleted",
+                None,
+                None,
+                &json!({"graph_rev":result.1}),
+            )?;
+            Ok(result)
+        })
         .await?;
     state.ws_hub.notify_graph_delta(
         &project_id,
@@ -478,7 +614,7 @@ pub async fn create_edge(
         .write(move |conn| {
             let proj = queries::get_project(conn, &pid)?
                 .ok_or_else(|| auto_core::error::CoreError::NotFound("project not found".into()))?;
-            queries::create_edge(
+            let result = queries::create_edge(
                 conn,
                 &proj.id,
                 &req.source_box_id,
@@ -489,7 +625,20 @@ pub async fn create_edge(
                 req.alias.as_deref(),
                 req.filename_filter.as_deref(),
                 req.media_type_filter.as_deref(),
-            )
+            )?;
+            queries::append_event(
+                conn,
+                &proj.id,
+                None,
+                None,
+                None,
+                Some(&user.user_id),
+                "edge.created",
+                None,
+                None,
+                &json!({"graph_rev":result.1,"edge_id":result.0.id}),
+            )?;
+            Ok(result)
         })
         .await?;
 
@@ -522,7 +671,21 @@ pub async fn patch_edge(
         .write(move |conn| {
             let ff = req.filename_filter.as_ref().map(|o| o.as_deref());
             let mf = req.media_type_filter.as_ref().map(|o| o.as_deref());
-            queries::update_edge(conn, &edge_id, req.alias.as_deref(), ff, mf, req.enabled)
+            let result =
+                queries::update_edge(conn, &edge_id, req.alias.as_deref(), ff, mf, req.enabled)?;
+            queries::append_event(
+                conn,
+                &result.0.project_id,
+                None,
+                None,
+                None,
+                Some(&user.user_id),
+                "edge.updated",
+                None,
+                None,
+                &json!({"graph_rev":result.1,"edge_id":edge_id}),
+            )?;
+            Ok(result)
         })
         .await?;
     state.ws_hub.notify_graph_delta(
@@ -543,7 +706,22 @@ pub async fn delete_edge(
     let eid = edge_id.clone();
     let (project_id, rev) = state
         .db
-        .write(move |conn| queries::delete_edge(conn, &eid))
+        .write(move |conn| {
+            let result = queries::delete_edge(conn, &eid)?;
+            queries::append_event(
+                conn,
+                &result.0,
+                None,
+                None,
+                None,
+                Some(&user.user_id),
+                "edge.deleted",
+                None,
+                None,
+                &json!({"graph_rev":result.1,"edge_id":eid}),
+            )?;
+            Ok(result)
+        })
         .await?;
     state.ws_hub.notify_graph_delta(
         &project_id,
@@ -565,34 +743,116 @@ pub struct RunBoxBody {
     pub form_payload: Option<Value>,
 }
 
+pub(crate) fn validate_json_uploads(payload: &Value) -> ApiResult<()> {
+    for upload in payload["uploaded_files"].as_array().into_iter().flatten() {
+        if upload.get("local_path").is_some() || upload.get("staged_rel_path").is_some() {
+            return Err(ApiError::bad_request(
+                "use multipart or base64 for file uploads",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn execution_path(state: &AppState, id: String) -> ApiResult<Path<(String, String)>> {
+    let run = state
+        .db
+        .read(|c| queries::get_execution(c, &id))?
+        .ok_or_else(|| ApiError::not_found("execution not found"))?;
+    Ok(Path((run.box_id, id)))
+}
+pub async fn execution_cancel(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Value>> {
+    cancel_run(user, execution_path(&state, id)?, State(state)).await
+}
+pub async fn execution_retry(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Value>> {
+    retry_exact_run(user, execution_path(&state, id)?, State(state)).await
+}
+pub async fn execution_submit(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> ApiResult<Json<Value>> {
+    use axum::extract::FromRequest;
+    let path = execution_path(&state, id)?;
+    if request
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data"))
+    {
+        let form = Multipart::from_request(request, &state)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        submit_hitl_multipart(user, path, State(state), form).await
+    } else {
+        let body = Json::<Value>::from_request(request, &state)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        submit_hitl_json(user, path, State(state), body).await
+    }
+}
+
 pub async fn run_box_json(
     user: AuthUser,
     Path(box_id): Path<String>,
     State(state): State<AppState>,
-    body: Option<Json<RunBoxBody>>,
-) -> ApiResult<Json<Value>> {
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    use axum::extract::FromRequest;
     user.require_scope("runs:trigger")?;
-    let b = body.map(|j| j.0).unwrap_or_default();
+    let b = if headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data"))
+    {
+        let multipart = Multipart::from_request(request, &state)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        return run_box_multipart(user, Path(box_id), State(state), headers, multipart).await;
+    } else if headers.contains_key(CONTENT_TYPE) {
+        Json::<RunBoxBody>::from_request(request, &state)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+            .0
+    } else {
+        RunBoxBody::default()
+    };
+    if let Some(payload) = &b.form_payload {
+        validate_json_uploads(payload)?;
+    }
     let accepted = state
         .engine
         .run_box(RunRequest {
             box_id,
             actor_user_id: Some(user.user_id),
-            idempotency_key: b.idempotency_key,
+            idempotency_key: headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+                .or(b.idempotency_key),
             expected_config_rev: b.expected_config_rev,
             cause: TriggerCause::Manual,
             form_payload: b.form_payload,
         })
         .await?;
-    Ok(Json(json!(accepted)))
+    Ok((StatusCode::ACCEPTED, Json(json!(accepted))))
 }
 
 pub async fn run_box_multipart(
     user: AuthUser,
     Path(box_id): Path<String>,
     State(state): State<AppState>,
+    headers: HeaderMap,
     multipart: Multipart,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     user.require_scope("runs:trigger")?;
     let payload = parse_form_multipart(&state, &box_id, multipart).await?;
     let accepted = state
@@ -600,13 +860,16 @@ pub async fn run_box_multipart(
         .run_box(RunRequest {
             box_id,
             actor_user_id: Some(user.user_id),
-            idempotency_key: None,
+            idempotency_key: headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from),
             expected_config_rev: None,
             cause: TriggerCause::FormSubmit,
             form_payload: Some(payload),
         })
         .await?;
-    Ok(Json(json!(accepted)))
+    Ok((StatusCode::ACCEPTED, Json(json!(accepted))))
 }
 
 pub async fn submit_hitl_json(
@@ -616,7 +879,11 @@ pub async fn submit_hitl_json(
     Json(payload): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("runs:trigger")?;
-    state.engine.submit_hitl_execution(&run_id, payload).await?;
+    validate_json_uploads(&payload)?;
+    state
+        .engine
+        .submit_hitl_execution(&run_id, payload, Some(user.user_id))
+        .await?;
     Ok(Json(json!({ "ok": true, "execution_id": run_id })))
 }
 
@@ -628,7 +895,10 @@ pub async fn submit_hitl_multipart(
 ) -> ApiResult<Json<Value>> {
     user.require_scope("runs:trigger")?;
     let payload = parse_form_multipart(&state, &box_id, multipart).await?;
-    state.engine.submit_hitl_execution(&run_id, payload).await?;
+    state
+        .engine
+        .submit_hitl_execution(&run_id, payload, Some(user.user_id))
+        .await?;
     Ok(Json(json!({ "ok": true, "execution_id": run_id })))
 }
 
@@ -651,7 +921,10 @@ pub async fn cancel_run(
     State(state): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("runs:cancel")?;
-    state.engine.cancel_execution(&run_id).await?;
+    state
+        .engine
+        .cancel_execution(&run_id, Some(user.user_id))
+        .await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -682,7 +955,9 @@ pub async fn preview_transform_box(
         if mode == "collection" {
             let mut root = serde_json::Map::new();
             for e in edges {
-                let Some(src) = state.db.read(|conn| queries::get_box(conn, &e.source_box_id))?
+                let Some(src) = state
+                    .db
+                    .read(|conn| queries::get_box(conn, &e.source_box_id))?
                 else {
                     continue;
                 };
@@ -709,7 +984,9 @@ pub async fn preview_transform_box(
         } else {
             let mut first = json!({});
             'outer: for e in edges {
-                let Some(src) = state.db.read(|conn| queries::get_box(conn, &e.source_box_id))?
+                let Some(src) = state
+                    .db
+                    .read(|conn| queries::get_box(conn, &e.source_box_id))?
                 else {
                     continue;
                 };
@@ -769,22 +1046,32 @@ pub async fn list_box_assets(
 
     Ok(Json(json!({
         "box_id": b.id,
-        "config": b.config_json,
+        "config": b.config,
         "drafts": drafts,
         "committed_files": committed_files,
     })))
 }
 
+#[derive(Deserialize)]
+pub struct CommitQuery {
+    #[serde(default)]
+    commit: bool,
+}
 pub async fn upload_box_assets(
+    Query(query): Query<CommitQuery>,
     user: AuthUser,
     Path(box_id): Path<String>,
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:write")?;
+    if query.commit {
+        user.require_scope("runs:trigger")?;
+    }
     let _b = state
         .db
         .read(|conn| queries::get_box(conn, &box_id))?
+        .filter(|b| b.app_id == "asset_table")
         .ok_or_else(|| ApiError::not_found("box not found"))?;
 
     let mut uploaded = Vec::new();
@@ -839,6 +1126,11 @@ pub async fn upload_box_assets(
         uploaded.push(draft);
     }
 
+    if query.commit {
+        let Json(mut result) = commit_box_assets(user, Path(box_id), State(state), None).await?;
+        result["uploaded"] = json!(uploaded);
+        return Ok(Json(result));
+    }
     Ok(Json(json!({ "uploaded": uploaded })))
 }
 
@@ -881,14 +1173,20 @@ pub async fn commit_box_assets(
     user.require_scope("runs:trigger")?;
     if let Some(Json(cfg)) = body {
         if cfg.get("columns").is_some() || cfg.get("rows").is_some() {
+            user.require_scope("projects:write")?;
             let bid = box_id.clone();
-            state
+            let (updated, rev) = state
                 .db
                 .write(move |conn| {
-                    queries::update_box_config(conn, &bid, None, &cfg, None, None, None)?;
-                    Ok(())
+                    queries::update_box_config(conn, &bid, None, &cfg, None, None, None)
                 })
                 .await?;
+            state.ws_hub.notify_graph_delta(
+                &updated.project_id,
+                rev,
+                0,
+                json!({"op":"update_box","box":updated}),
+            );
         }
     }
 
@@ -910,46 +1208,62 @@ pub async fn commit_box_assets(
 // Generations & Authenticated File Downloads
 // =========================================================================
 
+#[derive(Deserialize)]
+pub struct Page {
+    limit: Option<i64>,
+    before_seq: Option<i64>,
+}
 pub async fn list_generations(
+    Query(page): Query<Page>,
     user: AuthUser,
     Path(box_id): Path<String>,
     State(state): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:read")?;
-    let gens = state
-        .db
-        .read(|conn| queries::list_box_generations(conn, &box_id, 50))?;
+    let gens = state.db.read(|conn| {
+        queries::list_box_generations(
+            conn,
+            &box_id,
+            page.limit.unwrap_or(50).clamp(1, 200),
+            page.before_seq,
+        )
+    })?;
     Ok(Json(json!({ "generations": gens })))
+}
+
+pub async fn generation_files(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Value>> {
+    user.require_scope("projects:read")?;
+    let files = state.db.read(|c| queries::list_generation_files(c, &id))?;
+    Ok(Json(json!({"files":files})))
+}
+pub async fn content(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    user.require_scope("projects:read")?;
+    Ok(super::public::stream_file(&state, None, &id, "auto", &headers).await)
 }
 
 pub async fn download_generation_file(
     user: AuthUser,
-    Path((_box_id, _gen_id, file_id)): Path<(String, String, String)>,
+    Path((box_id, gen_id, file_id)): Path<(String, String, String)>,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Response {
     if let Err(e) = user.require_scope("projects:read") {
         return e.into_response();
     }
-    let rec = match state.db.read(|conn| queries::get_file_record(conn, &file_id)) {
-        Ok(Some(f)) => f,
-        _ => return ApiError::not_found("file not found").into_response(),
-    };
-    let abs = state.fs_store.resolve_rel(&rec.rel_path);
-    let bytes = match std::fs::read(&abs) {
-        Ok(b) => b,
-        Err(e) => return ApiError::internal(e.to_string()).into_response(),
-    };
-    let safe_name = rec.display_name.replace('"', "_");
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, rec.media_type)
-        .header(
-            CONTENT_DISPOSITION,
-            format!("inline; filename=\"{safe_name}\""),
-        )
-        .header("x-content-type-options", "nosniff")
-        .body(Body::from(bytes))
-        .unwrap()
+    if !matches!(state.db.read(|conn| queries::get_file_record(conn, &file_id)),Ok(Some(f)) if f.box_id==box_id && f.generation_id==gen_id)
+    {
+        return ApiError::not_found("file not found").into_response();
+    }
+    super::public::stream_file(&state, None, &file_id, "auto", &headers).await
 }
 
 // =========================================================================
@@ -958,12 +1272,52 @@ pub async fn download_generation_file(
 
 #[derive(Deserialize)]
 pub struct CreateCapReq {
+    #[serde(default)]
     pub box_id: String,
     pub kind: String,
     pub max_uses: Option<i64>,
     pub expires_at: Option<i64>,
 }
 
+pub async fn box_links(
+    user: AuthUser,
+    path: Path<String>,
+    state: State<AppState>,
+) -> ApiResult<Json<Value>> {
+    let Json(detail) = get_box_detail(user, path, state).await?;
+    Ok(Json(json!({"capabilities":detail["capabilities"]})))
+}
+pub async fn new_link(
+    user: AuthUser,
+    Path(id): Path<String>,
+    state: State<AppState>,
+    Json(mut body): Json<CreateCapReq>,
+) -> ApiResult<Json<Value>> {
+    body.box_id = id;
+    create_box_capability(user, state, Json(body)).await
+}
+fn link_path(state: &AppState, Path((id, cap)): Path<(String, String)>) -> ApiResult<Path<String>> {
+    state
+        .db
+        .read(|c| queries::get_capability_by_id(c, &cap))?
+        .filter(|c| c.box_id == id)
+        .ok_or_else(|| ApiError::not_found("capability not found"))?;
+    Ok(Path(cap))
+}
+pub async fn delete_link(
+    user: AuthUser,
+    path: Path<(String, String)>,
+    state: State<AppState>,
+) -> ApiResult<Json<Value>> {
+    revoke_capability(user, link_path(&state, path)?, state).await
+}
+pub async fn rotate_link(
+    user: AuthUser,
+    path: Path<(String, String)>,
+    state: State<AppState>,
+) -> ApiResult<Json<Value>> {
+    rotate_capability(user, link_path(&state, path)?, state).await
+}
 pub async fn create_box_capability(
     user: AuthUser,
     State(state): State<AppState>,
@@ -975,6 +1329,12 @@ pub async fn create_box_capability(
         .read(|conn| queries::get_box(conn, &req.box_id))?
         .ok_or_else(|| ApiError::not_found("box not found"))?;
     let kind = CapabilityKind::from_str(&req.kind);
+    if kind.as_str() != req.kind
+        || (kind == CapabilityKind::PublicForm && b.app_id != "input_form")
+        || (kind != CapabilityKind::PublicForm && b.app_id != "publish_files")
+    {
+        return Err(ApiError::bad_request("invalid capability for this app"));
+    }
     let raw_tok = generate_capability_token();
     let hash = sha256_hex(raw_tok.as_bytes());
     let (ct, nonce) = state
@@ -1000,14 +1360,20 @@ pub async fn create_box_capability(
             )
         })
         .await?;
-    let prefix = if kind == CapabilityKind::Form { "f" } else { "p" };
+    let prefix = if kind == CapabilityKind::PublicForm {
+        "f"
+    } else {
+        "p"
+    };
     let url = format!(
         "{}/{}/{}",
         state.config.public_url.trim_end_matches('/'),
         prefix,
         raw_tok
     );
-    Ok(Json(json!({ "capability_id": cap.id, "url": url, "kind": kind.as_str() })))
+    Ok(Json(
+        json!({ "capability_id": cap.id, "url": url, "kind": kind.as_str() }),
+    ))
 }
 
 pub async fn rotate_capability(
@@ -1032,6 +1398,9 @@ pub async fn rotate_capability(
     let new_cap = state
         .db
         .write(move |conn| {
+            let old = queries::get_capability_by_id(conn, &old.id)?.ok_or_else(|| {
+                auto_core::error::CoreError::NotFound("capability not found".into())
+            })?;
             queries::revoke_capability(conn, &old.id)?;
             let created = queries::create_capability(
                 conn,
@@ -1046,13 +1415,23 @@ pub async fn rotate_capability(
                 old.max_uses,
             )?;
             if !old.slots.is_empty() {
-                queries::update_capability_slots(conn, &created.id, &old.slots)?;
+                queries::update_capability_slots(
+                    conn,
+                    &created.id,
+                    &old.slots,
+                    old.expires_at,
+                    old.max_uses,
+                )?;
             }
             Ok(created)
         })
         .await?;
 
-    let prefix = if new_cap.kind == CapabilityKind::Form { "f" } else { "p" };
+    let prefix = if new_cap.kind == CapabilityKind::PublicForm {
+        "f"
+    } else {
+        "p"
+    };
     let url = format!(
         "{}/{}/{}",
         state.config.public_url.trim_end_matches('/'),
@@ -1159,16 +1538,31 @@ pub async fn post_create_token(
         &req.name,
         &req.scopes,
         req.expires_in_days,
-    )?;
-    Ok(Json(json!({ "id": id, "token": raw, "scopes": req.scopes })))
+    )
+    .await?;
+    Ok(Json(
+        json!({ "id": id, "token": raw, "scopes": req.scopes }),
+    ))
 }
 
+pub async fn revoke_token(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Value>> {
+    user.require_scope("ops:admin")?;
+    let changed=state.db.write(move |c|Ok(c.execute("UPDATE sessions SET revoked_at=?1 WHERE user_id=?2 AND kind='api_token' AND json_extract(label,'$.id')=?3 AND revoked_at IS NULL",params![now_ms(),user.user_id,id])?)).await?;
+    if changed == 0 {
+        return Err(ApiError::not_found("token not found"));
+    }
+    Ok(Json(json!({"ok":true})))
+}
 pub async fn list_tokens(user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<Value>> {
     user.require_scope("ops:admin")?;
     let tokens = state.db.read(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, name, scopes_json, last_used_at, expires_at, revoked_at, created_at
-             FROM api_tokens WHERE user_id = ?1 ORDER BY created_at DESC",
+            "SELECT json_extract(label,'$.id'), json_extract(label,'$.name'), json_extract(label,'$.scopes'), json_extract(label,'$.last_used_at'), expires_at, revoked_at, created_at
+             FROM sessions WHERE kind='api_token' AND user_id = ?1 ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map(params![user.user_id], |r| {
             let sj: String = r.get(2)?;
@@ -1301,10 +1695,8 @@ pub async fn get_engine_stats(
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:read")?;
     let m = &state.engine.metrics;
-    let (dag_p50, dag_p95, dag_p99) = m.dag_hop_us.percentiles();
-    let (wal_p50, wal_p95, wal_p99) = m.wal_commit_us.percentiles();
-    let (jaq_p50, jaq_p95, jaq_p99) = m.jaq_eval_us.percentiles();
-    let (ref_p50, ref_p95, ref_p99) = m.reflink_us.percentiles();
+    let (dag_p50, dag_p95, dag_p99) = m.dispatch_us.percentiles();
+    let (wal_p50, wal_p95, wal_p99) = m.run_ack_us.percentiles();
     let writer = state.db.writer_stats();
     let wal_bytes = state.db.wal_size_bytes();
     let (avail_bytes, total_bytes) = state.fs_store.disk_space().unwrap_or((0, 0));
@@ -1317,22 +1709,22 @@ pub async fn get_engine_stats(
         "disk_free_mb": avail_bytes / (1024 * 1024),
         "disk_total_mb": total_bytes / (1024 * 1024),
         "ws_peers": state.ws_hub.total_peers(),
-        "active_runs": m.active_runs.load(std::sync::atomic::Ordering::Relaxed),
-        "queued_runs": m.queued_runs.load(std::sync::atomic::Ordering::Relaxed),
-        "runs_succeeded": m.runs_succeeded.load(std::sync::atomic::Ordering::Relaxed),
-        "runs_failed": m.runs_failed.load(std::sync::atomic::Ordering::Relaxed),
-        "ai_tokens_in_total": m.ai_tokens_in.load(std::sync::atomic::Ordering::Relaxed),
-        "ai_tokens_out_total": m.ai_tokens_out.load(std::sync::atomic::Ordering::Relaxed),
-        "ai_cost_microusd_total": m.ai_cost_microusd.load(std::sync::atomic::Ordering::Relaxed),
-        "ai_cache_hits_total": m.ai_cache_hits.load(std::sync::atomic::Ordering::Relaxed),
+        "active_runs": m.active_workers.load(std::sync::atomic::Ordering::Relaxed),
+        "queued_runs": m.queued_triggers.load(std::sync::atomic::Ordering::Relaxed),
+        "runs_succeeded": m.executions_succeeded.load(std::sync::atomic::Ordering::Relaxed),
+        "runs_failed": m.executions_failed.load(std::sync::atomic::Ordering::Relaxed),
+        "ai_tokens_in_total": m.ai_tokens_in_total.load(std::sync::atomic::Ordering::Relaxed),
+        "ai_tokens_out_total": m.ai_tokens_out_total.load(std::sync::atomic::Ordering::Relaxed),
+        "ai_cost_microusd_total": m.ai_cost_microusd_total.load(std::sync::atomic::Ordering::Relaxed),
+        "ai_cache_hits": m.ai_cache_hits.load(std::sync::atomic::Ordering::Relaxed),
         "wal_bytes": wal_bytes,
-        "writer_batches_total": writer.batches,
-        "writer_ops_total": writer.ops,
-        "writer_max_batch": writer.max_batch,
+        "writer_batches_total": writer.batches_committed,
+        "writer_ops_total": writer.ops_committed,
+        "writer_last_batch": writer.last_batch_size,
+        "writer_last_commit_us":writer.last_commit_us,
+        "writer_avg_commit_us":writer.avg_commit_us,
         "dag_hop_us": { "p50": dag_p50, "p95": dag_p95, "p99": dag_p99 },
-        "wal_commit_us": { "p50": wal_p50, "p95": wal_p95, "p99": wal_p99 },
-        "jaq_eval_us": { "p50": jaq_p50, "p95": jaq_p95, "p99": jaq_p99 },
-        "reflink_us": { "p50": ref_p50, "p95": ref_p95, "p99": ref_p99 },
+        "run_ack_us": { "p50": wal_p50, "p95": wal_p95, "p99": wal_p99 },
     })))
 }
 

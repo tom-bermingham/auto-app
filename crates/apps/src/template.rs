@@ -1,7 +1,7 @@
 use auto_core::app_contract::{AppError, InputFileHandle, SecretResolver, TriggerMeta};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::fs;
+use std::collections::BTreeMap;
+use tokio::io::AsyncReadExt;
 
 /// Constrained, deterministic `{{...}}` template renderer (zero arbitrary code execution).
 ///
@@ -23,28 +23,31 @@ pub async fn render_template(
     }
 
     // Lazily load parsed JSON inputs keyed by (edge_alias, display_name)
-    let mut parsed_json: HashMap<(String, String), Value> = HashMap::new();
-    let mut first_json_by_alias: HashMap<String, Value> = HashMap::new();
+    let mut parsed_json: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let mut first_json_by_alias: BTreeMap<String, Value> = BTreeMap::new();
     let mut single_json: Option<Value> = None;
     let mut json_count = 0usize;
+    let mut json_bytes = 0usize;
 
     for inp in inputs {
-        if inp.file.media_type.contains("json") || inp.file.display_name.ends_with(".json") {
-            if inp.file.byte_size <= 8 * 1024 * 1024 {
-                if let Ok(raw) = fs::read(&inp.abs_path) {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
-                        json_count += 1;
-                        if json_count == 1 {
-                            single_json = Some(val.clone());
-                        }
-                        first_json_by_alias
-                            .entry(inp.edge_alias.clone())
-                            .or_insert_with(|| val.clone());
-                        parsed_json.insert(
-                            (inp.edge_alias.clone(), inp.file.display_name.clone()),
-                            val,
-                        );
+        if (inp.file.media_type.contains("json") || inp.file.display_name.ends_with(".json"))
+            && inp.file.byte_size <= 8 * 1024 * 1024
+        {
+            json_bytes = json_bytes.saturating_add(inp.file.byte_size as usize);
+            if json_bytes > 64 * 1024 * 1024 {
+                return Err(AppError::Validation("Template JSON exceeds 64 MiB".into()));
+            }
+            if let Ok(raw) = tokio::fs::read(&inp.abs_path).await {
+                if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+                    json_count += 1;
+                    if json_count == 1 {
+                        single_json = Some(val.clone());
                     }
+                    first_json_by_alias
+                        .entry(inp.edge_alias.clone())
+                        .or_insert_with(|| val.clone());
+                    parsed_json
+                        .insert((inp.edge_alias.clone(), inp.file.display_name.clone()), val);
                 }
             }
         }
@@ -72,6 +75,9 @@ pub async fn render_template(
             &single_json,
         )
         .await?;
+        if out.len().saturating_add(resolved.len()) > 8 * 1024 * 1024 {
+            return Err(AppError::Validation("Template output exceeds 8 MiB".into()));
+        }
         out.push_str(&resolved);
         rest = &after_start[end + 2..];
     }
@@ -84,8 +90,8 @@ async fn resolve_expr(
     inputs: &[InputFileHandle],
     trigger: &TriggerMeta,
     secrets: Option<&dyn SecretResolver>,
-    parsed_json: &HashMap<(String, String), Value>,
-    first_json_by_alias: &HashMap<String, Value>,
+    parsed_json: &BTreeMap<(String, String), Value>,
+    first_json_by_alias: &BTreeMap<String, Value>,
     single_json: &Option<Value>,
 ) -> Result<String, AppError> {
     if let Some(sec_name) = expr.strip_prefix("secret.") {
@@ -121,12 +127,19 @@ async fn resolve_expr(
                 "template file reference '{{{{file.{fpath}}}}}' not found in pinned inputs"
             )));
         };
-        let bytes = fs::read(&handle.abs_path).map_err(|e| AppError::Permanent {
+        let mut bytes = Vec::new();
+        let read_error = |e: std::io::Error| AppError::Permanent {
             code: "file_read_error".into(),
             message: e.to_string(),
-        })?;
-        let capped = &bytes[..bytes.len().min(512 * 1024)];
-        return Ok(String::from_utf8_lossy(capped).into_owned());
+        };
+        tokio::fs::File::open(&handle.abs_path)
+            .await
+            .map_err(read_error)?
+            .take(512 * 1024)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(read_error)?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     if let Some(ipath) = expr.strip_prefix("inputs.") {

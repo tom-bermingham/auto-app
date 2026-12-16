@@ -10,7 +10,38 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
-type BoxedWriteTask = Box<dyn FnOnce(&Connection) + Send + 'static>;
+type Reply = Box<dyn FnOnce() + Send>;
+type BoxedWriteTask = Box<dyn FnOnce(&Connection) -> CoreResult<Reply> + Send>;
+
+fn task<T: Send + 'static>(
+    f: impl FnOnce(&Connection) -> CoreResult<T> + Send + 'static,
+    reply: impl FnOnce(CoreResult<T>) + Send + 'static,
+) -> BoxedWriteTask {
+    Box::new(move |conn| {
+        conn.execute_batch("SAVEPOINT op_guard")?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn)))
+            .unwrap_or_else(|_| Err(CoreError::Internal("writer operation panicked".into())));
+        if result.is_err() {
+            conn.execute_batch("ROLLBACK TO op_guard")?;
+        }
+        conn.execute_batch("RELEASE op_guard")?;
+        Ok(Box::new(move || reply(result)))
+    })
+}
+
+fn commit_batch(conn: &Connection, batch: &mut Vec<BoxedWriteTask>) -> CoreResult<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let replies = batch
+        .drain(..)
+        .map(|op| op(&tx))
+        .collect::<CoreResult<Vec<_>>>()?;
+    tx.commit()?;
+    // Dropping unsent replies on transaction failure fails every waiter closed.
+    for reply in replies {
+        reply();
+    }
+    Ok(())
+}
 
 enum WriterMsg {
     Task(BoxedWriteTask),
@@ -91,7 +122,11 @@ impl GroupCommitWriter {
                     }
 
                     // If we saw concurrency (>1 item queued) and have room, allow brief coalesce window
-                    if !should_shutdown && batch.len() > 1 && batch.len() < max_batch && window_us > 0 {
+                    if !should_shutdown
+                        && batch.len() > 1
+                        && batch.len() < max_batch
+                        && window_us > 0
+                    {
                         let deadline = Instant::now() + window;
                         while batch.len() < max_batch {
                             let rem = deadline.saturating_duration_since(Instant::now());
@@ -114,31 +149,31 @@ impl GroupCommitWriter {
 
                     // Execute all tasks in one SQLite IMMEDIATE transaction using per-task savepoints
                     // so an individual task's validation/conflict error never rolls back sibling tasks!
-                    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE;") {
-                        tracing::error!("SQLite BEGIN IMMEDIATE failed: {e}");
-                        // Still invoke tasks so their oneshots resolve with errors
-                        for task in batch.drain(..) {
-                            task(&conn);
+                    if let Err(e) = commit_batch(&conn, &mut batch) {
+                        tracing::error!("SQLite batch rolled back: {e}");
+                        batch.clear();
+                        if should_shutdown {
+                            break;
                         }
-                    } else {
-                        for (idx, task) in batch.drain(..).enumerate() {
-                            let sp = format!("sp_{idx}");
-                            let _ = conn.execute_batch(&format!("SAVEPOINT {sp};"));
-                            task(&conn);
-                            let _ = conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};"));
-                        }
-                        if let Err(e) = conn.execute_batch("COMMIT;") {
-                            tracing::error!("SQLite COMMIT failed: {e}");
-                            let _ = conn.execute_batch("ROLLBACK;");
-                        }
+                        continue;
                     }
 
                     let elapsed_us = t0.elapsed().as_micros() as u64;
-                    stats_clone.batches_committed.fetch_add(1, Ordering::Relaxed);
-                    stats_clone.ops_committed.fetch_add(batch_len, Ordering::Relaxed);
-                    stats_clone.last_batch_size.store(batch_len, Ordering::Relaxed);
-                    stats_clone.last_commit_us.store(elapsed_us, Ordering::Relaxed);
-                    stats_clone.total_commit_us.fetch_add(elapsed_us, Ordering::Relaxed);
+                    stats_clone
+                        .batches_committed
+                        .fetch_add(1, Ordering::Relaxed);
+                    stats_clone
+                        .ops_committed
+                        .fetch_add(batch_len, Ordering::Relaxed);
+                    stats_clone
+                        .last_batch_size
+                        .store(batch_len, Ordering::Relaxed);
+                    stats_clone
+                        .last_commit_us
+                        .store(elapsed_us, Ordering::Relaxed);
+                    stats_clone
+                        .total_commit_us
+                        .fetch_add(elapsed_us, Ordering::Relaxed);
 
                     if should_shutdown {
                         break;
@@ -162,17 +197,7 @@ impl GroupCommitWriter {
         T: Send + 'static,
     {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let task: BoxedWriteTask = Box::new(move |conn: &Connection| {
-            let _ = conn.execute_batch("SAVEPOINT op_guard;");
-            let res = f(conn);
-            match &res {
-                Ok(_) => {
-                    let _ = conn.execute_batch("RELEASE SAVEPOINT op_guard;");
-                }
-                Err(_) => {
-                    let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT op_guard; RELEASE SAVEPOINT op_guard;");
-                }
-            }
+        let task = task(f, move |res| {
             let _ = reply_tx.send(res);
         });
 
@@ -190,17 +215,7 @@ impl GroupCommitWriter {
         T: Send + 'static,
     {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        let task: BoxedWriteTask = Box::new(move |conn: &Connection| {
-            let _ = conn.execute_batch("SAVEPOINT op_guard;");
-            let res = f(conn);
-            match &res {
-                Ok(_) => {
-                    let _ = conn.execute_batch("RELEASE SAVEPOINT op_guard;");
-                }
-                Err(_) => {
-                    let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT op_guard; RELEASE SAVEPOINT op_guard;");
-                }
-            }
+        let task = task(f, move |res| {
             let _ = reply_tx.send(res);
         });
         self.tx

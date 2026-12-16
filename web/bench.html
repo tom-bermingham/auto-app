@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>AUTO · renderer benchmark</title>
+  <style>
+    body {
+      margin: 0;
+      background: #050507;
+      color: white;
+      font: 14px monospace;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    output {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      background: #050507;
+      padding: 8px;
+    }
+  </style>
+  <canvas></canvas>
+  <output>Preparing scene…</output>
+  <script type="module">
+    import { Renderer } from "./src/engine/renderer.ts";
+    import { Spatial, Camera, apps } from "./src/engine/spatial.ts";
+    import { Interaction, Nodes, PulseRing } from "./src/engine/buffers.ts";
+
+    const canvas = document.querySelector("canvas");
+    const output = document.querySelector("output");
+    const boxes = Array.from({ length: 2000 }, (_, i) => ({
+      id: `b${i}`,
+      name: `Box ${i}`,
+      app_id: apps[i % 8],
+      config: {},
+      config_rev: 1,
+      pos_x: (i % 50) * 285,
+      pos_y: Math.floor(i / 50) * 151,
+      enabled: true,
+      fan_in_policy: "fifo",
+    }));
+    const edges = Array.from({ length: 4000 }, (_, i) => {
+      const src = i % 1949;
+      const offset = i < 1949 ? 1 : i < 3898 ? 51 : 2;
+      return {
+        id: `e${i}`,
+        source_box_id: boxes[src].id,
+        dest_box_id: boxes[src + offset].id,
+        enabled: true,
+        kind: "data",
+        source_port: "out",
+        dest_port: "in",
+        alias: `edge${i}`,
+      };
+    });
+    const graph = {
+      project: { id: "bench", graph_rev: 1 },
+      boxes,
+      edges,
+      box_states: {},
+    };
+    const space = new Spatial(graph),
+      camera = new Camera(),
+      ui = new Interaction();
+    camera.w = innerWidth;
+    camera.h = innerHeight;
+    canvas.width = Math.round(innerWidth * devicePixelRatio);
+    canvas.height = Math.round(innerHeight * devicePixelRatio);
+    camera.fit(space.bounds.values());
+    camera.step(0, true);
+    camera.z = Math.min(camera.w / 14300, camera.h / 6100);
+    const nodes = new Nodes(boxes, graph.box_states);
+    const renderer = new Renderer(canvas);
+    const samples = [];
+    let start,
+      last,
+      pulses,
+      burst = -Infinity;
+    function frame(now) {
+      start ??= now;
+      if (now - burst >= 800) {
+        burst = now;
+        pulses = new PulseRing();
+        for (let i = 0; i < 200; i++) pulses.push(edges[i * 19].id, 1, 1);
+      }
+      renderer.render(camera, graph, space, ui, nodes, pulses, [], now, false);
+      if (now - start > 1000 && last !== undefined) samples.push(now - last);
+      last = now;
+      if (now - start < 7000 || samples.length < 2) {
+        output.value = `2,000 boxes · 4,000 edges · 200 pulses · ${samples.length} measured frames`;
+        requestAnimationFrame(frame);
+        return;
+      }
+      const gl = canvas.getContext("webgl2");
+      const fps = (1000 * samples.length) / samples.reduce((a, b) => a + b, 0);
+      samples.sort((a, b) => a - b);
+      window.result = {
+        fps,
+        frames: samples.length,
+        p95_ms: samples[Math.floor(samples.length * 0.95)],
+        resolution: [canvas.width, canvas.height],
+        glError: gl.getError(),
+        target: 120,
+      };
+      output.value = JSON.stringify(window.result);
+    }
+    requestAnimationFrame(frame);
+  </script>
+</html>

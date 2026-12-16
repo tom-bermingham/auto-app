@@ -103,11 +103,14 @@ impl BoxApp for AssetTableApp {
             if frec.display_name == table_filename {
                 continue;
             }
-            if path.exists() {
-                active.insert(frec.display_name.clone(), SourceFile::Previous(frec, path));
-            }
+            active.insert(frec.display_name.clone(), SourceFile::Previous(frec, path));
         }
         for draft in ctx.asset_drafts {
+            if draft.display_name == table_filename && draft.op != "delete" {
+                return Err(AppError::Validation(
+                    "An asset cannot replace the generated lookup table".into(),
+                ));
+            }
             if draft.op == "delete" {
                 active.remove(&draft.display_name);
             } else {
@@ -176,7 +179,11 @@ impl BoxApp for AssetTableApp {
         let file_ref_cols: Vec<String> = columns
             .iter()
             .filter(|c| c.get("type").and_then(|v| v.as_str()) == Some("file_ref"))
-            .filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .filter_map(|c| {
+                c.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
             .collect();
 
         let rows = ctx
@@ -209,10 +216,11 @@ impl BoxApp for AssetTableApp {
             "rows": enriched_rows,
             "files": file_meta_index,
         });
-        let table_bytes = serde_json::to_vec_pretty(&table_doc).map_err(|e| AppError::Permanent {
-            code: "table_json_encode".into(),
-            message: e.to_string(),
-        })?;
+        let table_bytes =
+            serde_json::to_vec_pretty(&table_doc).map_err(|e| AppError::Permanent {
+                code: "table_json_encode".into(),
+                message: e.to_string(),
+            })?;
         let table_file = ctx
             .staging
             .write_bytes(table_filename, Some("application/json"), &table_bytes)

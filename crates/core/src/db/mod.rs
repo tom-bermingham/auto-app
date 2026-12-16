@@ -45,6 +45,7 @@ impl Database {
         });
         let read_pool = Pool::builder()
             .max_size(16)
+            .min_idle(Some(1))
             .build(manager)
             .map_err(|e| crate::error::CoreError::Internal(format!("read pool error: {e}")))?;
 
@@ -104,11 +105,15 @@ impl Database {
     }
 
     pub async fn checkpoint_wal(&self) -> CoreResult<()> {
-        self.write(|conn| {
+        // Checkpoints cannot run inside the group writer's IMMEDIATE transaction.
+        let path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(path)?;
             conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
             Ok(())
         })
         .await
+        .map_err(|e| crate::error::CoreError::Internal(e.to_string()))?
     }
 
     pub fn shutdown(&self) {

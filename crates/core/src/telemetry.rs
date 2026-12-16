@@ -286,7 +286,11 @@ impl HostMetrics {
         current_rss_mb()
     }
 
-    pub fn render_prometheus(&self, wal_bytes: u64, writer_stats: crate::db::writer::WriterStatsSnapshot) -> String {
+    pub fn render_prometheus(
+        &self,
+        wal_bytes: u64,
+        writer_stats: crate::db::writer::WriterStatsSnapshot,
+    ) -> String {
         let (d50, d95, d99) = self.dispatch_us.percentiles();
         let (a50, a95, a99) = self.run_ack_us.percentiles();
         format!(
@@ -364,7 +368,11 @@ pub fn current_rss_mb() -> u32 {
 #[cfg(target_os = "linux")]
 pub fn current_rss_mb() -> u32 {
     if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
-        if let Some(rss_pages) = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()) {
+        if let Some(rss_pages) = s
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u64>().ok())
+        {
             let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
             return ((rss_pages * page_size) / (1024 * 1024)) as u32;
         }

@@ -6,6 +6,21 @@ use std::collections::HashMap;
 
 pub struct PublishFilesApp;
 
+fn slot_url(base: &str, slot: &str) -> Result<String, AppError> {
+    if matches!(slot, "" | "." | ".." | "_default") || slot.chars().any(char::is_control) {
+        return Err(AppError::Validation(
+            "Invalid or reserved publication slot".into(),
+        ));
+    }
+    let mut url =
+        url::Url::parse(base).map_err(|_| AppError::Validation("Invalid public URL".into()))?;
+    url.path_segments_mut()
+        .map_err(|_| AppError::Validation("Invalid public URL".into()))?
+        .pop_if_empty()
+        .push(slot);
+    Ok(url.into())
+}
+
 fn glob_matches(pattern: &str, value: &str) -> bool {
     let p = pattern.trim();
     if p.is_empty() || p == "*" {
@@ -137,6 +152,15 @@ impl BoxApp for PublishFilesApp {
             .filter(|&n| n > 0);
         let expires_at = ctx.config.get("expires_at").and_then(|v| v.as_i64());
 
+        let matches = |pattern: &str, i: &InputFileHandle| {
+            glob_matches(pattern, &i.file.display_name)
+                || (pattern.contains('/') && glob_matches(pattern, &i.file.media_type))
+        };
+        let eligible = |i: &InputFileHandle| {
+            matches(include_filter, i)
+                && (exclude_filter.is_empty() || !matches(exclude_filter, i))
+                && (passthrough_glob.is_empty() || !matches(passthrough_glob, i))
+        };
         // Provision (or reuse) vault-encrypted capability token so we can resolve exact absolute public URLs
         let prov = ctx
             .capabilities
@@ -157,11 +181,7 @@ impl BoxApp for PublishFilesApp {
 
             if slots_cfg.is_empty() {
                 // Single-file convenience fallback: publish first matching input under slot "default" AND its display_name
-                if let Some(inp) = ctx.inputs.iter().find(|i| {
-                    glob_matches(include_filter, &i.file.display_name)
-                        && (exclude_filter.is_empty()
-                            || !glob_matches(exclude_filter, &i.file.display_name))
-                }) {
+                if let Some(inp) = ctx.inputs.iter().find(|i| eligible(i)) {
                     let sf = ctx
                         .staging
                         .clone_existing_file(
@@ -184,7 +204,7 @@ impl BoxApp for PublishFilesApp {
                         sha256: sf.sha256.clone(),
                         content_disposition: default_disp.to_string(),
                     };
-                    let url = format!("{}/{}", prov.public_base_url, sf.display_name);
+                    let url = slot_url(&prov.public_base_url, &sf.display_name)?;
                     manifest_files.insert(
                         sf.display_name.clone(),
                         json!({
@@ -207,8 +227,10 @@ impl BoxApp for PublishFilesApp {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .trim();
-                    if slot_name.is_empty() {
-                        continue;
+                    if slot_map.contains_key(slot_name) {
+                        return Err(AppError::Validation(
+                            "Duplicate stable publication slot".into(),
+                        ));
                     }
                     let src_filter = sc
                         .get("source_filter")
@@ -222,7 +244,7 @@ impl BoxApp for PublishFilesApp {
                     let Some(inp) = ctx
                         .inputs
                         .iter()
-                        .find(|i| glob_matches(src_filter, &i.file.display_name))
+                        .find(|i| eligible(i) && matches(src_filter, i))
                     else {
                         return Err(AppError::Validation(format!(
                             "publish slot '{}' matched no input files (filter '{}')",
@@ -253,7 +275,7 @@ impl BoxApp for PublishFilesApp {
                         sha256: sf.sha256.clone(),
                         content_disposition: disp.to_string(),
                     };
-                    let url = format!("{}/{}", prov.public_base_url, slot_name);
+                    let url = slot_url(&prov.public_base_url, slot_name)?;
                     manifest_files.insert(
                         slot_name.to_string(),
                         json!({
@@ -275,23 +297,20 @@ impl BoxApp for PublishFilesApp {
                 if ctx.cancel.is_cancelled() {
                     return Err(AppError::Cancelled);
                 }
-                if !glob_matches(include_filter, &inp.file.display_name) {
-                    continue;
-                }
-                if !exclude_filter.is_empty() && glob_matches(exclude_filter, &inp.file.display_name) {
+                if !eligible(inp) {
                     continue;
                 }
 
-                let mut slot_key = inp.file.display_name.clone();
+                let slot_key = if collision_policy == "prefix_by_alias" {
+                    format!("{}/{}", inp.edge_alias, inp.file.display_name)
+                } else {
+                    inp.file.display_name.clone()
+                };
                 if slot_map.contains_key(&slot_key) {
-                    if collision_policy == "prefix_by_alias" {
-                        slot_key = format!("{}__{}", inp.edge_alias, inp.file.display_name);
-                    } else {
-                        return Err(AppError::Validation(format!(
+                    return Err(AppError::Validation(format!(
                             "duplicate_filename: '{}' received from multiple upstream edges (set collision_policy='prefix_by_alias' to disambiguate)",
                             slot_key
                         )));
-                    }
                 }
 
                 let sf = ctx
@@ -317,7 +336,7 @@ impl BoxApp for PublishFilesApp {
                     sha256: sf.sha256.clone(),
                     content_disposition: default_disp.to_string(),
                 };
-                let url = format!("{}/{}", prov.public_base_url, slot_key);
+                let url = slot_url(&prov.public_base_url, &slot_key)?;
                 manifest_files.insert(
                     slot_key.clone(),
                     json!({
@@ -331,10 +350,10 @@ impl BoxApp for PublishFilesApp {
                 slot_map.insert(slot_key, target);
                 staged_files.push(sf);
             }
-            if slot_map.len() == 1 {
-                if let Some(only) = slot_map.values().next().cloned() {
-                    slot_map.insert("_default".into(), only);
-                }
+        }
+        if slot_map.len() == 1 {
+            if let Some(only) = slot_map.values().next().cloned() {
+                slot_map.insert("_default".into(), only);
             }
         }
 
@@ -342,8 +361,7 @@ impl BoxApp for PublishFilesApp {
         let mut passthrough_staged = Vec::new();
         if !passthrough_glob.trim().is_empty() {
             for inp in ctx.inputs {
-                if glob_matches(passthrough_glob, &inp.file.display_name)
-                    && !slot_map.contains_key(&inp.file.display_name)
+                if matches(passthrough_glob, inp) && !slot_map.contains_key(&inp.file.display_name)
                 {
                     let sf = ctx
                         .staging
@@ -371,12 +389,11 @@ impl BoxApp for PublishFilesApp {
             "files": manifest_files,
             "published_at": chrono::Utc::now().to_rfc3339(),
         });
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest_doc).map_err(|e| {
-            AppError::Permanent {
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&manifest_doc).map_err(|e| AppError::Permanent {
                 code: "manifest_encode".into(),
                 message: e.to_string(),
-            }
-        })?;
+            })?;
         let manifest_file = ctx
             .staging
             .write_bytes("manifest.json", Some("application/json"), &manifest_bytes)
@@ -393,7 +410,7 @@ impl BoxApp for PublishFilesApp {
         ctx.stream
             .emit(
                 StreamChunkKind::Status,
-                format!("published {} files at {}", slot_map.len(), prov.public_base_url),
+                format!("published {} files", manifest_files.len()),
             )
             .await;
 

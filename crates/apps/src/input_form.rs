@@ -3,7 +3,6 @@ use auto_core::app_contract::*;
 use auto_core::model::{EdgeKind, ResourceClass};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::path::Path;
 
 pub struct InputFormApp;
 
@@ -34,7 +33,8 @@ impl BoxApp for InputFormApp {
                     required: false,
                     min_edges: 0,
                     max_edges: None,
-                    description: "Optional upstream files to review in Human-in-the-Loop mode".into(),
+                    description: "Optional upstream files to review in Human-in-the-Loop mode"
+                        .into(),
                 },
                 PortDef {
                     name: "trigger".into(),
@@ -51,7 +51,9 @@ impl BoxApp for InputFormApp {
                 required: false,
                 min_edges: 0,
                 max_edges: None,
-                description: "Emits input.json plus any uploaded files (and optional HITL passthroughs)".into(),
+                description:
+                    "Emits input.json plus any uploaded files (and optional HITL passthroughs)"
+                        .into(),
             }],
         }
     }
@@ -78,6 +80,7 @@ impl BoxApp for InputFormApp {
                             "default": {},
                             "placeholder": { "type": "string" },
                             "options": { "type": "array", "items": { "type": "string" } },
+                            "multiple": { "type": "boolean" },
                             "accept_mime": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["name", "type"]
@@ -108,16 +111,24 @@ impl BoxApp for InputFormApp {
 
     fn validate_config(&self, raw: &Value) -> Result<Value, AppError> {
         let Some(obj) = raw.as_object() else {
-            return Err(AppError::Validation("input_form config must be an object".into()));
+            return Err(AppError::Validation(
+                "input_form config must be an object".into(),
+            ));
         };
         if let Some(fields) = obj.get("fields") {
             let Some(arr) = fields.as_array() else {
                 return Err(AppError::Validation("fields must be an array".into()));
             };
+            let mut seen = std::collections::HashSet::new();
             for f in arr {
                 let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if name.is_empty() {
-                    return Err(AppError::Validation("every form field requires a non-empty 'name'".into()));
+                if !seen.insert(name) {
+                    return Err(AppError::Validation("Duplicate field name".into()));
+                }
+                if name.trim().is_empty() {
+                    return Err(AppError::Validation(
+                        "every form field requires a non-empty 'name'".into(),
+                    ));
                 }
             }
         }
@@ -125,6 +136,7 @@ impl BoxApp for InputFormApp {
     }
 
     async fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<AppOutput, AppError> {
+        self.validate_config(ctx.config)?;
         let fields = ctx
             .config
             .get("fields")
@@ -158,6 +170,37 @@ impl BoxApp for InputFormApp {
                 .or_else(|| field.get("default").cloned());
 
             if ftype == "file" {
+                let uploads = raw_payload["uploaded_files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|u| u["field"].as_str().unwrap_or("file") == name)
+                    .collect::<Vec<_>>();
+                if (required && uploads.is_empty())
+                    || (uploads.len() > 1 && field["multiple"] == false)
+                {
+                    return Err(AppError::Validation(format!(
+                        "Invalid file count for field '{name}'"
+                    )));
+                }
+                if let Some(types) = field["accept_mime"].as_array().filter(|a| !a.is_empty()) {
+                    for upload in uploads {
+                        let mime = upload["media_type"]
+                            .as_str()
+                            .unwrap_or("application/octet-stream");
+                        if !types.iter().filter_map(Value::as_str).any(|t| {
+                            t == mime
+                                || t == "*/*"
+                                || t.strip_suffix("/*").is_some_and(|p| {
+                                    mime.split_once('/').is_some_and(|(prefix, _)| prefix == p)
+                                })
+                        }) {
+                            return Err(AppError::Validation(format!(
+                                "Unsupported file type for '{name}'"
+                            )));
+                        }
+                    }
+                }
                 continue; // Handled below in uploaded files section
             }
 
@@ -177,6 +220,21 @@ impl BoxApp for InputFormApp {
 
             if let Some(v) = val {
                 let coerced = match ftype {
+                    "select" | "multiselect" if !is_empty => {
+                        let choices = field["options"].as_array();
+                        let allowed =
+                            |x: &Value| x.is_string() && choices.is_none_or(|a| a.contains(x));
+                        if !(if ftype == "select" {
+                            allowed(&v)
+                        } else {
+                            v.as_array().is_some_and(|a| a.iter().all(allowed))
+                        }) {
+                            return Err(AppError::Validation(format!(
+                                "Invalid option for '{name}'"
+                            )));
+                        }
+                        v
+                    }
                     "number" => {
                         if let Some(n) = v.as_f64() {
                             json!(n)
@@ -190,6 +248,11 @@ impl BoxApp for InputFormApp {
                                         name
                                     ))
                                 })?;
+                                if !n.is_finite() {
+                                    return Err(AppError::Validation(format!(
+                                        "Invalid number for '{name}'"
+                                    )));
+                                }
                                 json!(n)
                             }
                         } else {
@@ -203,7 +266,10 @@ impl BoxApp for InputFormApp {
                         if let Some(b) = v.as_bool() {
                             json!(b)
                         } else if let Some(s) = v.as_str() {
-                            json!(matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+                            json!(matches!(
+                                s.to_ascii_lowercase().as_str(),
+                                "true" | "1" | "yes" | "on"
+                            ))
                         } else {
                             json!(false)
                         }
@@ -212,7 +278,10 @@ impl BoxApp for InputFormApp {
                         if let Some(s) = v.as_str() {
                             if !s.trim().is_empty() {
                                 url::Url::parse(s.trim()).map_err(|_| {
-                                    AppError::Validation(format!("field '{}' must be a valid URL", name))
+                                    AppError::Validation(format!(
+                                        "field '{}' must be a valid URL",
+                                        name
+                                    ))
                                 })?;
                             }
                             json!(s.trim())
@@ -226,7 +295,10 @@ impl BoxApp for InputFormApp {
                                 Value::Null
                             } else {
                                 serde_json::from_str::<Value>(s).map_err(|e| {
-                                    AppError::Validation(format!("field '{}' invalid JSON: {e}", name))
+                                    AppError::Validation(format!(
+                                        "field '{}' invalid JSON: {e}",
+                                        name
+                                    ))
                                 })?
                             }
                         } else {
@@ -254,8 +326,18 @@ impl BoxApp for InputFormApp {
                     .and_then(|v| v.as_str())
                     .unwrap_or("upload.bin");
                 let mime = up.get("media_type").and_then(|v| v.as_str());
-                let sf = if let Some(rel_path) = up.get("staged_rel_path").and_then(|v| v.as_str()) {
+                let sf = if let Some(rel_path) = up.get("staged_rel_path").and_then(|v| v.as_str())
+                {
+                    let id = rel_path
+                        .strip_prefix(&format!("drafts/{}/", ctx.box_id))
+                        .and_then(|n| n.strip_suffix(".part"));
+                    if id.is_none_or(|s| auto_core::fs_store::validate_ulid_segment(s).is_err()) {
+                        return Err(AppError::Validation("Invalid form upload reference".into()));
+                    }
                     let abs = ctx.file_store.resolve_rel(rel_path);
+                    if !abs.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        return Err(AppError::Validation("Upload is not a regular file".into()));
+                    }
                     let cloned = ctx
                         .staging
                         .clone_existing_file(&abs, fname, mime, None, None)
@@ -272,12 +354,8 @@ impl BoxApp for InputFormApp {
                     ctx.staging
                         .write_bytes(fname, mime, &bytes)
                         .map_err(|e| AppError::Validation(e.to_string()))?
-                } else if let Some(local_p) = up.get("local_path").and_then(|v| v.as_str()) {
-                    ctx.staging
-                        .clone_existing_file(Path::new(local_p), fname, mime, None, None)
-                        .map_err(|e| AppError::Validation(e.to_string()))?
                 } else {
-                    continue;
+                    return Err(AppError::Validation("Missing upload data".into()));
                 };
                 uploaded_meta.push(json!({
                     "field": up.get("field").and_then(|v| v.as_str()).unwrap_or("file"),
@@ -331,12 +409,11 @@ impl BoxApp for InputFormApp {
                 "trace_id": ctx.trigger.trace_id,
             }),
         );
-        let input_bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| {
-            AppError::Permanent {
+        let input_bytes =
+            serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| AppError::Permanent {
                 code: "json_encode".into(),
                 message: e.to_string(),
-            }
-        })?;
+            })?;
         let input_file = ctx
             .staging
             .write_bytes("input.json", Some("application/json"), &input_bytes)

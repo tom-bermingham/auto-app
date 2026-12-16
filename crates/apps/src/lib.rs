@@ -3,6 +3,7 @@ pub mod ai_search;
 pub mod asset_table;
 pub mod fetch_data;
 pub mod input_form;
+mod provider;
 pub mod publish;
 pub mod ssrf;
 pub mod template;

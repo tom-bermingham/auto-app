@@ -57,11 +57,7 @@ pub fn validate_ulid_segment(id: &str) -> CoreResult<()> {
 }
 
 pub fn sanitize_display_name(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("file")
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("file").trim();
     let cleaned: String = base
         .chars()
         .filter(|c| !c.is_control() && *c != '\0')
@@ -123,10 +119,7 @@ pub fn fast_clone_file(src: &Path, dst: &Path) -> io::Result<u64> {
         use std::os::unix::io::AsRawFd;
         const FICLONE: libc::c_ulong = 0x40049409;
         let src_file = File::open(src)?;
-        let dst_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst)?;
+        let dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
         let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
         if rc == 0 {
             return Ok(src_file.metadata()?.len());
@@ -354,7 +347,11 @@ pub struct FileStore {
 }
 
 impl FileStore {
-    pub fn open(root: PathBuf, durability: DurabilityMode, max_file_bytes: u64) -> CoreResult<Self> {
+    pub fn open(
+        root: PathBuf,
+        durability: DurabilityMode,
+        max_file_bytes: u64,
+    ) -> CoreResult<Self> {
         fs::create_dir_all(root.join("staging"))?;
         fs::create_dir_all(root.join("drafts"))?;
         fs::create_dir_all(root.join("store"))?;

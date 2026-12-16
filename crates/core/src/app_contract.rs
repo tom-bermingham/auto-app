@@ -88,23 +88,19 @@ impl AttemptStreamTx {
     }
 
     pub async fn emit(&self, kind: StreamChunkKind, text: impl Into<String>) {
-        let _ = self
-            .tx
-            .try_send(StreamEvent {
-                kind,
-                text: text.into(),
-                progress: None,
-            });
+        let _ = self.tx.try_send(StreamEvent {
+            kind,
+            text: text.into(),
+            progress: None,
+        });
     }
 
     pub async fn progress(&self, progress: f32, status: impl Into<String>) {
-        let _ = self
-            .tx
-            .try_send(StreamEvent {
-                kind: StreamChunkKind::Progress,
-                text: status.into(),
-                progress: Some(progress.clamp(0.0, 1.0)),
-            });
+        let _ = self.tx.try_send(StreamEvent {
+            kind: StreamChunkKind::Progress,
+            text: status.into(),
+            progress: Some(progress.clamp(0.0, 1.0)),
+        });
     }
 }
 

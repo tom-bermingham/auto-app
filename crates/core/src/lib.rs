@@ -42,7 +42,10 @@ impl std::str::FromStr for DurabilityMode {
         match s.to_lowercase().as_str() {
             "strict" => Ok(DurabilityMode::Strict),
             "balanced" => Ok(DurabilityMode::Balanced),
-            other => Err(format!("invalid durability mode '{}', expected 'strict' or 'balanced'", other)),
+            other => Err(format!(
+                "invalid durability mode '{}', expected 'strict' or 'balanced'",
+                other
+            )),
         }
     }
 }
@@ -89,15 +92,78 @@ impl Default for CoreConfig {
             .map(|n| n.get())
             .unwrap_or(4);
         let mut pricing = HashMap::new();
-        pricing.insert("gpt-4o".into(), ModelPrice { input_per_million_usd: 2.5, output_per_million_usd: 10.0, search_call_usd: 0.01 });
-        pricing.insert("gpt-4o-mini".into(), ModelPrice { input_per_million_usd: 0.15, output_per_million_usd: 0.60, search_call_usd: 0.01 });
-        pricing.insert("gpt-5".into(), ModelPrice { input_per_million_usd: 2.5, output_per_million_usd: 10.0, search_call_usd: 0.01 });
-        pricing.insert("grok-3".into(), ModelPrice { input_per_million_usd: 3.0, output_per_million_usd: 15.0, search_call_usd: 0.025 });
-        pricing.insert("grok-4".into(), ModelPrice { input_per_million_usd: 3.0, output_per_million_usd: 15.0, search_call_usd: 0.025 });
-        pricing.insert("claude-sonnet-4-20250514".into(), ModelPrice { input_per_million_usd: 3.0, output_per_million_usd: 15.0, search_call_usd: 0.01 });
-        pricing.insert("claude-3-5-sonnet-latest".into(), ModelPrice { input_per_million_usd: 3.0, output_per_million_usd: 15.0, search_call_usd: 0.01 });
-        pricing.insert("sonar".into(), ModelPrice { input_per_million_usd: 1.0, output_per_million_usd: 1.0, search_call_usd: 0.005 });
-        pricing.insert("sonar-pro".into(), ModelPrice { input_per_million_usd: 3.0, output_per_million_usd: 15.0, search_call_usd: 0.005 });
+        pricing.insert(
+            "gpt-4o".into(),
+            ModelPrice {
+                input_per_million_usd: 2.5,
+                output_per_million_usd: 10.0,
+                search_call_usd: 0.01,
+            },
+        );
+        pricing.insert(
+            "gpt-4o-mini".into(),
+            ModelPrice {
+                input_per_million_usd: 0.15,
+                output_per_million_usd: 0.60,
+                search_call_usd: 0.01,
+            },
+        );
+        pricing.insert(
+            "gpt-5".into(),
+            ModelPrice {
+                input_per_million_usd: 2.5,
+                output_per_million_usd: 10.0,
+                search_call_usd: 0.01,
+            },
+        );
+        pricing.insert(
+            "grok-3".into(),
+            ModelPrice {
+                input_per_million_usd: 3.0,
+                output_per_million_usd: 15.0,
+                search_call_usd: 0.025,
+            },
+        );
+        pricing.insert(
+            "grok-4".into(),
+            ModelPrice {
+                input_per_million_usd: 3.0,
+                output_per_million_usd: 15.0,
+                search_call_usd: 0.025,
+            },
+        );
+        pricing.insert(
+            "claude-sonnet-4-20250514".into(),
+            ModelPrice {
+                input_per_million_usd: 3.0,
+                output_per_million_usd: 15.0,
+                search_call_usd: 0.01,
+            },
+        );
+        pricing.insert(
+            "claude-3-5-sonnet-latest".into(),
+            ModelPrice {
+                input_per_million_usd: 3.0,
+                output_per_million_usd: 15.0,
+                search_call_usd: 0.01,
+            },
+        );
+        pricing.insert(
+            "sonar".into(),
+            ModelPrice {
+                input_per_million_usd: 1.0,
+                output_per_million_usd: 1.0,
+                search_call_usd: 0.005,
+            },
+        );
+        pricing.insert(
+            "sonar-pro".into(),
+            ModelPrice {
+                input_per_million_usd: 3.0,
+                output_per_million_usd: 15.0,
+                search_call_usd: 0.005,
+            },
+        );
 
         Self {
             data_dir: PathBuf::from("./.auto-data"),
@@ -127,7 +193,13 @@ impl Default for CoreConfig {
 }
 
 impl CoreConfig {
-    pub fn estimate_cost_microusd(&self, model: &str, tokens_in: u64, tokens_out: u64, search_calls: u64) -> u64 {
+    pub fn estimate_cost_microusd(
+        &self,
+        model: &str,
+        tokens_in: u64,
+        tokens_out: u64,
+        search_calls: u64,
+    ) -> u64 {
         let price = self.pricing.get(model).or_else(|| {
             self.pricing
                 .iter()
