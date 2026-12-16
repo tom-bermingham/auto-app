@@ -63,8 +63,11 @@ pub fn plan_due_ticks(
         };
     }
 
-    let total_due = ((now_ms - next_due_ms) / interval) + 1;
-    let latest_due = next_due_ms + (total_due - 1) * interval;
+    // A persisted cursor may predate the epoch by more than i64::MAX ms.
+    let elapsed = i128::from(now_ms) - i128::from(next_due_ms);
+    let total_due = (elapsed / i128::from(interval)) as i64 + 1;
+    let instant = |i: i64| (i128::from(next_due_ms) + i128::from(i) * i128::from(interval)) as i64;
+    let latest_due = instant(total_due - 1);
     let new_next_due_ms = next_tick_after(anchor_utc_ms, offset_ms, interval, now_ms);
 
     if total_due == 1 && !matches!(misfire_policy, MisfirePolicy::Skip) {
@@ -96,12 +99,12 @@ pub fn plan_due_ticks(
             }
         }
         MisfirePolicy::BoundedReplay => {
-            let cap = max_replay.max(1).min(total_due);
+            let cap = max_replay.clamp(1, 100).min(total_due);
             let start_idx = total_due - cap;
             let mut fire = Vec::with_capacity(cap as usize);
             for i in start_idx..total_due {
                 fire.push((
-                    next_due_ms + i * interval,
+                    instant(i),
                     if i == start_idx { start_idx } else { 0 },
                 ));
             }
@@ -137,5 +140,8 @@ mod tests {
         assert_eq!(replay.fire_instants, [(10_600, 2), (15_600, 0)]);
         assert_eq!(replay.new_next_due_ms, 20_600);
         assert!(plan(Coalesce, 599).fire_instants.is_empty());
+        let extreme = plan_due_ticks(0, 0, 1000, i64::MIN, i64::MAX, BoundedReplay, i64::MAX);
+        assert_eq!(extreme.fire_instants.len(), 100);
+        assert_eq!(extreme.fire_instants.last().unwrap().0, i64::MAX - 615);
     }
 }

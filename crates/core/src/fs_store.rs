@@ -410,7 +410,11 @@ impl FileStore {
     }
 
     pub fn remove_draft_file(&self, rel_path: &str) {
-        if rel_path.starts_with("drafts/") {
+        if let ["drafts", box_id, file] = rel_path.split('/').collect::<Vec<_>>().as_slice() {
+            if validate_ulid_segment(box_id).is_err()
+                || !file.strip_suffix(".part").is_some_and(|id| validate_ulid_segment(id).is_ok()) {
+                return;
+            }
             let _ = fs::remove_file(self.root.join(rel_path));
         }
     }
@@ -522,24 +526,18 @@ impl FileStore {
     }
 
     pub fn remove_generation_dir(&self, rel_path: &str) -> CoreResult<()> {
-        if !rel_path.starts_with("store/") {
+        let path = Path::new(rel_path);
+        if !path.starts_with("store") || path.components().count() != 4
+            || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return Err(CoreError::Validation("invalid generation rel_path".into()));
         }
         let abs = self.root.join(rel_path);
-        if abs.exists() {
-            // Restore write permission before unlinking read-only files if needed
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(entries) = fs::read_dir(&abs) {
-                    for e in entries.flatten() {
-                        let _ = fs::set_permissions(e.path(), fs::Permissions::from_mode(0o644));
-                    }
-                }
-            }
-            fs::remove_dir_all(&abs)?;
+        // Unlinking read-only files on Unix needs only parent directory permissions.
+        match fs::remove_dir_all(abs) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
         }
-        Ok(())
     }
 
     pub fn verify_generation_files(&self, rel_path: &str) -> CoreResult<bool> {
@@ -550,13 +548,19 @@ impl FileStore {
         }
         let bytes = fs::read(&manifest_path)?;
         let manifest: GenerationManifest = serde_json::from_slice(&bytes)?;
+        if rel_path != format!("store/{}/{}/{}", manifest.project_id, manifest.box_id, manifest.generation_id) {
+            return Ok(false);
+        }
         for entry in &manifest.files {
+            if Path::new(&entry.rel_name).file_name() != Some(entry.rel_name.as_ref()) {
+                return Ok(false);
+            }
             let fp = dir.join(&entry.rel_name);
             if !fp.exists() {
                 return Ok(false);
             }
-            let meta = fs::metadata(&fp)?;
-            if meta.len() != entry.byte_size {
+            let meta = fs::symlink_metadata(&fp)?;
+            if !meta.is_file() || meta.len() != entry.byte_size || compute_file_sha256(&fp)? != entry.sha256 {
                 return Ok(false);
             }
         }

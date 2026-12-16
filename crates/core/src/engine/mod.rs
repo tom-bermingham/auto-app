@@ -591,18 +591,24 @@ impl Engine {
             return Err(CoreError::RestoredPaused);
         }
         let prior_id = prior_execution_id.to_string();
+        let store = self.fs_store.clone();
         let (accepted, box_id, project_id) = self
             .db
             .write(move |conn| {
                 let prior = queries::get_execution(conn, &prior_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("execution '{prior_id}'")))?;
+                if !queries::get_box(conn, &prior.box_id)?.is_some_and(|b| b.enabled) {
+                    return Err(CoreError::Conflict("box is disabled or deleted".into()));
+                }
                 let prior_inputs = queries::list_execution_inputs(conn, &prior_id)?;
                 let prior_trigger = queries::get_trigger(conn, &prior.trigger_id)?;
 
                 // Verify every pinned generation is still committed on disk
                 for inp in &prior_inputs {
                     let g = queries::get_generation(conn, &inp.source_generation_id)?;
-                    if g.as_ref().map(|x| x.lifecycle.as_str()) != Some("committed") {
+                    if g.as_ref().map(|x| x.lifecycle.as_str()) != Some("committed")
+                        || !queries::get_file_record(conn,&inp.file_id)?
+                            .is_some_and(|f| store.resolve_rel(&f.rel_path).is_file()) {
                         return Err(CoreError::PayloadPurged(format!(
                             "input generation '{}' has expired and cannot be retried",
                             inp.source_generation_id
@@ -1626,6 +1632,13 @@ impl Engine {
                 )
             })?;
 
+        let required = app.ports().inputs.iter().any(|p| p.kind == EdgeKind::Data && p.required);
+        let min_files = config["min_files"].as_u64().unwrap_or(u64::from(required));
+        if (raw_inputs.len() as u64) < min_files {
+            return Err((None, AppError::Validation(format!(
+                "input requires at least {min_files} file(s), got {}", raw_inputs.len()
+            ))));
+        }
         let mut input_handles = Vec::with_capacity(raw_inputs.len());
         for ri in raw_inputs {
             let f = self
@@ -2118,7 +2131,7 @@ impl Engine {
             if self.shutdown_token.is_cancelled() {
                 break;
             }
-            if self.is_restored_paused().unwrap_or(false) {
+            if self.is_restored_paused().unwrap_or(true) {
                 tokio::select! {
                     _ = self.shutdown_token.cancelled() => break,
                     _ = self.timer_wake.notified() => continue,
@@ -2180,7 +2193,7 @@ impl Engine {
                                 "schedule_version": ts_clone.schedule_version,
                                 "scheduled_at_ms": sched_ms,
                                 "actual_at_ms": now,
-                                "lateness_ms": (now - sched_ms).max(0),
+                                "lateness_ms": now.saturating_sub(sched_ms).max(0),
                                 "missed_count": missed,
                             });
                             let inserted=conn.execute(
@@ -2226,7 +2239,7 @@ impl Engine {
     /// Pin-safe garbage collection pass: claims expired unreferenced generations transactionally,
     /// removes their immutable directories from disk, and marks them `purged`.
     pub async fn run_gc_pass(&self) -> CoreResult<usize> {
-        let _guard = self.gc_barrier.read().await;
+        let _guard = self.gc_barrier.write().await;
         let now = now_ms();
 
         let claimed: Vec<(String, String)> = self
@@ -2240,11 +2253,12 @@ impl Engine {
                      FROM generations g
                      JOIN projects p ON p.id = g.project_id
                      JOIN boxes b ON b.id = g.box_id
-                     WHERE g.lifecycle = 'committed'
+                     WHERE g.lifecycle IN ('committed','deleting')
                        AND g.id != COALESCE(b.current_generation_id, '')
                        AND g.id != COALESCE(b.last_success_generation_id, '')
                        AND g.created_at < (?1 - (p.retention_days * 86400000))
                        AND NOT EXISTS (SELECT 1 FROM file_pins fp WHERE fp.generation_id = g.id)
+                       AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.source_generation_id = g.id AND o.state='pending')
                        AND NOT EXISTS (SELECT 1 FROM ai_cache ac WHERE ac.generation_id = g.id)
                      LIMIT 64",
                 )?;
@@ -2264,17 +2278,17 @@ impl Engine {
 
         let count = claimed.len();
         for (gid, rel_path) in claimed {
-            let _ = self.fs_store.remove_generation_dir(&rel_path);
-            let _ = self
+            self.fs_store.remove_generation_dir(&rel_path)?;
+            self
                 .db
                 .write(move |conn| {
                     conn.execute(
-                        "UPDATE generations SET lifecycle = 'purged' WHERE id = ?1",
+                        "UPDATE generations SET lifecycle = 'purged' WHERE id = ?1 AND lifecycle='deleting'",
                         params![gid],
                     )?;
                     Ok(())
                 })
-                .await;
+                .await?;
         }
         Ok(count)
     }

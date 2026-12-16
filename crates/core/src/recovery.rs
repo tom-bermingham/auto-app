@@ -22,14 +22,16 @@ pub struct RecoveryReport {
 
 /// Startup recovery sequence (SPEC.md Section 10).
 pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport> {
+    use crate::app_contract::{AppError, RetryDecision};
     let boot_id = engine.boot_id.clone();
+    let apps = engine.apps.clone();
     let (lost_count, committed_rels, active_box_ids, restored_paused) = engine
         .db
         .write(move |conn| {
             queries::set_system_state(conn, "boot_id", &serde_json::json!(boot_id))?;
 
             let now = now_ms();
-            // Mark any attempts left `running` from prior boot as `lost` and fail their executions cleanly
+            // Retain pins only when replaying the same logical execution.
             let mut stmt = conn.prepare(
                 "SELECT a.id, a.execution_id, e.project_id, e.box_id
                  FROM attempts a
@@ -43,19 +45,41 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
                 .collect::<Result<Vec<_>, _>>()?;
 
             for (aid, eid, pid, bid) in &lost {
+                let (app, config_id, attempt_no): (String,String,i64) = conn.query_row(
+                    "SELECT b.app_id,e.config_version_id,a.attempt_no FROM attempts a
+                     JOIN executions e ON e.id=a.execution_id JOIN boxes b ON b.id=e.box_id WHERE a.id=?1",
+                    [aid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                let cfg = queries::get_config_version(conn, &config_id)?;
+                // A live asset draft set cannot be reconstructed as an exact snapshot.
+                let decision = match apps.get(&app) {
+                    Some(handler) if app != "asset_table" => handler.retry_policy(&cfg, &AppError::Transient {
+                        code:"process_restarted".into(), message:"lost lease on restart".into(), retry_after_ms:None
+                    }),
+                    _ => RetryDecision::NoRetry,
+                };
+                let replay = matches!(decision,RetryDecision::RetryAfterMs(_)) && attempt_no < 3
+                    && queries::get_box(conn,bid)?.is_some_and(|b| b.enabled);
+                let code = if matches!(decision,RetryDecision::UncertainOutcome) {
+                    "outcome_uncertain"
+                } else { "process_restarted" };
                 conn.execute(
                     "UPDATE attempts SET state = 'lost', finished_at = ?1, error_code = 'process_restarted' WHERE id = ?2",
                     params![now, aid],
                 )?;
-                conn.execute(
-                    "UPDATE executions SET state = 'failed', finished_at = ?1, error_code = 'process_restarted', error_detail = 'interrupted by host/process restart'
-                     WHERE id = ?2 AND state = 'running'",
-                    params![now, eid],
-                )?;
-                conn.execute(
-                    "DELETE FROM file_pins WHERE holder_kind = 'execution' AND holder_id = ?1",
-                    params![eid],
-                )?;
+                conn.execute("UPDATE boxes SET fence=fence+1 WHERE id=?1",[bid])?;
+                if replay {
+                    conn.execute("UPDATE executions SET state='queued' WHERE id=?1 AND state='running'",[eid])?;
+                } else {
+                    conn.execute(
+                        "UPDATE executions SET state = 'failed', finished_at = ?1, error_code = ?3, error_detail = 'interrupted by host/process restart'
+                         WHERE id = ?2 AND state = 'running'",
+                        params![now, eid, code],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM file_pins WHERE holder_kind = 'execution' AND holder_id = ?1",
+                        params![eid],
+                    )?;
+                }
                 queries::append_event(
                     conn,
                     pid,
@@ -66,16 +90,16 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
                     "attempt.lost_on_restart",
                     None,
                     None,
-                    &serde_json::json!({ "new_boot_id": boot_id }),
+                    &serde_json::json!({ "new_boot_id": boot_id, "requeued":replay, "code":code }),
                 )?;
             }
 
             // Collect all committed generation paths & active boxes for orphan scan
             let mut g_stmt = conn.prepare(
-                "SELECT id, rel_path FROM generations WHERE lifecycle IN ('committed', 'deleting')",
+                "SELECT id, rel_path, manifest_sha256, lifecycle FROM generations WHERE lifecycle IN ('committed', 'deleting','corrupt')",
             )?;
-            let gens: Vec<(String, String)> = g_stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            let gens: Vec<(String, String, String, String)> = g_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut b_stmt = conn.prepare("SELECT id FROM boxes WHERE deleted_at IS NULL")?;
@@ -112,12 +136,14 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
     }
 
     // Verify committed generation directories exist; remove unreferenced store directories
-    let known_rels: HashSet<String> = committed_rels.iter().map(|(_, r)| r.clone()).collect();
+    let known_rels: HashSet<String> = committed_rels.iter().map(|(_, r, ..)| r.clone()).collect();
     let mut corrupt_ids = Vec::new();
-    for (gid, rel) in &committed_rels {
-        match engine.fs_store.verify_generation_files(rel) {
-            Ok(true) => {}
-            _ => corrupt_ids.push(gid.clone()),
+    for (gid, rel, sha, lifecycle) in &committed_rels {
+        if lifecycle != "committed" {continue;}
+        let manifest = engine.fs_store.resolve_rel(rel).join("manifest.json");
+        if !compute_file_sha256(&manifest).is_ok_and(|actual| actual==*sha)
+            || !engine.fs_store.verify_generation_files(rel).unwrap_or(false) {
+            corrupt_ids.push(gid.clone());
         }
     }
 
@@ -125,9 +151,11 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
     let store_root = engine.fs_store.root().join("store");
     if let Ok(projects) = fs::read_dir(&store_root) {
         for p_entry in projects.flatten() {
+            if !p_entry.file_type()?.is_dir() { continue; }
             let p_name = p_entry.file_name().to_string_lossy().to_string();
             if let Ok(boxes) = fs::read_dir(p_entry.path()) {
                 for b_entry in boxes.flatten() {
+                    if !b_entry.file_type()?.is_dir() { continue; }
                     let b_name = b_entry.file_name().to_string_lossy().to_string();
                     if let Ok(gens) = fs::read_dir(b_entry.path()) {
                         for g_entry in gens.flatten() {
@@ -151,6 +179,9 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
             .db
             .write(move |conn| {
                 for gid in corrupt_ids {
+                    conn.execute("UPDATE boxes SET current_generation_id=NULL WHERE current_generation_id=?1",[&gid])?;
+                    conn.execute("UPDATE boxes SET last_success_generation_id=NULL WHERE last_success_generation_id=?1",[&gid])?;
+                    conn.execute("DELETE FROM ai_cache WHERE generation_id=?1",[&gid])?;
                     conn.execute(
                         "UPDATE generations SET lifecycle = 'corrupt' WHERE id = ?1",
                         params![gid],
@@ -235,6 +266,9 @@ pub async fn create_online_backup(
     gc_barrier: &tokio::sync::RwLock<()>,
     dest_dir: &Path,
 ) -> CoreResult<BackupManifest> {
+    if dest_dir.exists() && fs::read_dir(dest_dir)?.next().is_some() {
+        return Err(CoreError::Conflict("backup destination is not empty".into()));
+    }
     fs::create_dir_all(dest_dir)?;
     let backup_id = new_ulid();
     let db_snap_path = dest_dir.join("auto.sqlite3");
@@ -322,6 +356,9 @@ pub async fn create_online_backup(
 
 /// Restore a verified backup into a fresh data directory and arm `restored_paused = true`.
 pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<BackupManifest> {
+    if target_data_dir.exists() && fs::read_dir(target_data_dir)?.next().is_some() {
+        return Err(CoreError::Conflict("restore destination is not empty".into()));
+    }
     let manifest_raw = fs::read(backup_dir.join("backup_manifest.json"))?;
     let mut manifest: BackupManifest = serde_json::from_slice(&manifest_raw)?;
 
@@ -365,7 +402,6 @@ pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<B
     fs::create_dir_all(target_data_dir.join("backups"))?;
 
     let dst_db = target_data_dir.join("auto.sqlite3");
-    fs::copy(&src_db, &dst_db)?;
 
     for gen in &manifest.generations {
         fs::create_dir_all(target_data_dir.join(&gen.rel_path))?;
@@ -380,7 +416,12 @@ pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<B
     }
 
     // Reconcile in-progress attempts as interrupted and set `restored_paused = true`
-    let conn = Connection::open(&dst_db)?;
+    // Publish the database only after every file is copied and pause is durable.
+    let tmp = target_data_dir.join("restore.sqlite3.tmp");
+    fs::copy(&src_db, &tmp)?;
+    let mut db = Connection::open(&tmp)?;
+    db.execute_batch("PRAGMA journal_mode=DELETE")?;
+    let conn = db.transaction()?;
     let now = now_ms();
     conn.execute(
         "UPDATE attempts SET state = 'lost', finished_at = ?1, error_code = 'restored_from_backup' WHERE state = 'running'",
@@ -391,6 +432,11 @@ pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<B
         params![now],
     )?;
     queries::set_system_state(&conn, "restored_paused", &serde_json::json!(true))?;
+    conn.execute("DELETE FROM file_pins WHERE holder_kind='backup' OR
+        (holder_kind='execution' AND holder_id IN (SELECT id FROM executions WHERE error_code='restored_from_backup'))",[])?;
+    conn.commit()?;
+    drop(db);
+    fs::rename(tmp,dst_db)?;
 
     Ok(manifest)
 }

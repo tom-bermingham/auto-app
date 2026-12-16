@@ -576,7 +576,8 @@ pub fn tombstone_box(conn: &Connection, box_id: &str) -> CoreResult<(String, i64
     let b = get_box(conn, box_id)?.ok_or_else(|| CoreError::NotFound(format!("box '{box_id}'")))?;
     let now = now_ms();
     conn.execute(
-        "UPDATE boxes SET deleted_at = ?1, enabled = 0, fence = fence + 1 WHERE id = ?2",
+        "UPDATE boxes SET deleted_at = ?1, enabled = 0, fence = fence + 1,
+         current_generation_id=NULL, last_success_generation_id=NULL WHERE id = ?2",
         params![now, box_id],
     )?;
     conn.execute(
@@ -588,10 +589,28 @@ pub fn tombstone_box(conn: &Connection, box_id: &str) -> CoreResult<(String, i64
         params![box_id],
     )?;
     conn.execute(
-        "UPDATE executions SET state = 'cancelled', finished_at = ?1
-         WHERE box_id = ?2 AND state IN ('waiting_inputs', 'queued', 'waiting_human')",
+        "UPDATE attempts SET state='cancelled', finished_at=?1
+         WHERE state='running' AND execution_id IN (SELECT id FROM executions WHERE box_id=?2)",
         params![now, box_id],
     )?;
+    conn.execute(
+        "UPDATE triggers SET state='cancelled' WHERE id IN (SELECT trigger_id FROM executions
+         WHERE box_id=?1 AND state IN ('waiting_inputs','queued','waiting_human','running'))",
+        [box_id],
+    )?;
+    conn.execute(
+        "UPDATE executions SET state = 'cancelled', finished_at = ?1, error_code='box_deleted'
+         WHERE box_id = ?2 AND state IN ('waiting_inputs', 'queued', 'waiting_human','running')",
+        params![now, box_id],
+    )?;
+    conn.execute(
+        "DELETE FROM file_pins WHERE holder_kind='execution'
+         AND holder_id IN (SELECT id FROM executions WHERE box_id=?1)",
+        [box_id],
+    )?;
+    for cap in list_box_capabilities(conn, box_id)? {
+        revoke_capability(conn, &cap.id)?;
+    }
     conn.execute(
         "UPDATE outbox SET state = 'suppressed' WHERE (source_box_id = ?1 OR dest_box_id = ?1) AND state = 'pending'",
         params![box_id],
@@ -1569,10 +1588,13 @@ pub fn update_capability_slots(
     max_uses: Option<i64>,
 ) -> CoreResult<()> {
     let slots_json = serde_json::to_string(slots)?;
-    conn.execute(
-        "UPDATE capabilities SET slots_json = ?1, expires_at = ?2, max_uses = ?3 WHERE id = ?4",
+    let changed = conn.execute(
+        "UPDATE capabilities SET slots_json = ?1, expires_at = ?2, max_uses = ?3 WHERE id = ?4 AND revoked_at IS NULL",
         params![slots_json, expires_at, max_uses, cap_id],
     )?;
+    if changed == 0 {
+        return Err(CoreError::Conflict("publication capability revoked".into()));
+    }
     // Replace file_pins for this capability atomically
     conn.execute(
         "DELETE FROM file_pins WHERE holder_kind = 'capability' AND holder_id = ?1",
