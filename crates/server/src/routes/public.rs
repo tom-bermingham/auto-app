@@ -266,12 +266,30 @@ pub(super) async fn stream_file(
     } else {
         "attachment"
     };
-    let name = file_rec.display_name.replace(['"', '\\', '\r', '\n'], "_");
+    // Keep the quoted fallback ASCII-only; filename* retains the UTF-8 name.
+    let name = file_rec.display_name.replace(
+        |c: char| !c.is_ascii() || c.is_control() || matches!(c, '"' | '\\' | '/'),
+        "_",
+    );
+    let encoded: String = file_rec
+        .display_name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
     let mime = HeaderValue::from_str(&file_rec.media_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     builder
         .header(CONTENT_TYPE, mime)
-        .header(CONTENT_DISPOSITION, format!("{mode}; filename=\"{name}\""))
+        .header(
+            CONTENT_DISPOSITION,
+            format!("{mode}; filename=\"{name}\"; filename*=UTF-8''{encoded}"),
+        )
         .header(CONTENT_LENGTH, len)
         .header("accept-ranges", "bytes")
         .header(ETAG, etag_val)

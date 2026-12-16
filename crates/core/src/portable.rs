@@ -61,6 +61,8 @@ pub struct PortableAssetRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortableEdge {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub from: String, // "<box_key>:<port>"
     pub to: String,   // "<box_key>:<port>"
     pub kind: EdgeKind,
@@ -144,6 +146,7 @@ fn build_portable_project(
                 id_to_key.get(&e.dest_box_id),
             ) {
                 pedges.push(PortableEdge {
+                    enabled: e.enabled,
                     from: format!("{sk}:{}", e.source_port),
                     to: format!("{dk}:{}", e.dest_port),
                     kind: e.kind,
@@ -196,11 +199,9 @@ pub fn export_project_bundle(
     // Append asset files under assets/<box_key>/<display_name>
     for (box_key, display_name, rel_path) in bundle_files {
         let abs = fs_store.resolve_rel(&rel_path);
-        if abs.exists() {
-            let mut f = File::open(&abs)?;
-            let archive_path = format!("assets/{box_key}/{display_name}");
-            tar.append_file(&archive_path, &mut f)?;
-        }
+        let mut f = File::open(&abs)?;
+        let archive_path = format!("assets/{box_key}/{display_name}");
+        tar.append_file(&archive_path, &mut f)?;
     }
 
     let encoder = tar.into_inner()?;
@@ -225,23 +226,58 @@ pub async fn import_portable_struct(
     portable: PortableProject,
     slug_override: Option<String>,
 ) -> CoreResult<(Project, HashMap<String, String>)> {
+    let ids = allocate_ids(&portable)?;
+    commit_import(db, portable, slug_override, ids, Vec::new()).await
+}
+
+fn allocate_ids(project: &PortableProject) -> CoreResult<HashMap<String, String>> {
+    let mut ids = HashMap::new();
+    for b in &project.boxes {
+        if b.id.is_empty()
+            || b.id.contains([':', '/', '\\'])
+            || matches!(b.id.as_str(), "." | "..")
+            || ids.insert(b.id.clone(), new_ulid()).is_some()
+        {
+            return Err(CoreError::Validation("invalid or duplicate box key".into()));
+        }
+    }
+    Ok(ids)
+}
+
+async fn commit_import(
+    db: &Database,
+    portable: PortableProject,
+    slug_override: Option<String>,
+    key_to_box_id: HashMap<String, String>,
+    drafts: Vec<AssetDraft>,
+) -> CoreResult<(Project, HashMap<String, String>)> {
     db.write(move |conn| {
         let base_slug = slug_override.unwrap_or_else(|| portable.project.slug.clone());
         let mut slug = base_slug.clone();
         if queries::get_project(conn, &slug)?.is_some() {
             slug = format!("{base_slug}-{}", &new_ulid()[20..].to_lowercase());
         }
-        let proj = queries::create_project(
+        let mut proj = queries::create_project(
             conn,
             &portable.project.name,
             &slug,
             Some(portable.project.retention_days),
         )?;
 
-        let mut key_to_box_id = HashMap::new();
+        if let Some(mode) = portable.project.durability_override {
+            if !matches!(mode.as_str(), "strict" | "balanced") {
+                return Err(CoreError::Validation("invalid durability override".into()));
+            }
+            conn.execute(
+                "UPDATE projects SET durability_override=?1 WHERE id=?2",
+                rusqlite::params![mode, proj.id],
+            )?;
+            proj.durability_override = Some(mode);
+        }
         for pb in &portable.boxes {
-            let (node, _) = queries::create_box(
+            queries::create_box_with_id(
                 conn,
+                key_to_box_id[&pb.id].clone(),
                 &proj.id,
                 &pb.name,
                 &pb.app,
@@ -250,8 +286,8 @@ pub async fn import_portable_struct(
                 pb.pos[0],
                 pb.pos[1],
                 pb.fan_in_policy,
+                pb.enabled,
             )?;
-            key_to_box_id.insert(pb.id.clone(), node.id);
         }
 
         for pe in &portable.edges {
@@ -269,7 +305,7 @@ pub async fn import_portable_struct(
             let dst_id = key_to_box_id
                 .get(dst_key)
                 .ok_or_else(|| CoreError::Validation(format!("unknown box key '{dst_key}'")))?;
-            queries::create_edge(
+            let (edge, _) = queries::create_edge(
                 conn,
                 &proj.id,
                 src_id,
@@ -281,6 +317,12 @@ pub async fn import_portable_struct(
                 pe.filename_filter.as_deref(),
                 pe.media_type_filter.as_deref(),
             )?;
+            if !pe.enabled {
+                conn.execute("UPDATE edges SET enabled=0 WHERE id=?1", [edge.id])?;
+            }
+        }
+        for draft in drafts {
+            queries::upsert_asset_draft(conn, &draft)?;
         }
 
         Ok((proj, key_to_box_id))
@@ -295,60 +337,151 @@ pub async fn import_project_bundle(
     bundle_path: &Path,
     slug_override: Option<String>,
 ) -> CoreResult<Project> {
+    import_project_bundle_limited(db, fs_store, bundle_path, slug_override, u64::MAX).await
+}
+
+pub async fn import_project_bundle_limited(
+    db: &Database,
+    fs_store: &FileStore,
+    bundle_path: &Path,
+    slug_override: Option<String>,
+    max_asset_bytes: u64,
+) -> CoreResult<Project> {
     let file = File::open(bundle_path)?;
+    let store = fs_store.clone();
+    let db = db.clone();
+    // Retain ownership until the writer acknowledges commit, even on HTTP disconnect.
+    tokio::spawn(async move {
+        let (project, ids, drafts, mut guard) =
+            tokio::task::spawn_blocking(move || unpack(file, store, max_asset_bytes))
+                .await
+                .map_err(|e| CoreError::Internal(e.to_string()))??;
+        let (project, _) = commit_import(&db, project, slug_override, ids, drafts).await?;
+        guard.paths.clear();
+        Ok(project)
+    })
+    .await
+    .map_err(|e| CoreError::Internal(e.to_string()))?
+}
+
+struct ImportGuard {
+    store: FileStore,
+    paths: Vec<String>,
+}
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            self.store.remove_draft_file(path);
+        }
+    }
+}
+
+fn unpack(
+    file: File,
+    store: FileStore,
+    mut remaining: u64,
+) -> CoreResult<(
+    PortableProject,
+    HashMap<String, String>,
+    Vec<AssetDraft>,
+    ImportGuard,
+)> {
+    let mut guard = ImportGuard {
+        store,
+        paths: vec![],
+    };
     let decoder = zstd::Decoder::new(file)?;
     let mut archive = tar::Archive::new(decoder);
-
-    let mut toml_str: Option<String> = None;
-    let mut extracted_assets: Vec<(String, String, Vec<u8>)> = Vec::new();
-
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let path_str = entry.path()?.to_string_lossy().to_string();
-        if path_str == "project.auto.toml" {
-            let mut s = String::new();
-            entry.read_to_string(&mut s)?;
-            toml_str = Some(s);
-        } else if let Some(rest) = path_str.strip_prefix("assets/") {
-            if let Some((box_key, display_name)) = rest.split_once('/') {
-                let mut data = Vec::new();
-                entry.read_to_end(&mut data)?;
-                extracted_assets.push((box_key.to_string(), display_name.to_string(), data));
+    let mut entries = archive.entries()?;
+    let mut manifest = entries
+        .next()
+        .ok_or_else(|| CoreError::Validation("empty project bundle".into()))??;
+    if !manifest.header().entry_type().is_file()
+        || manifest.path()?.as_ref() != Path::new("project.auto.toml")
+        || manifest.size() > 16 * 1024 * 1024
+    {
+        return Err(CoreError::Validation(
+            "expected project.auto.toml first (max 16 MiB)".into(),
+        ));
+    }
+    let mut text = String::new();
+    manifest.read_to_string(&mut text)?;
+    let project: PortableProject = toml::from_str(&text)
+        .map_err(|e| CoreError::Validation(format!("invalid bundle manifest: {e}")))?;
+    let ids = allocate_ids(&project)?;
+    let mut expected = HashMap::new();
+    for b in &project.boxes {
+        for asset in &b.assets {
+            remaining = u64::try_from(asset.byte_size)
+                .ok()
+                .and_then(|size| remaining.checked_sub(size))
+                .ok_or_else(|| {
+                    CoreError::Validation("invalid or excessive expanded bundle size".into())
+                })?;
+            let name = &asset.display_name;
+            let key = format!("assets/{}/{name}", b.id);
+            if b.app != "asset_table"
+                || crate::fs_store::sanitize_display_name(name) != *name
+                || expected.insert(key, (&ids[&b.id], asset)).is_some()
+            {
+                return Err(CoreError::Validation(
+                    "invalid or duplicate asset reference".into(),
+                ));
             }
         }
     }
-
-    let toml_str =
-        toml_str.ok_or_else(|| CoreError::Validation("bundle missing project.auto.toml".into()))?;
-    let (proj, key_map) = import_project_toml(db, &toml_str, slug_override).await?;
-
-    // Stage extracted binary assets as drafts for their respective `asset_table` boxes
-    for (box_key, display_name, bytes) in extracted_assets {
-        if let Some(box_id) = key_map.get(&box_key) {
-            let (draft_id, rel_path, mut writer) =
-                fs_store.begin_draft_file(box_id, &display_name, None)?;
-            writer.write_chunk(&bytes)?;
-            let staged = writer.finish()?;
-            let draft = AssetDraft {
-                id: draft_id,
-                box_id: box_id.clone(),
-                display_name: staged.display_name,
-                op: "upsert".into(),
-                media_type: staged.media_type,
-                byte_size: staged.byte_size as i64,
-                sha256: staged.sha256,
-                rel_path,
-                meta_json: staged.meta_json,
-                uploaded_by: None,
-                created_at: now_ms(),
-            };
-            db.write(move |conn| {
-                queries::upsert_asset_draft(conn, &draft)?;
-                Ok(())
-            })
-            .await?;
+    let mut drafts = Vec::with_capacity(expected.len());
+    let mut buf = vec![0u8; 64 * 1024];
+    for entry in entries {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let (box_id, asset) = path
+            .to_str()
+            .and_then(|p| expected.remove(p))
+            .ok_or_else(|| CoreError::Validation("unexpected or duplicate bundle entry".into()))?;
+        if !entry.header().entry_type().is_file()
+            || Some(entry.size()) != u64::try_from(asset.byte_size).ok()
+        {
+            return Err(CoreError::Validation(
+                "bundle asset type or size mismatch".into(),
+            ));
         }
+        let (id, rel_path, mut writer) =
+            guard
+                .store
+                .begin_draft_file(box_id, &asset.display_name, Some(&asset.media_type))?;
+        guard.paths.push(rel_path.clone());
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_chunk(&buf[..n])?;
+        }
+        let staged = writer.finish()?;
+        if staged.sha256 != asset.sha256 || staged.byte_size != entry.size() {
+            return Err(CoreError::Validation(
+                "bundle asset checksum mismatch".into(),
+            ));
+        }
+        drafts.push(AssetDraft {
+            id,
+            box_id: box_id.clone(),
+            display_name: staged.display_name,
+            op: "upsert".into(),
+            media_type: asset.media_type.clone(),
+            byte_size: asset.byte_size,
+            sha256: staged.sha256,
+            rel_path,
+            meta_json: staged.meta_json,
+            uploaded_by: None,
+            created_at: now_ms(),
+        });
     }
-
-    Ok(proj)
+    if !expected.is_empty() {
+        return Err(CoreError::Validation(
+            "bundle missing declared assets".into(),
+        ));
+    }
+    Ok((project, ids, drafts, guard))
 }

@@ -715,6 +715,101 @@ async fn online_backup_requires_complete_inventory_and_restores_paused() {
 }
 
 #[tokio::test]
+async fn asset_bundle_round_trip_is_atomic_and_checks_contents() {
+    let h = Host::new().await;
+    let project = h.post("projects", json!({"name":"Portable library"})).await;
+    let pid = project["project"]["id"].as_str().unwrap();
+    let source = h
+        .post(
+            &format!("projects/{pid}/boxes"),
+            json!({"app_id":"asset_table","name":"My Library"}),
+        )
+        .await;
+    let id = source["box"]["id"].as_str().unwrap();
+    let path = format!("boxes/{id}/assets");
+    let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
+    let payload = b"\0opaque-bundle-bytes\xff".repeat(7000);
+    let upload = Form::new().part(
+        "file",
+        Part::bytes(payload.clone())
+            .file_name("résumé #1.dat")
+            .mime_str("application/x-auto-test")
+            .unwrap(),
+    );
+    body(
+        h.request(Method::POST, &path)
+            .multipart(upload)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    wait_for_count(&db, "SELECT count(*) FROM asset_drafts", 1).await;
+    wait_for_count(&db, "SELECT count(*) FROM executions", 0).await;
+    h.post(&format!("{path}/commit"), json!({})).await;
+    h.generation(id).await;
+    let bundle = h
+        .request(Method::GET, &format!("projects/{pid}/export?bundle=true"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let import = |data: Vec<u8>| {
+        h.request(Method::POST, "projects/import")
+            .header("content-type", "application/zstd")
+            .body(data)
+    };
+    let mut tar = zstd::decode_all(bundle.as_ref()).unwrap();
+    let offset = tar.windows(20).position(|w| w == &payload[..20]).unwrap();
+    tar[offset] ^= 1;
+    let rejected = import(zstd::encode_all(tar.as_slice(), 1).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    assert!(rejected.text().await.unwrap().contains("checksum"));
+    wait_for_count(&db, "SELECT count(*) FROM projects", 1).await;
+    wait_for_count(&db, "SELECT count(*) FROM asset_drafts", 0).await;
+    let imported = body(import(bundle.to_vec()).send().await.unwrap()).await;
+    let new_pid = imported["project"]["id"].as_str().unwrap();
+    assert_ne!(pid, new_pid);
+    let graph = h.get(&format!("projects/{new_pid}/graph")).await;
+    let new_id = graph["boxes"][0]["id"].as_str().unwrap();
+    let assets = h.get(&format!("boxes/{new_id}/assets")).await;
+    assert_eq!(assets["drafts"][0]["media_type"], "application/x-auto-test");
+    h.post(&format!("boxes/{new_id}/assets/commit"), json!({}))
+        .await;
+    let gen = h.generation(new_id).await;
+    let files = h.get(&format!("generations/{gen}/files")).await;
+    let file = files["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["display_name"] == "résumé #1.dat")
+        .unwrap();
+    let output = h
+        .request(
+            Method::GET,
+            &format!("files/{}/content", file["id"].as_str().unwrap()),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(output.status(), 200, "{output:?}");
+    assert!(output.headers()["content-disposition"]
+        .to_str()
+        .unwrap()
+        .contains("filename*=UTF-8''r%C3%A9sum%C3%A9%20%231.dat"));
+    let bytes = output.bytes().await.unwrap();
+    assert_eq!(bytes.len(), payload.len(), "{file}");
+    assert!(bytes.as_ref() == payload);
+}
+
+#[tokio::test]
 async fn asset_template_publishes_rotates_and_revokes() {
     let h = Host::new().await;
     let project = h

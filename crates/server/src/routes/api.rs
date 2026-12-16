@@ -10,7 +10,7 @@ use auto_core::db::queries;
 use auto_core::engine::RunRequest;
 use auto_core::model::*;
 use auto_core::portable::{
-    export_project_bundle, export_project_toml, import_project_bundle, import_project_toml,
+    export_project_bundle, export_project_toml, import_project_bundle_limited, import_project_toml,
 };
 use auto_core::vault::{generate_api_token, generate_capability_token, sha256_hex};
 use auto_core::{new_ulid, now_ms};
@@ -1642,11 +1642,16 @@ pub async fn export_project(
         return e.into_response();
     }
     if q.bundle.unwrap_or(false) {
-        let tmp = std::env::temp_dir().join(format!("auto_exp_{}.tar.zst", new_ulid()));
-        match export_project_bundle(&state.db, &state.fs_store, &project_id, &tmp) {
-            Ok(()) => {
-                let bytes = std::fs::read(&tmp).unwrap_or_default();
-                let _ = std::fs::remove_file(&tmp);
+        let id = project_id.clone();
+        let result = tokio::task::spawn_blocking(move || -> auto_core::error::CoreResult<_> {
+            let tmp = tempfile::NamedTempFile::new()?;
+            export_project_bundle(&state.db, &state.fs_store, &id, tmp.path())?;
+            Ok(tmp.into_file())
+        })
+        .await;
+        match result {
+            Ok(Ok(file)) => {
+                let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
                 Response::builder()
                     .status(StatusCode::OK)
                     .header(CONTENT_TYPE, "application/zstd")
@@ -1654,10 +1659,11 @@ pub async fn export_project(
                         CONTENT_DISPOSITION,
                         format!("attachment; filename=\"{project_id}.auto.tar.zst\""),
                     )
-                    .body(Body::from(bytes))
+                    .body(Body::from_stream(stream))
                     .unwrap()
             }
-            Err(e) => ApiError::from(e).into_response(),
+            Ok(Err(e)) => ApiError::from(e).into_response(),
+            Err(e) => ApiError::internal(e.to_string()).into_response(),
         }
     } else {
         match export_project_toml(&state.db, &project_id) {
@@ -1679,7 +1685,7 @@ pub async fn import_project(
     user: AuthUser,
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:write")?;
     let ct = headers
@@ -1687,12 +1693,44 @@ pub async fn import_project(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let project = if ct.contains("zstd") || ct.contains("octet-stream") {
-        let tmp = std::env::temp_dir().join(format!("auto_imp_{}.tar.zst", new_ulid()));
-        std::fs::write(&tmp, &body).map_err(|e| ApiError::internal(e.to_string()))?;
-        let res = import_project_bundle(&state.db, &state.fs_store, &tmp, None).await;
-        let _ = std::fs::remove_file(&tmp);
-        res?
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let tmp = tempfile::NamedTempFile::new().map_err(|e| ApiError::internal(e.to_string()))?;
+        let (file, path) = tmp.into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut chunks = body.into_data_stream();
+        let mut remaining = state.config.max_upload_bytes;
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|e| ApiError::bad_request(e.to_string()))?;
+            remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "bundle_limit",
+                    "bundle exceeds upload limit",
+                )
+            })?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        file.flush()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        import_project_bundle_limited(
+            &state.db,
+            &state.fs_store,
+            &path,
+            None,
+            state.config.max_upload_bytes,
+        )
+        .await?
     } else {
+        let body = axum::body::to_bytes(
+            body,
+            (state.config.max_upload_bytes as usize).min(16 * 1024 * 1024),
+        )
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let toml_str =
             std::str::from_utf8(&body).map_err(|e| ApiError::bad_request(e.to_string()))?;
         let (p, _) = import_project_toml(&state.db, toml_str, None).await?;

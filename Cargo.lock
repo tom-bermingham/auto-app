@@ -281,6 +281,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "zstd",
 ]
 
 [[package]]

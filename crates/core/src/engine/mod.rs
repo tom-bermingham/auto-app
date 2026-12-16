@@ -1180,7 +1180,7 @@ impl Engine {
             self.metrics.active_workers.fetch_sub(1, Ordering::Relaxed);
 
             match exec_res {
-                Ok((staging, mut output)) => {
+                Ok((staging, mut output, drafts)) => {
                     let generation_id = new_ulid();
                     let store = self.fs_store.clone();
                     let pid = exec.project_id.clone();
@@ -1211,7 +1211,6 @@ impl Engine {
                             let file_count = prom.files.len() as i64;
                             let ai = output.ai.clone();
                             let pub_intent = output.publication.clone();
-                            let clear_drafts = output.clear_asset_drafts;
                             let cache_write = output.cache_write.clone();
                             let eid = exec.id.clone();
                             let bid = exec.box_id.clone();
@@ -1331,12 +1330,17 @@ impl Engine {
                                         )?;
                                     }
 
-                                    // Clear staged `asset_table` drafts if committed
-                                    let draft_rels = if clear_drafts {
-                                        queries::clear_asset_drafts(conn, &bid)?
-                                    } else {
-                                        Vec::new()
-                                    };
+                                    // A concurrent upsert changes the draft ID. Never consume a
+                                    // replacement or a new upload outside this attempt's snapshot.
+                                    let mut draft_rels = Vec::new();
+                                    if !drafts.is_empty() {
+                                        let mut remove=conn.prepare_cached("DELETE FROM asset_drafts WHERE box_id=?1 AND id=?2")?;
+                                        for draft in drafts {
+                                            if remove.execute(params![bid,draft.id])?==1 && !draft.rel_path.is_empty() {
+                                                draft_rels.push(draft.rel_path);
+                                            }
+                                        }
+                                    }
 
                                     // Write AI TTL cache if requested
                                     if let Some((ref ckey, ttl)) = cache_write {
@@ -1567,7 +1571,11 @@ impl Engine {
         stream_tx: mpsc::Sender<StreamEvent>,
         cancel: CancellationToken,
     ) -> Result<
-        (crate::fs_store::StagingArea, AppOutput),
+        (
+            crate::fs_store::StagingArea,
+            AppOutput,
+            Vec<crate::model::AssetDraft>,
+        ),
         (Option<crate::fs_store::StagingArea>, AppError),
     > {
         let config = self
@@ -1644,7 +1652,15 @@ impl Engine {
             if let Some(ref last_gid) = box_node.last_success_generation_id {
                 self.db
                     .read(|c| queries::list_generation_files(c, last_gid))
-                    .unwrap_or_default()
+                    .map_err(|e| {
+                        (
+                            None,
+                            AppError::Permanent {
+                                code: "generation_read".into(),
+                                message: e.to_string(),
+                            },
+                        )
+                    })?
                     .into_iter()
                     .map(|f| {
                         let p = self.fs_store.resolve_rel(&f.rel_path);
@@ -1658,7 +1674,15 @@ impl Engine {
         let drafts = if box_node.app_id == "asset_table" {
             self.db
                 .read(|c| queries::list_asset_drafts(c, &box_node.id))
-                .unwrap_or_default()
+                .map_err(|e| {
+                    (
+                        None,
+                        AppError::Permanent {
+                            code: "draft_read".into(),
+                            message: e.to_string(),
+                        },
+                    )
+                })?
         } else {
             Vec::new()
         };
@@ -1749,7 +1773,14 @@ impl Engine {
         let run_result = AssertUnwindSafe(app.execute(&mut ctx)).catch_unwind().await;
 
         match run_result {
-            Ok(Ok(output)) => Ok((staging, output)),
+            Ok(Ok(output)) => {
+                let consumed = if output.clear_asset_drafts {
+                    drafts
+                } else {
+                    Vec::new()
+                };
+                Ok((staging, output, consumed))
+            }
             Ok(Err(err)) => {
                 // Redact any resolved secrets from error message before returning
                 let redacted_err = match err {

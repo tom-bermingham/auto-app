@@ -43,7 +43,8 @@ mime_guess.workspace = true
 rust-embed.workspace = true
 reqwest.workspace = true
 libc.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+zstd.workspace = true
 tokio-tungstenite = "0.24"

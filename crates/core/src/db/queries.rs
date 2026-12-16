@@ -314,15 +314,43 @@ pub fn create_box(
     pos_y: f64,
     fan_in_policy: FanInPolicy,
 ) -> CoreResult<(BoxNode, i64)> {
-    let box_id = new_ulid();
+    create_box_with_id(
+        conn,
+        new_ulid(),
+        project_id,
+        name,
+        app_id,
+        app_version,
+        config,
+        pos_x,
+        pos_y,
+        fan_in_policy,
+        true,
+    )
+}
+
+// Bundle imports allocate IDs before streaming the corresponding draft files.
+pub(crate) fn create_box_with_id(
+    conn: &Connection,
+    box_id: String,
+    project_id: &str,
+    name: &str,
+    app_id: &str,
+    app_version: i64,
+    config: &serde_json::Value,
+    pos_x: f64,
+    pos_y: f64,
+    fan_in_policy: FanInPolicy,
+    enabled: bool,
+) -> CoreResult<(BoxNode, i64)> {
     let cfg_id = new_ulid();
     let now = now_ms();
     let cfg_json = serde_json::to_string(config)?;
 
     conn.execute(
         "INSERT INTO boxes (id, project_id, name, app_id, app_version, config_rev, current_config_id, pos_x, pos_y, enabled, fan_in_policy)
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, 1, ?9)",
-        params![box_id, project_id, name, app_id, app_version, cfg_id, pos_x, pos_y, fan_in_policy.as_str()],
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?10, ?9)",
+        params![box_id, project_id, name, app_id, app_version, cfg_id, pos_x, pos_y, fan_in_policy.as_str(),enabled],
     )?;
     conn.execute(
         "INSERT INTO box_config_versions (id, box_id, revision, config_json, created_at)
@@ -331,7 +359,7 @@ pub fn create_box(
     )?;
 
     if app_id == "timer" {
-        sync_timer_schedule_from_config(conn, &box_id, config, true)?;
+        sync_timer_schedule_from_config(conn, &box_id, config, enabled)?;
     }
 
     let rev = bump_project_graph_rev(conn, project_id)?;
