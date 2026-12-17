@@ -124,7 +124,7 @@ impl Database {
 pub fn apply_pragmas(conn: &Connection, durability: DurabilityMode) -> rusqlite::Result<()> {
     let sync_mode = match durability {
         DurabilityMode::Strict => "FULL",
-        DurabilityMode::Balanced => "NORMAL",
+        DurabilityMode::Balanced => "FULL",
     };
     conn.execute_batch(&format!(
         "
@@ -135,6 +135,7 @@ pub fn apply_pragmas(conn: &Connection, durability: DurabilityMode) -> rusqlite:
         PRAGMA cache_size = -65536;
         PRAGMA mmap_size = 268435456;
         PRAGMA synchronous = {sync_mode};
+        PRAGMA fullfsync = ON;
         "
     ))
 }

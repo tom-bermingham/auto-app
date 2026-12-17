@@ -56,6 +56,23 @@ pub fn validate_ulid_segment(id: &str) -> CoreResult<()> {
     Ok(())
 }
 
+fn validate_box_segment(id: &str) -> CoreResult<()> {
+    let upper = id.to_ascii_uppercase();
+    if id.is_empty()
+        || id.len() > 80
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+    {
+        return Err(CoreError::Validation("invalid box key".into()));
+    }
+    Ok(())
+}
+
 pub fn sanitize_display_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("file").trim();
     let cleaned: String = base
@@ -349,6 +366,7 @@ impl FileStore {
         fs::create_dir_all(root.join("staging"))?;
         fs::create_dir_all(root.join("drafts"))?;
         fs::create_dir_all(root.join("store"))?;
+        fs::create_dir_all(root.join("objects"))?;
         fs::create_dir_all(root.join("backups"))?;
         Ok(Self {
             root,
@@ -382,7 +400,7 @@ impl FileStore {
         display_name: &str,
         media_type: Option<&str>,
     ) -> CoreResult<(String, String, SinglePassFileWriter)> {
-        validate_ulid_segment(box_id)?;
+        validate_box_segment(box_id)?;
         let box_dir = self.root.join("drafts").join(box_id);
         fs::create_dir_all(&box_dir)?;
         let draft_id = new_ulid();
@@ -411,8 +429,11 @@ impl FileStore {
 
     pub fn remove_draft_file(&self, rel_path: &str) {
         if let ["drafts", box_id, file] = rel_path.split('/').collect::<Vec<_>>().as_slice() {
-            if validate_ulid_segment(box_id).is_err()
-                || !file.strip_suffix(".part").is_some_and(|id| validate_ulid_segment(id).is_ok()) {
+            if validate_box_segment(box_id).is_err()
+                || !file
+                    .strip_suffix(".part")
+                    .is_some_and(|id| validate_ulid_segment(id).is_ok())
+            {
                 return;
             }
             let _ = fs::remove_file(self.root.join(rel_path));
@@ -420,7 +441,7 @@ impl FileStore {
     }
 
     pub fn remove_box_drafts_dir(&self, box_id: &str) {
-        if validate_ulid_segment(box_id).is_ok() {
+        if validate_box_segment(box_id).is_ok() {
             let _ = fs::remove_dir_all(self.root.join("drafts").join(box_id));
         }
     }
@@ -438,7 +459,7 @@ impl FileStore {
         staged_files: Vec<StagedFile>,
     ) -> CoreResult<PromotedGeneration> {
         validate_ulid_segment(project_id)?;
-        validate_ulid_segment(box_id)?;
+        validate_box_segment(box_id)?;
         validate_ulid_segment(generation_id)?;
 
         let manifest = GenerationManifest {
@@ -473,13 +494,51 @@ impl FileStore {
             if !meta.is_file() || meta.len() != f.byte_size {
                 return Err(CoreError::Validation("invalid staged file or size".into()));
             }
+            // Keep occurrence paths for old readers and backups. Link them to one
+            // immutable object, using link's create-if-absent semantics under races.
+            if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CoreError::Validation("invalid object digest".into()));
+            }
+            let bucket = self.root.join("objects").join(&f.sha256[..2]);
+            let fresh = !bucket.exists();
+            fs::create_dir_all(&bucket)?;
+            let object = bucket.join(&f.sha256);
+            match fs::hard_link(&path, &object) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let m = object.symlink_metadata()?;
+                    if !m.is_file()
+                        || m.len() != f.byte_size
+                        || compute_file_sha256(&object)? != f.sha256
+                    {
+                        return Err(CoreError::Conflict("object integrity failure".into()));
+                    }
+                    // It is safe to discard only the private staging entry. The
+                    // object cannot be replaced with bytes of a different digest.
+                    let tmp = path.with_extension("adopting");
+                    fs::hard_link(&object, &tmp)?;
+                    fs::remove_file(&path)?;
+                    fs::rename(tmp, &path)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if self.durability == DurabilityMode::Strict {
+                sync_dir(&bucket)?;
+                if fresh {
+                    sync_dir(&self.root.join("objects"))?
+                }
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
             }
             if self.durability == DurabilityMode::Strict {
-                File::open(path)?.sync_data()?;
+                OpenOptions::new()
+                    .read(true)
+                    .write(cfg!(windows))
+                    .open(path)?
+                    .sync_all()?;
             }
         }
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -501,6 +560,27 @@ impl FileStore {
         let parent_dir = self.root.join("store").join(project_id).join(box_id);
         fs::create_dir_all(&parent_dir)?;
         let final_dir = parent_dir.join(generation_id);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32;
+            }
+            let wide = |p: &Path| {
+                p.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>()
+            };
+            let src = wide(staging.dir());
+            let dst = wide(&final_dir);
+            // MOVEFILE_WRITE_THROUGH, no replacement of pre-existing generations.
+            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 8) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(not(windows))]
         fs::rename(staging.dir(), &final_dir)?;
         crate::crash_point("renamed");
 
@@ -527,8 +607,12 @@ impl FileStore {
 
     pub fn remove_generation_dir(&self, rel_path: &str) -> CoreResult<()> {
         let path = Path::new(rel_path);
-        if !path.starts_with("store") || path.components().count() != 4
-            || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        if !path.starts_with("store")
+            || path.components().count() != 4
+            || !path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
             return Err(CoreError::Validation("invalid generation rel_path".into()));
         }
         let abs = self.root.join(rel_path);
@@ -548,7 +632,12 @@ impl FileStore {
         }
         let bytes = fs::read(&manifest_path)?;
         let manifest: GenerationManifest = serde_json::from_slice(&bytes)?;
-        if rel_path != format!("store/{}/{}/{}", manifest.project_id, manifest.box_id, manifest.generation_id) {
+        if rel_path
+            != format!(
+                "store/{}/{}/{}",
+                manifest.project_id, manifest.box_id, manifest.generation_id
+            )
+        {
             return Ok(false);
         }
         for entry in &manifest.files {
@@ -560,7 +649,10 @@ impl FileStore {
                 return Ok(false);
             }
             let meta = fs::symlink_metadata(&fp)?;
-            if !meta.is_file() || meta.len() != entry.byte_size || compute_file_sha256(&fp)? != entry.sha256 {
+            if !meta.is_file()
+                || meta.len() != entry.byte_size
+                || compute_file_sha256(&fp)? != entry.sha256
+            {
                 return Ok(false);
             }
         }
@@ -585,9 +677,37 @@ impl FileStore {
         Ok((avail, total))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     pub fn disk_space(&self) -> CoreResult<(u64, u64)> {
-        Ok((u64::MAX / 2, u64::MAX))
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                path: *const u16,
+                available: *mut u64,
+                total: *mut u64,
+                free: *mut u64,
+            ) -> i32;
+        }
+        let path: Vec<_> = self
+            .root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let (mut available, mut total) = (0, 0);
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut available,
+                &mut total,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok((available, total))
     }
 
     pub fn check_disk_headroom(&self, reserve_bytes: u64, reserve_pct: f64) -> CoreResult<()> {

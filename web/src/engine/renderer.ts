@@ -19,12 +19,12 @@ import { Interaction, Nodes, PulseRing, type Remote } from "./buffers";
 type GL = WebGL2RenderingContext;
 type Target = { fb: WebGLFramebuffer; tex: WebGLTexture; w: number; h: number };
 const colors = [
-  "#6ee7ff",
-  "#34d399",
-  "#fbbf24",
-  "#c4b5fd",
-  "#fb7185",
-  "#a6bfff",
+  "#235fa3",
+  "#12705b",
+  "#884d13",
+  "#5344a7",
+  "#a33c20",
+  "#3161a0",
 ];
 const rgb = (hex: string) =>
   [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
@@ -284,6 +284,8 @@ export class Renderer {
     peers: Iterable<Remote>,
     now: number,
     reduced: boolean,
+    locked = false,
+    readings = new Map<string, string>(),
   ) {
     const gl = this.gl,
       z = camera.z,
@@ -350,7 +352,7 @@ export class Renderer {
           [p.x + W * 0.5, p.y + H * 0.5, +b.app_id.startsWith("ai_"), 0],
           running++ * 4,
         );
-      if (state === 3 || state === 4 || nodes.f[i * 12 + 6] < 0.6)
+      if (!locked && (state === 4 || nodes.f[i * 12 + 6] < 0.6))
         animated = true;
       if (animated || state === 6) shine = true;
     }
@@ -387,9 +389,33 @@ export class Renderer {
       const active =
         graph.box_states[e.source_box_id]?.state === 4 &&
         space.boxes.get(e.source_box_id)!.app_id.startsWith("ai_");
+      const policy = space.boxes.get(e.dest_box_id)?.config?.inputs?.[e.alias];
+      if (
+        z > 0.55 &&
+        (ui.edge === id ||
+          ui.hover.id === id ||
+          policy?.resolution === "matching" ||
+          e.kind === "trigger")
+      ) {
+        const c = path(id);
+        const x = (c[0] + c[6] + 3 * (c[2] + c[4])) / 8;
+        const y = (c[1] + c[7] + 3 * (c[3] + c[5])) / 8;
+        const label =
+          e.kind === "trigger"
+            ? "tick"
+            : policy?.resolution === "matching"
+              ? "= " + e.alias
+              : e.alias;
+        const mid = camera.screen({ x, y });
+        names.push({
+          p: { x: mid.x - 18, y: mid.y - 24 },
+          text: label,
+          color: "#465866",
+        });
+      }
       edge(
         path(id),
-        (e.kind === "trigger" ? 1 : 0) |
+        (policy?.trigger === "reference" ? 1 : 0) |
           (ui.edge === id || ui.hover.id === id ? 2 : 0) |
           (active ? 4 : 0) |
           (e.enabled === false ? 8 : 0),
@@ -417,7 +443,8 @@ export class Renderer {
       use(this.edges, glow);
       this.edges.draw(98);
       use(this.nodes, glow);
-      if (this.nodes.count)
+      gl.uniform1i(this.nodes.u("canRun"), +!locked);
+      if (graph.boxes.length > 80 && this.nodes.count)
         gl.drawElementsInstanced(
           gl.TRIANGLES,
           6,
@@ -483,76 +510,144 @@ export class Renderer {
       batch.length = 0;
     };
     let ticking = false;
-    if (z >= 0.35)
-      for (const i of visible) {
-        const b = graph.boxes[i],
-          p = camera.screen(point(b.id)),
-          a = apps.indexOf(b.app_id);
-        const s = graph.box_states[b.id] ?? {},
-          state = s.state || 0;
-        const tag = tags[a] ?? b.app_id.toUpperCase();
-        this.atlas.label(
-          batch,
-          flush,
-          tag,
-          p.x + 16 * z,
-          p.y + 22 * z,
-          z,
-          dpr,
-          10.5,
-          "#9da8bb",
-          155,
-          a,
-        );
-        this.atlas.label(
-          batch,
-          flush,
-          b.name,
-          p.x + 16 * z,
-          p.y + 52 * z,
-          z,
-          dpr,
-          16,
-          "#edf1f7",
-          W - 32,
-          -1,
-          true,
-        );
-        let line = labels[state] ?? "Idle",
-          color = "#8994a9";
-        if (state === 5) {
-          line = `gen #${s.gen_seq} · ${s.file_count} file${s.file_count === 1 ? "" : "s"}`;
-          if (s.last_duration_us) line += ` · ${duration(s.last_duration_us)}`;
-          if (s.app_flags & 0x80) line += " · cache";
-        } else if (state === 3) {
-          line = `${s.pending_hitl || 1} pending review`;
-          color = colors[2];
-        } else if (state === 4) {
-          line = b.app_id.startsWith("ai_") ? "Streaming" : "Running";
-          color = colors[b.app_id.startsWith("ai_") ? 3 : 0];
-          if (s.progress > 0) line += ` · ${Math.round(s.progress * 100)}%`;
-        } else if (state === 6) color = colors[4];
-        if (!b.enabled || (b.app_id === "timer" && b.config?.enabled === false))
-          line = "Disabled";
-        else if (a === 7 && (state === 0 || state === 5)) {
-          const n = secondsUntilTick(b.config);
-          line = `next ${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
-          ticking = true;
-        } else if (s.draft_asset_count)
-          line += ` · ${s.draft_asset_count} drafts`;
-        this.atlas.label(
-          batch,
-          flush,
-          line,
-          p.x + 30 * z,
-          p.y + 90 * z,
-          z,
-          dpr,
-          10.5,
-          color,
-          W - 40,
-        );
+    for (const i of visible) {
+      if (graph.boxes.length <= 80) break;
+      if (z < 0.35) {
+        const b = graph.boxes[i];
+        if (ui.selected.has(b.id) || graph.box_states[b.id]?.state === 6) {
+          const p = camera.screen(point(b.id));
+          this.atlas.label(
+            batch,
+            flush,
+            b.name,
+            p.x,
+            p.y - 10,
+            1,
+            dpr,
+            13,
+            "#1b2026",
+            185,
+            -1,
+            true,
+          );
+        }
+        continue;
       }
+
+      const b = graph.boxes[i],
+        p = camera.screen(point(b.id)),
+        a = apps.indexOf(b.app_id);
+      const s = graph.box_states[b.id] ?? {},
+        state = s.state || 0;
+      const tag = tags[a]?.toLowerCase() ?? b.app_id;
+      const cfg = b.config ?? {};
+      const hint =
+        a === 0
+          ? cfg.review
+            ? "Review"
+            : cfg.title
+          : a === 1
+            ? cfg.columns?.map?.((c: any) => c.name || c.key || c).join("  ")
+            : a === 2
+              ? cfg.query
+              : a === 3
+                ? cfg.model
+                : a === 4
+                  ? cfg.filename ||
+                    cfg.url?.replace?.(/^https?:\/\//, "").split("/")[0]
+                  : a === 5
+                    ? cfg.expression
+                    : a === 6
+                      ? cfg.slots?.[0]?.slot_name || cfg.slots?.[0]?.name
+                      : a === 7
+                        ? cfg.local_time || cfg.calendar?.time
+                        : null;
+      const reading = state === 5 ? readings.get(b.id) : undefined;
+      const display = reading && cfg.display?.field;
+      const info =
+        typeof hint === "string" && hint
+          ? hint
+          : tag[0].toUpperCase() + tag.slice(1);
+      this.atlas.label(
+        batch,
+        flush,
+        display ? b.name : info,
+        p.x + 19 * z,
+        p.y + (display ? 24 : 32) * z,
+        z,
+        dpr,
+        12,
+        "#53606c",
+        166,
+        a,
+        true,
+      );
+      this.atlas.label(
+        batch,
+        flush,
+        display ? reading! : b.name,
+        p.x + 19 * z,
+        p.y + (display ? 56 : 61) * z,
+        z,
+        dpr,
+        display ? 27 : 16,
+        "#1b2026",
+        W - 32,
+        -1,
+        true,
+      );
+      let line = labels[state] ?? "Idle",
+        color = "#525f69";
+      if (state === 5 && s.gen_seq != null) {
+        line = `gen #${s.gen_seq} · ${s.file_count} file${s.file_count === 1 ? "" : "s"}`;
+        if (s.last_duration_us) line += ` · ${duration(s.last_duration_us)}`;
+        if (s.app_flags & 0x80) line += " · cache";
+      } else if (state === 3) {
+        line = `${s.pending_hitl || 1} pending review`;
+        color = colors[2];
+      } else if (state === 4) {
+        line = b.app_id.startsWith("ai_") ? "Streaming" : "Running";
+        color = colors[b.app_id.startsWith("ai_") ? 3 : 0];
+        if (s.progress > 0) line += ` · ${Math.round(s.progress * 100)}%`;
+      } else if (state === 6) color = colors[4];
+      if (!b.enabled || (b.app_id === "timer" && b.config?.enabled === false))
+        line = "Disabled";
+      else if (
+        a === 7 &&
+        !(graph as any).cursor &&
+        b.config?.interval_seconds &&
+        (state === 0 || state === 5)
+      ) {
+        const n = secondsUntilTick(b.config);
+        line = `next ${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+        ticking = true;
+      } else if (s.draft_asset_count && state !== 5)
+        line += ` · ${s.draft_asset_count} draft${s.draft_asset_count === 1 ? "" : "s"}`;
+      if (reading && b.enabled) {
+        line = display
+          ? String(
+              cfg.display.label ?? cfg.display.row_id ?? cfg.display.field,
+            ) +
+            (s.gen_seq ? " · #" + s.gen_seq : "") +
+            (a === 6 ? " · " + String(info) : "")
+          : reading;
+        color = "#125f4b";
+      }
+      this.atlas.label(
+        batch,
+        flush,
+        line,
+        p.x + 30 * z,
+        p.y + 85 * z,
+        z,
+        dpr,
+        reading && !display ? 13 : 11.8,
+        color,
+        W - 40,
+        -1,
+        true,
+      );
+    }
     for (const name of names)
       this.atlas.label(
         batch,
@@ -567,7 +662,7 @@ export class Renderer {
         186,
       );
     flush();
-    const bloom = !reduced && (shine || pulsing || !!ui.edge);
+    const bloom = false;
     if (bloom) {
       this.target(1);
       gl.clearColor(0, 0, 0, 0);

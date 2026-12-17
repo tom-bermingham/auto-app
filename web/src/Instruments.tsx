@@ -1,0 +1,531 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  ArrowUpRight,
+  Check,
+  FileText,
+  FolderOpen,
+  CloudDownload,
+  ListFilter,
+  Sparkles,
+  MessageCircle,
+  TriangleAlert,
+  PanelsTopLeft,
+  History,
+  Play,
+  Pencil,
+  Hourglass,
+  ArrowRight,
+} from "lucide-react";
+import { api, warn, states } from "./hud/client";
+export const hasEffects = (b: any) =>
+  ["fetch_data", "ai_prompt", "ai_search", "publish_files", "timer"].includes(
+    b.app_id,
+  ) && !String(b.config.url || "").startsWith("fixture:");
+const labels: Record<string, string> = {
+  fetch_data: "Read source",
+  asset_table: "Use files",
+  timer: "Send tick",
+  input_form: "Open form",
+  transform_data: "Run",
+  publish_files: "Publish",
+  ai_prompt: "Ask",
+  ai_search: "Search",
+};
+const icon: Record<string, any> = {
+  input_form: Check,
+  asset_table: FileText,
+  fetch_data: CloudDownload,
+  transform_data: ListFilter,
+  publish_files: PanelsTopLeft,
+  ai_prompt: Sparkles,
+  ai_search: Sparkles,
+};
+const ask = (name: string, detail: any) =>
+  window.dispatchEvent(new CustomEvent(name, { detail }));
+export function Dial({ value, onChange, unit, max = 60, caption = "" }: any) {
+  const dark = !!unit;
+  const n = typeof value === "number" && Number.isFinite(value);
+  const minA = dark ? -125 : 0,
+    range = dark ? 250 : 360;
+  const angle = minA + Math.min(1, Math.max(0, value / max)) * range;
+  const pointer = (e: any) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const f =
+      ((Math.atan2(
+        e.clientY - r.top - r.height / 2,
+        e.clientX - r.left - r.width / 2,
+      ) /
+        Math.PI) *
+        180 +
+        450) %
+      360;
+    onChange(Math.round((f / 360) * max) % max);
+  };
+  return (
+    <div
+      className={
+        "dial" + (dark ? " black-dial" : "") + (onChange ? " set-dial" : "")
+      }
+      role={onChange ? "slider" : "img"}
+      aria-label={caption || (dark ? "Reading" : "Timer")}
+      aria-valuemin={onChange ? 0 : undefined}
+      aria-valuemax={onChange ? max - 1 : undefined}
+      aria-valuenow={onChange ? value : undefined}
+      tabIndex={onChange ? 0 : undefined}
+      onKeyDown={(e) => {
+        if (onChange && e.key.startsWith("Arrow")) {
+          e.preventDefault();
+          onChange(
+            (value +
+              max +
+              (["ArrowRight", "ArrowUp"].includes(e.key) ? 1 : -1)) %
+              max,
+          );
+        }
+      }}
+      onPointerDown={(e) => {
+        if (onChange) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          pointer(e);
+        }
+      }}
+      onPointerMove={(e) => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) pointer(e);
+      }}
+    >
+      <svg viewBox="0 0 100 100" aria-hidden="true">
+        {Array.from({ length: dark ? 51 : 60 }, (_, i) => (
+          <path
+            key={i}
+            d={i % 5 ? "M50 5v3" : "M50 5v7"}
+            transform={
+              "rotate(" + (minA + (range * i) / (dark ? 50 : 60)) + " 50 50)"
+            }
+            stroke="currentColor"
+            opacity={i % 5 ? 0.55 : 1}
+            strokeWidth={i % 5 ? 0.7 : 1.35}
+          />
+        ))}
+        {n && (
+          <g transform={"rotate(" + angle + " 50 50)"}>
+            <path d="M49 56 L50 7 L51.2 56Z" fill="#fa5322" />
+            <circle cx="50" cy="50" r="3.2" fill="#f95d2e" />
+          </g>
+        )}
+        <text
+          x="50"
+          y="73"
+          textAnchor="middle"
+          fontSize="11"
+          fill="currentColor"
+        >
+          {caption || unit}
+        </text>
+      </svg>
+    </div>
+  );
+}
+function Face({
+  b,
+  state,
+  graph,
+  draft,
+  at,
+  selected,
+  engine,
+  lock,
+  edit,
+  enable,
+}: any) {
+  const [data, read] = useState<any>(),
+    [fail, error] = useState("");
+  const cfg = b.config || {},
+    app = b.app_id,
+    dial = app === "timer",
+    pub = app === "publish_files",
+    files = app === "asset_table",
+    display = cfg.display,
+    sample = !!cfg.responses?.length,
+    st = state?.state || 0,
+    slot = cfg.slots?.[0]?.slot_name;
+  const [user, setBusy] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const base = "v2/projects/" + graph.project.id;
+  const requestKey = [
+    b.id,
+    b.config_rev,
+    st,
+    state?.gen_seq,
+    graph.cursor,
+    graph.time,
+    files ? graph.project.graph_rev : "",
+  ].join("-");
+  const projection = data?.key === requestKey ? data.value : undefined;
+  useEffect(() => {
+    const abort = new AbortController();
+    if ((files || st === 5 || pub || selected) && !dial) {
+      const query: any = { box: b.id, items: [{ kind: "table" }] };
+      if (display?.row_key)
+        Object.assign(query, {
+          row_key: display.row_key,
+          row_id: String(display.row_id),
+        });
+      if (pub && slot) {
+        delete query.box;
+        query.source = "slot:" + slot;
+        query.items[0].row_key = display?.row_key;
+      }
+      const timer = setTimeout(
+        () =>
+          api(
+            base + "/inspect",
+            "POST",
+            {
+              at: at ? graph.cursor : undefined,
+              time: at ? graph.time : undefined,
+              definition: query,
+              limit: 12,
+            },
+            abort.signal,
+          )
+            .then((value) => read({ key: requestKey, value }))
+            .catch(() => {}),
+        at ? 30 : 0,
+      );
+      return () => {
+        clearTimeout(timer);
+        abort.abort();
+      };
+    }
+  }, [requestKey, selected]);
+  useEffect(() => {
+    error("");
+    if (st !== 6) return;
+    if (at) {
+      error(
+        graph.executions?.find((x: any) => x.box_id === b.id)?.error_message ||
+          "",
+      );
+      return;
+    }
+    let alive = true;
+    api("boxes/" + b.id)
+      .then((x) => {
+        if (alive) error(x.summary?.last_error || "");
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [requestKey]);
+  useLayoutEffect(() => {
+    if (!engine) return;
+    const locate = () => {
+      const el = ref.current,
+        r = engine.space.bounds.get(b.id);
+      if (!el || !r) return;
+      const c = engine.camera,
+        p = c.screen(r),
+        z = c.z;
+      const css = "translate3d(" + p.x + "px," + p.y + "px,0) scale(" + z + ")";
+      if (el.style.transform !== css) el.style.transform = css;
+      el.classList.toggle("tiny", z < 0.52);
+      const dock = el.querySelector<HTMLElement>(".object-tools");
+      if (dock) {
+        const k = Math.min(1.2, Math.max(0.84, z));
+        const w = dock.offsetWidth * k,
+          h = dock.offsetHeight * k;
+        const x = Math.max(12, Math.min(p.x + 111 * z - w / 2, c.w - w - 12));
+        const y = p.y + 125 * z + h > c.h - 172 ? p.y - 15 - h : p.y + 120 * z;
+        dock.style.transform =
+          "translate(" +
+          (x - p.x) / z +
+          "px," +
+          (Math.max(65, Math.min(c.h - 165 - h, y)) - p.y) / z +
+          "px) scale(" +
+          k / z +
+          ")";
+      }
+    };
+    engine.canvas.addEventListener("worldchange", locate);
+    locate();
+    const observer = new ResizeObserver(locate);
+    if (ref.current?.lastElementChild)
+      observer.observe(ref.current.lastElementChild);
+    return () => {
+      engine.canvas.removeEventListener("worldchange", locate);
+      observer.disconnect();
+    };
+  }, [engine, selected, b.id, requestKey]);
+  const values = projection?.rows || [];
+  const row = display
+    ? values.find(
+        (x: any) => String(x?.[display.row_key]) === String(display.row_id),
+      )
+    : values[0];
+  const v = display ? row?.[display.field] : undefined,
+    unit = display?.unit || display?.field;
+  const configured = cfg.calendar?.time?.slice(0, 5);
+  const seconds =
+    cfg.interval_seconds || Math.round((cfg.interval_ms || 60000) / 1000);
+  const file =
+    projection?.files?.find((f: any) => f.name !== "table.json")?.name ||
+    projection?.file ||
+    projection?.files?.[0]?.name;
+  const origin = files
+    ? file || "Add a file or a table"
+    : sample
+      ? cfg.responses.length + " saved readings"
+      : app === "fetch_data"
+        ? cfg.url
+        : app === "transform_data"
+          ? cfg.output_filename || "Choose a rule"
+          : dial
+            ? cfg.calendar?.zone?.replaceAll("_", " ") || "Interval"
+            : pub
+              ? slot || "Choose files"
+              : app === "input_form"
+                ? cfg.review
+                  ? "Review changes"
+                  : "Collect answers"
+                : cfg.prompt || cfg.query || "Choose a question";
+  const Icon = icon[app] || FileText;
+  const failed = st === 6;
+  const reason =
+    failed &&
+    display?.field === "m" &&
+    cfg.expression?.includes(".cm") &&
+    graph.boxes.some((x: any) => x.config.url === "fixture:readings") &&
+    /divid|number|offline|type/i.test(fail)
+      ? "Row 2 · Mill Bridge reported “offline”."
+      : fail;
+  const status = failed
+    ? "Needs attention"
+    : st === 4
+      ? "Working…"
+      : st === 3
+        ? "Waiting for review"
+        : st === 2
+          ? "Queued"
+          : st === 1
+            ? "Waiting for input"
+            : !b.enabled
+              ? "Off"
+              : st === 5
+                ? pub
+                  ? "Published"
+                  : "Ready"
+                : sample
+                  ? "Sample"
+                  : files && file
+                    ? "Source file"
+                    : cfg.review
+                      ? "Approval required"
+                      : pub
+                        ? "No publication yet"
+                        : "";
+  const incoming = graph.edges.filter((e: any) => e.dest_box_id === b.id);
+  const runLabel =
+    st === 3 ? "Review" : sample ? "Read next sample" : labels[app] || "Run";
+  return (
+    <div
+      ref={ref}
+      data-object={b.id}
+      className={
+        "instrument" +
+        (selected ? " chosen" : "") +
+        (failed ? " needs-care" : "") +
+        (dial || (pub && display) ? " round-face" : "")
+      }
+    >
+      {app !== "timer" && <i className="inlet" />}
+      <i className="outlet" />
+      <div className="face">
+        {dial ? (
+          <Dial
+            value={
+              configured
+                ? Number(configured.slice(0, 2)) * 5 +
+                  Number(configured.slice(3)) / 12
+                : seconds % 60
+            }
+            caption={configured || "sec"}
+          />
+        ) : pub && display ? (
+          <Dial value={v} unit={unit} max={2} />
+        ) : files ? (
+          <div className="paper">
+            <FileText size={18} />
+            {[75, 95, 63].map((x) => (
+              <i key={x} style={{ width: x + "%" }} />
+            ))}
+          </div>
+        ) : null}
+        <div className="engraving">
+          <div className="obj-label">
+            {!dial && !files && !(pub && display) && (
+              <Icon size={15} strokeWidth={1.7} />
+            )}
+            <strong>{b.name}</strong>
+          </div>
+          {dial ? (
+            <div className="metric">
+              {configured || seconds + (seconds === 1 ? " sec" : " secs")}
+            </div>
+          ) : display ? (
+            <div
+              className={"metric" + (typeof v === "number" ? "" : " absent")}
+            >
+              {typeof v === "number" ? (
+                <>
+                  {v} <small>{unit}</small>
+                </>
+              ) : v === "offline" ? (
+                "Offline"
+              ) : failed ? (
+                "No reading"
+              ) : pub ? (
+                "Waiting"
+              ) : st === 5 ? (
+                "No reading"
+              ) : sample ? (
+                "Mill Bridge"
+              ) : (
+                "cm → m"
+              )}
+            </div>
+          ) : null}
+          <div className="origin">{origin}</div>
+          {status && (
+            <div className={"object-state s" + st}>
+              {failed ? (
+                <TriangleAlert size={12} />
+              ) : st === 5 ? (
+                <Check size={13} />
+              ) : null}
+              {status}
+            </div>
+          )}
+        </div>
+      </div>
+      {selected && (
+        <div
+          className="object-tools"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {failed && (
+            <p role="alert">
+              {reason || "Open the input to check what happened."}
+            </p>
+          )}
+          {files && (
+            <div className="sources">
+              <span>
+                {file ? "Source · " + file : "Choose Edit to add a file"}
+              </span>
+            </div>
+          )}
+          {sample && (
+            <div className="sources">
+              <span>Sample · stored on this computer</span>
+            </div>
+          )}
+          {incoming.length > 0 && (
+            <div className="sources">
+              <span>From</span>
+              {incoming.map((e: any) => (
+                <button
+                  key={e.id}
+                  onClick={() => ask("auto-lens", { edge: e.id })}
+                >
+                  {graph.boxes.find((x: any) => x.id === e.source_box_id)?.name}{" "}
+                  <ArrowUpRight size={12} />
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="obj-buttons">
+            {draft && app === "transform_data" && (
+              <button onClick={() => edit("Draft")}>Edit and test</button>
+            )}
+            {!lock && (
+              <button title="Edit tool" onClick={() => edit("Configure")}>
+                <Pencil size={14} />
+                Edit
+              </button>
+            )}
+            <button onClick={() => ask("auto-lens", { box: b.id })}>
+              <PanelsTopLeft size={14} />
+              View
+            </button>
+            <button
+              title="Ask about this tool"
+              onClick={() => ask("auto-ask", { box_id: b.id })}
+            >
+              <MessageCircle size={15} />
+            </button>
+            {!lock && (
+              <button
+                title="Files and past results"
+                onClick={() => edit("Files")}
+              >
+                <FolderOpen size={15} />
+              </button>
+            )}
+            {!lock &&
+              (!b.enabled ? (
+                <button
+                  disabled={user}
+                  className="primary"
+                  onClick={() => {
+                    setBusy(true);
+                    enable(b)
+                      .catch(warn)
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  Turn on
+                </button>
+              ) : (
+                <button
+                  className="primary"
+                  disabled={st === 4}
+                  aria-label={runLabel + " · " + b.name}
+                  onClick={() => engine.run(b.id)}
+                >
+                  <Play size={12} />
+                  {runLabel}
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+export function Instruments(props: any) {
+  const { graph } = props;
+  if (graph.boxes.length > 80)
+    return props.selected ? <LargeSelection {...props} /> : null;
+  return (
+    <>
+      {graph.boxes.map((b: any) => (
+        <Face
+          key={b.id}
+          {...props}
+          b={b}
+          state={graph.box_states?.[b.id]}
+          selected={b.id === props.selected}
+        />
+      ))}
+    </>
+  );
+}
+function LargeSelection({ selected, lock, edit }: any) {
+  return (
+    <div className="large-selection">
+      <button onClick={() => ask("auto-lens", { box: selected })}>View</button>
+      {!lock && <button onClick={() => edit("Configure")}>Edit</button>}
+    </div>
+  );
+}

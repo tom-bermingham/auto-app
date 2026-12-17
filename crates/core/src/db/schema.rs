@@ -309,5 +309,17 @@ CREATE INDEX IF NOT EXISTS idx_ai_cache_exp ON ai_cache(expires_at_ms);
 "#;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(SCHEMA_SQL)
+    conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch("
+    CREATE TABLE IF NOT EXISTS project_state(project_id TEXT PRIMARY KEY,paused INTEGER NOT NULL DEFAULT 1,version INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS views(project_id TEXT,id TEXT,name TEXT,definition TEXT,revision INTEGER,PRIMARY KEY(project_id,id));
+    CREATE TABLE IF NOT EXISTS slot_versions(project_id TEXT,slot TEXT,version INTEGER,PRIMARY KEY(project_id,slot));
+    CREATE TABLE IF NOT EXISTS slot_receipts(project_id TEXT,slot TEXT,version INTEGER,box_id TEXT,manifest TEXT,execution_id TEXT,created_at INTEGER,PRIMARY KEY(project_id,slot,version));
+    CREATE TABLE IF NOT EXISTS review_decisions(execution_id TEXT PRIMARY KEY,slot TEXT,version INTEGER,manifest TEXT,actor TEXT,decision TEXT,comment TEXT,decided_at INTEGER);
+    CREATE TABLE IF NOT EXISTS exceptions(box_id TEXT,version INTEGER,instant INTEGER,PRIMARY KEY(box_id,version,instant));
+    CREATE TABLE IF NOT EXISTS receipts(scope TEXT,key TEXT,digest TEXT,status INTEGER,body BLOB,created_at INTEGER,PRIMARY KEY(scope,key));
+    ")?;
+    crate::prune::init(conn)?;
+    crate::engine::init(conn)?;
+    crate::history::init(conn)
 }

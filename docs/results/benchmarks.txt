@@ -1,0 +1,11 @@
+[ws-wire]   encode 1,000-node binary batch (28004 B): p50=6µs  p95=7µs  p99=29µs
+[sqlite]    mode=balanced 200 concurrent writes in 8.5ms (2 batches, last_batch=72): p50=5261µs  p95=8238µs  p99=8251µs
+[sqlite]    mode=strict   200 concurrent writes in 12.5ms (2 batches, last_batch=72): p50=4888µs  p95=12331µs  p99=12332µs
+[chain-100] 99 hops, observed success → successor running notifications: p50=2070µs p95=4080µs p99=5735µs
+[fanout-100] form → 100 identity transforms, submission through final commit: 285.08 ms, 351 successors/s, 303 writer ops/36 batches (8.42 ops/batch)
+[e2e-3node] Form → jaq → Publish (25x): p50=12285µs p95=58390µs p99=59129µs
+[jaq-matrix] 10000 B cached filter, read to staged output (25x): p50=316µs p95=475µs p99=632µs
+[jaq-matrix] 1000000 B cached filter, read to staged output (25x): p50=32871µs p95=41123µs p99=44302µs
+[jaq-matrix] 100000 JSONL lines, streaming read to staged output: 962572 lines/s
+[stream-http] 1 GB loopback Fetch → disk + SHA-256 (including commit): 189.3 MB/s, sampled process RSS increase (10ms): 8 MiB
+[reflink-publish] 1 GB Publish submission through commit (clone or copy fallback; reflink not verified): 3312.57 ms, sampled process RSS increase (10ms): 1 MiB

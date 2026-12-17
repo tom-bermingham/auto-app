@@ -134,14 +134,14 @@ pub async fn get_public_root(
         ));
     }
     let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Published Files</title><style>
-        body{{background:#050507;color:#ececf0;font-family:ui-monospace,monospace;padding:32px;max-width:860px;margin:auto}}
-        h1{{font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:#8a8a98;margin-bottom:16px}}
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Published files</title><style>
+        body{{background:#f6f6f4;color:#1b2026;font:16px system-ui,sans-serif;padding:7vh 6vw;max-width:820px;margin:auto}}
+        h1{{font-size:clamp(22px,4vw,32px);letter-spacing:-.03em;font-weight:500;margin-bottom:32px}}
         table{{width:100%;border-collapse:collapse;font-size:13px}}
-        td{{padding:10px 8px;border-bottom:1px solid #1e1e26}}
-        a{{color:#f4f4f6;text-decoration:none}} a:hover{{text-decoration:underline}}
-        .r{{text-align:right;color:#8a8a98}}
-        </style></head><body><h1>Published Files ({})</h1><table>{}</table></body></html>",
+        td{{padding:0 6px;border-bottom:1px solid #d9dcdf;overflow-wrap:anywhere}}
+        a{{display:block;font-size:16px;padding:14px 0;color:#235fa3;text-decoration:none}} a:hover{{text-decoration:underline}}
+        .r{{text-align:right;font-variant-numeric:tabular-nums;color:#53606c}}
+        </style></head><body><h1>Published files ({})</h1><table>{}</table></body></html>",
         entries.len(),
         rows_html
     );
@@ -208,6 +208,7 @@ pub(super) async fn stream_file(
     disposition: &str,
     req_headers: &HeaderMap,
 ) -> Response {
+    let pin = state.engine.gc_barrier().read_owned().await;
     let file_rec = match state
         .db
         .read(|conn| queries::get_file_record(conn, file_id))
@@ -215,11 +216,71 @@ pub(super) async fn stream_file(
         Ok(Some(f)) => f,
         _ => return ApiError::not_found("published file record missing").into_response(),
     };
+    match state
+        .db
+        .read(|c| queries::get_generation(c, &file_rec.generation_id))
+    {
+        Ok(Some(g)) if matches!(g.lifecycle.as_str(), "purged" | "deleting") => {
+            return ApiError::new(
+                StatusCode::GONE,
+                "payload_purged",
+                "File removed by retention policy",
+            )
+            .into_response()
+        }
+        Ok(Some(g)) if g.lifecycle == "committed" => {}
+        _ => {
+            return ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "integrity_fault",
+                "Generation unavailable",
+            )
+            .into_response()
+        }
+    }
     let abs_path = state.fs_store.resolve_rel(&file_rec.rel_path);
     if !abs_path.exists() {
         return ApiError::not_found("published file missing from store").into_response();
     }
 
+    let mut file = match tokio::fs::File::open(abs_path).await {
+        Ok(f) => f,
+        Err(_) => return ApiError::not_found("file not found").into_response(),
+    };
+    drop(pin);
+    let size = file_rec.byte_size as u64;
+    // Verify the open file before satisfying even conditional or partial reads.
+    // Keeping this same handle prevents a publication swap from changing the bytes.
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut remaining = size;
+    let mut buf = vec![0u8; 64 * 1024];
+    let corrupt = || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "integrity_fault",
+            "Stored bytes failed integrity verification",
+        )
+        .into_response()
+    };
+    loop {
+        let n = match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return corrupt(),
+        };
+        let Some(left) = remaining.checked_sub(n as u64) else {
+            return corrupt();
+        };
+        remaining = left;
+        digest.update(&buf[..n]);
+    }
+    if remaining != 0
+        || format!("{:x}", digest.finalize()) != file_rec.sha256
+        || file.rewind().await.is_err()
+    {
+        return corrupt();
+    }
     let etag_val = format!("\"{}\"", file_rec.sha256);
     if let Some(inm) = req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
         if inm.trim() == etag_val {
@@ -232,11 +293,6 @@ pub(super) async fn stream_file(
         }
     }
 
-    let mut file = match tokio::fs::File::open(abs_path).await {
-        Ok(f) => f,
-        Err(_) => return ApiError::not_found("file not found").into_response(),
-    };
-    let size = file_rec.byte_size as u64;
     let mut builder = Response::builder();
     let len = if let Some(range) = req_headers.get(RANGE) {
         let Some((start, end)) = range.to_str().ok().and_then(|s| parse_range(s, size)) else {
@@ -335,7 +391,7 @@ pub async fn get_public_form_page(
     State(state): State<AppState>,
 ) -> ApiResult<Response> {
     form_context(&state, &token)?;
-    Ok(serve_embedded_spa(Uri::from_static("/index.html")).await)
+    Ok(serve_embedded_spa(State(state), Uri::from_static("/index.html")).await)
 }
 
 struct FormContext {
@@ -363,9 +419,9 @@ fn form_context(state: &AppState, token: &str) -> ApiResult<FormContext> {
         .read(|c| Ok(!queries::incoming_data_edges(c, &node.id)?.is_empty()))?;
     Ok(FormContext {
         token_hash: hash,
-        node,
         waiting,
-        has_inputs,
+        has_inputs: has_inputs || node.config["review"] == true,
+        node,
     })
 }
 
@@ -394,7 +450,10 @@ pub async fn get_public_form_schema(
     State(state): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     let ctx = form_context(&state, &token)?;
-    let box_node = ctx.node;
+    let mut box_node = ctx.node;
+    if let Some(cfg) = box_node.config.as_object_mut() {
+        cfg.remove("reviewers");
+    }
     let mut files = Vec::new();
     if let Some(eid) = ctx
         .waiting
@@ -426,6 +485,8 @@ pub struct ReviewDecision {
     execution_id: Option<String>,
     #[serde(default)]
     reject: bool,
+    #[serde(default)]
+    approve: bool,
 }
 
 pub async fn submit_public_form(
@@ -444,18 +505,48 @@ pub async fn submit_public_form(
             "Review changed. Reload to inspect the current submission.",
         ));
     }
+    if decision.approve && decision.reject
+        || (box_node.config["review"] == true && !decision.reject && !decision.approve)
+    {
+        return Err(ApiError::bad_request("Choose Approve or Reject explicitly"));
+    }
     if decision.reject {
         let eid = ctx
             .waiting
             .ok_or_else(|| ApiError::conflict("nothing is awaiting review"))?;
-        state
-            .engine
-            .reject_public_review(&eid, ctx.token_hash)
-            .await?;
+        if box_node.config["review"] == true {
+            state
+                .engine
+                .submit_hitl_with_form_link(
+                    &eid,
+                    json!({"version":1,"decision":"reject","values":{},"uploaded_files":[]}),
+                    None,
+                    Some(ctx.token_hash),
+                )
+                .await?;
+        } else {
+            state
+                .engine
+                .reject_public_review(&eid, ctx.token_hash)
+                .await?;
+        }
         return Ok(Json(json!({"status":"rejected","execution_id":eid})));
     }
 
-    let (payload, mut drafts) = parse_form_multipart(&state, &box_node.id, multipart).await?;
+    let (mut payload, mut drafts) = parse_form_multipart(&state, &box_node.id, multipart).await?;
+    if box_node.config["review"] == true {
+        if payload["uploaded_files"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(ApiError::bad_request(
+                "A review can only forward captured files",
+            ));
+        }
+        payload["version"] = json!(1);
+        payload["decision"] = json!("approve");
+        payload["approve"] = json!(true);
+    }
     // Finish ownership transfer even if the HTTP client disconnects while
     // the database writer is committing the trigger.
     tokio::spawn(async move {

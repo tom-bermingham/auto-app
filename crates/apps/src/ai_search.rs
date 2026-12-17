@@ -73,13 +73,13 @@ impl BoxApp for AiSearchApp {
         json!({
             "type": "object",
             "properties": {
-                "provider": { "type": "string", "enum": ["openai", "xai", "anthropic", "perplexity", "exa", "tavily"], "default": "xai" },
-                "model": { "type": "string", "default": "grok-4" },
-                "api_key_secret": { "type": "string", "default": "XAI_API_KEY", "title": "Vault API Key Secret" },
+                "provider": { "type": "string", "enum": ["openrouter","openai", "xai", "anthropic", "perplexity", "exa", "tavily"], "default": "openrouter" },
+                "model": { "type": "string", "default": "meta/muse-ember-1.1" },
+                "api_key_secret": { "type": "string", "default": "OPENROUTER_API_KEY", "title": "Vault API Key Secret" },
                 "base_url": { "type": "string", "title": "Optional Custom API Base URL" },
                 "query_template": { "type": "string", "title": "Search Query (supports {{inputs...}})" },
                 "system_prompt": { "type": "string", "title": "System Instructions" },
-                "search_depth": { "type": "string", "enum": ["fast", "balanced", "deep"], "default": "balanced" },
+                "reasoning_effort":{"type":"string"}, "search_depth": { "type": "string", "enum": ["fast", "balanced", "deep"], "default": "balanced" },
                 "max_sources": { "type": "integer", "default": 10, "minimum": 1, "maximum": 30 },
                 "recency": { "type": "string", "enum": ["any", "day", "week", "month"], "default": "any" },
                 "include_domains": { "type": "array", "items": { "type": "string" } },
@@ -97,13 +97,13 @@ impl BoxApp for AiSearchApp {
 
     fn default_config(&self) -> Value {
         json!({
-            "provider": "xai",
-            "model": "grok-4",
-            "api_key_secret": "XAI_API_KEY",
+            "provider": "openrouter","reasoning_effort":"minimal",
+            "model": "meta/muse-ember-1.1",
+            "api_key_secret": "OPENROUTER_API_KEY",
             "query_template": "Latest developments in {{inputs.query}}",
             "system_prompt": "Return accurate, up-to-date, cited findings.",
-            "search_depth": "balanced",
-            "max_sources": 10,
+            "search_depth": "fast",
+            "max_sources": 5,
             "recency": "any",
             "include_domains": [],
             "exclude_domains": [],
@@ -242,6 +242,24 @@ impl BoxApp for AiSearchApp {
             _ => "medium",
         };
         let (endpoint, body) = match provider {
+            "openrouter" => {
+                if base_url_override.is_some() || has_include || has_exclude {
+                    return Err(AppError::Validation(
+                        "This search requires a supported domain filter or a fixed search adapter."
+                            .into(),
+                    ));
+                }
+                let mut b = json!({"model":model,"stream":false,"messages":[{"role":"system","content":system_prompt},{"role":"user","content":query}],
+               "provider":{"allow_fallbacks":false,"require_parameters":true},
+               "tools":[{"type":"openrouter:web_search","parameters":{"engine":"exa","mode":"fast","max_results":max_sources.min(5),"max_uses":1}}]});
+                let effort = ctx.config["reasoning_effort"].as_str().unwrap_or("minimal");
+                b["reasoning"] = if effort == "disabled" {
+                    json!({"enabled":false})
+                } else {
+                    json!({"effort":effort})
+                };
+                ("https://openrouter.ai/api/v1/chat/completions", b)
+            }
             "exa" => {
                 let mut body = json!({"query":query,"numResults":max_sources,"type":if depth=="deep"{"deep"}else{"auto"},"contents":{"text":{"maxCharacters":1200}}});
                 if has_include {
@@ -331,6 +349,11 @@ impl BoxApp for AiSearchApp {
             calls,
             ..
         } = provider::request(ctx, provider, base_url_override.unwrap_or(endpoint), body).await?;
+        if provider == "openrouter" && (calls == 0 || sources.is_empty()) {
+            return Err(AppError::Validation(
+                "Search unavailable. The service returned no verified search with sources.".into(),
+            ));
+        }
         let search_calls = calls.max(1);
         let mut cost_microusd =
             ctx.core_config
@@ -481,27 +504,69 @@ impl BoxApp for AiSearchApp {
     }
 }
 
+/// Parse a single complete JSON document, rejecting duplicate keys at every
+/// depth. Deserialising directly to Value would silently keep the last value.
+pub fn strict_json(data: &[u8]) -> Option<Value> {
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    struct Checked(Value);
+    struct Unique;
+    impl<'de> Deserialize<'de> for Checked {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Unique)
+        }
+    }
+    impl<'de> Visitor<'de> for Unique {
+        type Value = Checked;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON with unique keys")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Checked, E> {
+            Ok(Checked(v.into()))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Checked, E> {
+            Ok(Checked(v.into()))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Checked, E> {
+            Ok(Checked(v.into()))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Checked, E> {
+            Ok(Checked(v.into()))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Checked, E> {
+            Ok(Checked(Value::Null))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Checked, E> {
+            Ok(Checked(v.into()))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Checked, A::Error> {
+            let mut arr = vec![];
+            while let Some(Checked(v)) = seq.next_element()? {
+                arr.push(v)
+            }
+            Ok(Checked(Value::Array(arr)))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Checked, A::Error> {
+            let mut obj = serde_json::Map::new();
+            while let Some((k, Checked(v))) = map.next_entry::<String, Checked>()? {
+                if obj.insert(k, v).is_some() {
+                    return Err(de::Error::custom("Duplicate field"));
+                }
+            }
+            Ok(Checked(Value::Object(obj)))
+        }
+    }
+    serde_json::from_slice::<Checked>(data).ok().map(|c| c.0)
+}
 pub fn extract_json_from_text(text: &str) -> Option<Value> {
-    let trimmed = text.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        return Some(v);
+    strict_json(text.as_bytes())
+}
+#[cfg(test)]
+mod unique_tests {
+    use super::*;
+    #[test]
+    fn duplicate_and_trailing_content() {
+        assert!(extract_json_from_text(r#"[{"amount":30,"amount":50}]"#).is_none());
+        assert!(extract_json_from_text("{}...").is_none());
+        assert!(extract_json_from_text(r#"[1,-1,2.5,true,null,{"key":"x"}]"#).is_some());
     }
-    // Look for fenced ```json ... ``` block
-    if let Some(start) = trimmed.find("```json") {
-        let rest = &trimmed[start + 7..];
-        if let Some(end) = rest.find("```") {
-            if let Ok(v) = serde_json::from_str::<Value>(rest[..end].trim()) {
-                return Some(v);
-            }
-        }
-    }
-    // Look for first `{` to last `}` or `[` to `]`
-    if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if e > s {
-            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[s..=e]) {
-                return Some(v);
-            }
-        }
-    }
-    None
 }

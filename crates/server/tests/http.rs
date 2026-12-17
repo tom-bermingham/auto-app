@@ -120,6 +120,17 @@ impl Host {
         )
         .await
     }
+    async fn allow(&self, pid: &str, id: &str) {
+        let b = self.get(&format!("boxes/{id}")).await["box"].clone();
+        assert_eq!(b["enabled"], false);
+        let choice = self
+            .post(
+                &format!("v2/projects/{pid}/activations"),
+                json!({"box_id":id,"revision":b["config_rev"],"enabled":true}),
+            )
+            .await;
+        assert_eq!(choice["box"]["enabled"], true);
+    }
     async fn generation(&self, id: &str) -> String {
         let mut latest = Value::Null;
         for _ in 0..150 {
@@ -159,6 +170,7 @@ async fn timer_replay_is_unique_and_manual_run_preserves_cursor() {
         "interval_seconds":3600,"anchor_utc_ms":first,"misfire_policy":"bounded_replay","max_replay":2
     }})).await;
     let id = timer["box"]["id"].as_str().unwrap();
+    h.allow(pid, id).await;
     let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
     let cursor = || {
         db.query_row("SELECT next_due_ms FROM timer_schedules", [], |r| {
@@ -387,6 +399,8 @@ async fn queued_cancellation_and_upstream_failure_preserve_last_publication() {
     let transform=h.post(&path,json!({"app_id":"transform_data","config":{"mode":"collection","expression":"[.pages[] | .n] | add","output_filename":"data.json"}})).await;
     let publish=h.post(&path,json!({"app_id":"publish_files","config":{"mode":"stable","slots":[{"slot_name":"data.json","source_filter":"data.json"}]}})).await;
     let src = fetch["box"]["id"].as_str().unwrap();
+    h.allow(pid, src).await;
+    h.allow(pid, publish["box"]["id"].as_str().unwrap()).await;
     let mid = transform["box"]["id"].as_str().unwrap();
     let dst = publish["box"]["id"].as_str().unwrap();
     for (a, b) in [(src, mid), (mid, dst)] {
@@ -757,7 +771,18 @@ async fn public_form_upload_range_and_idempotent_run() {
     statuses.sort();
     assert_eq!(statuses, [200, 404]);
     let gen = h.generation(id).await;
-    assert_eq!(std::fs::read_dir(&draft_dir).unwrap().count(), 0);
+    // v2.3 retains exactly the accepted submission's bytes for offline retries.
+    // Both losing and rejected requests must leave no unowned staging files.
+    let db = rusqlite::Connection::open(h._dir.path().join("auto.sqlite3")).unwrap();
+    assert_eq!(std::fs::read_dir(&draft_dir).unwrap().count(), 1);
+    let (rel, hash): (String, String) = db
+        .query_row("SELECT rel_path,sha256 FROM asset_evidence", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let captured = std::fs::read(h._dir.path().join(rel)).unwrap();
+    assert_eq!(captured, b"abcdefg");
+    assert_eq!(hash, auto_core::vault::sha256_hex(&captured));
     let files = h.get(&format!("generations/{gen}/files")).await;
     let html = files["files"]
         .as_array()
@@ -983,6 +1008,13 @@ async fn asset_bundle_round_trip_is_atomic_and_checks_contents() {
     let imported = body(import(bundle.to_vec()).send().await.unwrap()).await;
     let new_pid = imported["project"]["id"].as_str().unwrap();
     assert_ne!(pid, new_pid);
+    let state = h.get(&format!("v2/projects/{new_pid}/state")).await;
+    assert_eq!(state["paused"], false);
+    h.post(
+        &format!("v2/projects/{new_pid}/state"),
+        json!({"paused":false,"version":state["version"]}),
+    )
+    .await;
     let graph = h.get(&format!("projects/{new_pid}/graph")).await;
     let new_id = graph["boxes"][0]["id"].as_str().unwrap();
     let assets = h.get(&format!("boxes/{new_id}/assets")).await;
@@ -1029,6 +1061,9 @@ async fn asset_template_publishes_rotates_and_revokes() {
             .as_str()
             .unwrap()
     };
+    for b in boxes.iter().filter(|b| b["app_id"] == "publish_files") {
+        h.allow(pid, b["id"].as_str().unwrap()).await;
+    }
     let assets = id("asset_table");
     let mut cfg = h.get(&format!("boxes/{assets}")).await["box"]["config"].clone();
     cfg["rows"][0]["hero_asset"] = json!("test #1.bin");

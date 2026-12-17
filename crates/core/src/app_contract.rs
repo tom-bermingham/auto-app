@@ -207,6 +207,7 @@ impl AppError {
 }
 
 pub struct ExecutionContext<'a> {
+    pub dispatch: Option<crate::engine::DispatchGuard>,
     pub project_id: &'a str,
     pub box_id: &'a str,
     pub execution_id: &'a str,

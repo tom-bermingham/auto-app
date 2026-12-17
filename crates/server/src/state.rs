@@ -22,6 +22,8 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub ws_hub: Arc<WsHub>,
     pub no_auth_local: bool,
+    pub headless: bool,
+    pub loopback: bool,
     pub started_at: Instant,
 }
 
@@ -65,8 +67,29 @@ impl From<auto_core::error::CoreError> for ApiError {
         use auto_core::error::CoreError;
         match e {
             CoreError::NotFound(m) => Self::not_found(m),
+            CoreError::Validation(m) if m.starts_with("That time") => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_moment", m)
+            }
             CoreError::Validation(m) => Self::bad_request(m),
+            CoreError::Conflict(m)
+                if matches!(
+                    m.as_str(),
+                    "proposal_stale"
+                        | "idempotency_conflict"
+                        | "review_baseline_changed"
+                        | "review_closed"
+                        | "stale_head"
+                        | "slot_version_changed"
+                        | "authority_changed"
+                        | "review_required"
+                ) =>
+            {
+                Self::new(StatusCode::CONFLICT, m.clone(), m)
+            }
             CoreError::Conflict(m) => Self::conflict(m),
+            CoreError::PayloadPurged(m) => Self::new(StatusCode::GONE, "payload_purged", m),
+            CoreError::Fenced(m) => Self::new(StatusCode::CONFLICT, "fenced", m),
+            CoreError::Unauthorized(m) if m.starts_with("reviewer") => Self::forbidden(m),
             CoreError::Unauthorized(m) => Self::unauthorized(m),
             CoreError::CycleDetected(m) => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, "cycle_detected", m)
@@ -77,6 +100,9 @@ impl From<auto_core::error::CoreError> for ApiError {
                 "host is in restored_paused mode; run `auto resume` to re-enable execution",
             ),
             CoreError::DiskLow(m) => Self::new(StatusCode::INSUFFICIENT_STORAGE, "disk_low", m),
+            CoreError::QueueFull(m) if m.contains("match_queue_full") => {
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "match_queue_full", m)
+            }
             CoreError::QueueFull(m) => Self::new(StatusCode::TOO_MANY_REQUESTS, "queue_full", m),
             other => Self::internal(other.to_string()),
         }
@@ -89,6 +115,8 @@ impl IntoResponse for ApiError {
             self.status,
             Json(json!({
                 "error": self.code,
+                "request_id":auto_core::new_ulid(),
+                "retryable":matches!(self.status,StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE),
                 "message": self.message,
             })),
         )

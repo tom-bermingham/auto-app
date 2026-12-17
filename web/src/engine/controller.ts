@@ -16,6 +16,7 @@ type Delegate = {
   space: Spatial;
   camera: Camera;
   ui: Interaction;
+  locked?: boolean;
   emit: Emit;
   fit(): void;
   zoom(n: number): void;
@@ -93,7 +94,8 @@ export class Controller {
     c.addEventListener(
       "wheel",
       (e) => {
-        e.preventDefault();
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
         if (this.gesture) return;
         const cam = d.camera;
         if (
@@ -184,7 +186,10 @@ export class Controller {
       (!part && e.pointerType === "touch")
     )
       canvas.style.cursor = "grabbing";
-    else if (part === "output") {
+    else if (this.d.locked && part && part !== "edge") {
+      this.select(id);
+      return;
+    } else if (part === "output") {
       g.kind = "wire";
       ui.wire = { id, target: start };
     } else if (part === "edge") {
@@ -412,7 +417,7 @@ export class Controller {
       if (!e.repeat) this.d.run(id);
     } else if (mod) return;
     else if (key === "enter" && this.gesture?.pointer === -1) this.finish(true);
-    else if (key === "w" && id && !this.gesture) {
+    else if (key === "w" && id && !this.gesture && !this.d.locked) {
       const start = space.bounds.get(id)!;
       this.gesture = {
         kind: "wire",

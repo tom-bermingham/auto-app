@@ -65,10 +65,12 @@ impl BoxApp for AiPromptApp {
         json!({
             "type": "object",
             "properties": {
-                "provider": { "type": "string", "enum": ["openai", "anthropic", "xai", "openai_compatible"], "default": "openai" },
+                "provider": { "type": "string", "enum": ["openai", "anthropic", "xai", "openai_compatible","openrouter"], "default": "openrouter" },
+                "reasoning_effort":{"type":"string","enum":["disabled","none","minimal","low","medium","high"]},
+                "zdr":{"type":"boolean"},
                 "base_url": { "type": "string", "title": "Base URL (for openai_compatible / Ollama / vLLM)" },
-                "model": { "type": "string", "default": "gpt-4o" },
-                "api_key_secret": { "type": "string", "default": "OPENAI_API_KEY" },
+                "model": { "type": "string", "default": "meta/muse-ember-1.1" },
+                "api_key_secret": { "type": "string", "default": "OPENROUTER_API_KEY" },
                 "system_prompt": { "type": "string", "default": "You are a precise technical synthesis assistant." },
                 "user_prompt_template": { "type": "string", "title": "User Prompt (supports {{inputs...}} and {{file.<name>}})" },
                 "attach_inputs": { "type": "string", "enum": ["inline_text","selected_files", "multimodal_auto", "none"], "default": "multimodal_auto" },
@@ -89,10 +91,10 @@ impl BoxApp for AiPromptApp {
 
     fn default_config(&self) -> Value {
         json!({
-            "provider": "openai",
+            "provider": "openrouter","reasoning_effort":"minimal",
             "base_url": "",
-            "model": "gpt-4o",
-            "api_key_secret": "OPENAI_API_KEY",
+            "model": "meta/muse-ember-1.1",
+            "api_key_secret": "OPENROUTER_API_KEY",
             "system_prompt": "You are a precise technical synthesis assistant.",
             "user_prompt_template": "Summarize and structure the attached inputs.",
             "attach_inputs": "multimodal_auto",
@@ -115,6 +117,19 @@ impl BoxApp for AiPromptApp {
         if up.is_empty() {
             return Err(AppError::Validation(
                 "ai_prompt requires a non-empty 'user_prompt_template'".into(),
+            ));
+        }
+        if raw["provider"] == "openrouter"
+            && (!raw["model"].as_str().is_some_and(|m| m.contains('/'))
+                || !raw["api_key_secret"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s != "OPENAI_API_KEY"))
+        {
+            return Err(AppError::Validation("OpenRouter requires a provider/model ID and a dedicated vault credential, e.g. OPENROUTER_API_KEY".into()));
+        }
+        if raw["zdr"] == true && raw["provider"] != "openrouter" {
+            return Err(AppError::Validation(
+                "Zero retention routing requires OpenRouter".into(),
             ));
         }
         provider::validate(self, raw)
@@ -294,6 +309,7 @@ impl BoxApp for AiPromptApp {
             "xai" => base_url
                 .unwrap_or("https://api.x.ai/v1/chat/completions")
                 .to_owned(),
+            "openrouter" => "https://openrouter.ai/api/v1/chat/completions".to_owned(),
             "openai_compatible" => {
                 let b = base_url
                     .unwrap_or("http://127.0.0.1:11434/v1")
@@ -324,6 +340,22 @@ impl BoxApp for AiPromptApp {
                 if model.starts_with("gpt-5") || model.starts_with("o") {
                     body.as_object_mut().unwrap().remove("temperature");
                 }
+            }
+        }
+        if provider == "openrouter" {
+            body["stream"] = json!(false);
+            body.as_object_mut().unwrap().remove("stream_options");
+            body["provider"] = json!({"allow_fallbacks":false,"require_parameters":true});
+            if ctx.config["zdr"] == true {
+                body["provider"]["zdr"] = json!(true);
+                body["provider"]["data_collection"] = json!("deny");
+            }
+            if let Some(e) = ctx.config["reasoning_effort"].as_str() {
+                body["reasoning"] = if e == "disabled" {
+                    json!({"enabled":false})
+                } else {
+                    json!({"effort":e})
+                };
             }
         }
         let provider::Reply {

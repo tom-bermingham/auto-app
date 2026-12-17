@@ -42,6 +42,7 @@ pub async fn auth_login(
         .db
         .read(|conn| queries::get_user_by_username(conn, req.username.trim()))?
         .ok_or_else(|| ApiError::unauthorized("invalid username or password"))?;
+    let expected = password_hash.clone();
     if user.disabled_at.is_some()
         || !tokio::task::spawn_blocking(move || verify_password(&req.password, &password_hash))
             .await
@@ -59,6 +60,9 @@ pub async fn auth_login(
     state
         .db
         .write(move |conn| {
+            if !conn.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND password_hash=? AND disabled_at IS NULL)",params![uid,expected],|r|r.get::<_,bool>(0))?{
+                return Err(auto_core::error::CoreError::Unauthorized("account changed, sign in again".into()));
+            }
             queries::create_session(
                 conn,
                 &token_hash,
@@ -76,10 +80,10 @@ pub async fn auth_login(
         ""
     };
     let cookie = format!(
-        "{SESSION_COOKIE_NAME}={raw_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{secure}"
+        "{SESSION_COOKIE_NAME}={raw_token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=1209600{secure}"
     );
     let body = Json(json!({
-        "user": { "id": user.id, "username": user.username },
+        "user": { "id": user.id, "username": user.username,"role":state.db.read(|c|crate::access::role(c,&user.id))? },
         "csrf_token": csrf_token,
     }));
     Ok(([(SET_COOKIE, cookie)], body).into_response())
@@ -99,7 +103,7 @@ pub async fn auth_logout(
                 .await;
         }
     }
-    let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     Ok(([(SET_COOKIE, clear)], Json(json!({ "ok": true }))).into_response())
 }
 
@@ -107,7 +111,7 @@ pub async fn auth_me(user: AuthUser, State(state): State<AppState>) -> ApiResult
     let user_count = state.db.read(queries::count_users)?;
     let restored_paused = state.engine.is_restored_paused()?;
     Ok(Json(json!({
-        "user": { "id": user.user_id, "username": user.username },
+        "user": { "id": user.user_id, "username": user.username,"role":user.role },
         "csrf_token": user.csrf_token,
         "no_auth_local": state.no_auth_local,
         "user_count": user_count,
@@ -162,7 +166,11 @@ pub async fn list_projects(
     State(state): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:read")?;
-    let projects = state.db.read(queries::list_projects)?;
+    let projects = state.db.read(|c| {
+        let mut projects = queries::list_projects(c)?;
+        crate::access::filter_projects(c, &user, &mut projects)?;
+        Ok(projects)
+    })?;
     Ok(Json(json!({ "projects": projects })))
 }
 
@@ -353,6 +361,7 @@ pub async fn create_box(
                 y,
                 fan_in,
             )?;
+            super::v2::hold_effect(conn, &proj.id, &app_id)?;
             queries::append_event(
                 conn,
                 &proj.id,
@@ -381,13 +390,23 @@ pub async fn create_box(
     Ok(Json(json!({ "box": box_node, "graph_rev": rev })))
 }
 
+fn can_issue_link(user: &AuthUser, config: &Value) -> bool {
+    if user.is_admin() || config["review"] != true {
+        return true;
+    }
+    user.has_scope("runs:trigger")
+        && config.get("reviewers").is_none_or(|ids| {
+            ids.as_array()
+                .is_some_and(|a| a.iter().any(|v| v == &user.user_id || v == &user.username))
+        })
+}
 pub async fn get_box_detail(
     user: AuthUser,
     Path(box_id): Path<String>,
     State(state): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:read")?;
-    let (b, summary, caps, drafts, recent_runs) = state.db.read(|conn| {
+    let (b, summary, mut caps, drafts, recent_runs) = state.db.read(|conn| {
         let b = queries::get_box(conn, &box_id)?
             .ok_or_else(|| auto_core::error::CoreError::NotFound("box not found".into()))?;
         let summary = queries::box_runtime_summary(conn, &b)?;
@@ -397,6 +416,15 @@ pub async fn get_box_detail(
         Ok((b, summary, caps, drafts, runs))
     })?;
 
+    // Capability URLs are bearer credentials. Never expose them in read-only box details.
+    if !user.has_scope("projects:write")
+        || !can_issue_link(&user, &b.config)
+        || !state
+            .db
+            .read(|c| crate::access::allows(c, &user, &b.project_id, true))?
+    {
+        caps.clear();
+    }
     let pub_base = state.config.public_url.trim_end_matches('/');
     let cap_views: Vec<Value> = caps
         .into_iter()
@@ -507,6 +535,9 @@ pub async fn patch_box(
                 fp,
                 req.enabled,
             )?;
+            if b.config != existing.config || b.enabled != existing.enabled {
+                super::v2::hold_effect(conn, &b.project_id, &b.app_id)?;
+            }
             if req.pos_x.is_some() || req.pos_y.is_some() {
                 b.pos_x = req.pos_x.unwrap_or(b.pos_x);
                 b.pos_y = req.pos_y.unwrap_or(b.pos_y);
@@ -1067,7 +1098,7 @@ pub async fn list_box_assets(
 #[derive(Deserialize)]
 pub struct CommitQuery {
     #[serde(default)]
-    commit: bool,
+    pub commit: bool,
 }
 pub async fn upload_box_assets(
     Query(query): Query<CommitQuery>,
@@ -1340,6 +1371,15 @@ pub async fn create_box_capability(
         .db
         .read(|conn| queries::get_box(conn, &req.box_id))?
         .ok_or_else(|| ApiError::not_found("box not found"))?;
+    crate::access::check(&state, &user, &b.project_id, true)?;
+    if !can_issue_link(&user, &b.config) {
+        return Err(ApiError::forbidden("not permitted to issue a review link"));
+    }
+    if req.max_uses.is_some_and(|n| n < 1) || req.expires_at.is_some_and(|n| n <= now_ms()) {
+        return Err(ApiError::bad_request(
+            "expected positive use limit and a future expiry",
+        ));
+    }
     let kind = CapabilityKind::from_str(&req.kind);
     if kind.as_str() != req.kind
         || (kind == CapabilityKind::PublicForm && b.app_id != "input_form")
@@ -1358,6 +1398,15 @@ pub async fn create_box_capability(
     let cap = state
         .db
         .write(move |conn| {
+            let active = queries::get_box(conn, &b.id)?
+                .ok_or_else(|| auto_core::error::CoreError::NotFound("box".into()))?;
+            if active.current_config_id != b.current_config_id
+                || !crate::access::allows(conn, &user, &b.project_id, true)?
+            {
+                return Err(auto_core::error::CoreError::Conflict(
+                    "authority_changed".into(),
+                ));
+            }
             queries::create_capability(
                 conn,
                 &b.project_id,
@@ -1413,6 +1462,16 @@ pub async fn rotate_capability(
             let old = queries::get_capability_by_id(conn, &old.id)?.ok_or_else(|| {
                 auto_core::error::CoreError::NotFound("capability not found".into())
             })?;
+            if old.revoked_at.is_some() {
+                return Err(auto_core::error::CoreError::Conflict("link_revoked".into()));
+            }
+            let b = queries::get_box(conn, &old.box_id)?
+                .ok_or_else(|| auto_core::error::CoreError::NotFound("box".into()))?;
+            if !can_issue_link(&user, &b.config) {
+                return Err(auto_core::error::CoreError::Unauthorized(
+                    "reviewer required".into(),
+                ));
+            }
             queries::revoke_capability(conn, &old.id)?;
             let created = queries::create_capability(
                 conn,
@@ -1533,6 +1592,7 @@ pub async fn delete_secret(
 
 #[derive(Deserialize)]
 pub struct CreateTokenReq {
+    pub projects: Option<Vec<String>>,
     pub name: String,
     pub scopes: Vec<String>,
     pub expires_in_days: Option<i64>,
@@ -1550,6 +1610,7 @@ pub async fn post_create_token(
         &req.name,
         &req.scopes,
         req.expires_in_days,
+        req.projects,
     )
     .await?;
     Ok(Json(

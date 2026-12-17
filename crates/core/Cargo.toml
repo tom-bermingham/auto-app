@@ -2,6 +2,9 @@
 name = "auto-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
 
 [features]
 crash-tests = []
@@ -33,6 +36,10 @@ thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 chrono.workspace = true
+jaq-core.workspace = true
+jaq-std.workspace = true
+jaq-json.workspace = true
+chrono-tz = "=0.10.4"
 glob.workspace = true
 mime_guess.workspace = true
 imagesize.workspace = true

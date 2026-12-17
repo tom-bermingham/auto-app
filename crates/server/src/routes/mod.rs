@@ -1,6 +1,9 @@
 pub mod api;
 pub mod embed;
+pub mod eval;
 pub mod public;
+mod receipts;
+pub mod v2;
 
 use crate::state::AppState;
 use crate::ws::ws_project_handler;
@@ -28,12 +31,12 @@ struct Guard {
 
 async fn guard(State(guard): State<Guard>, req: Request, next: Next) -> Response {
     let headers = req.headers();
-    if guard.state.no_auth_local {
+    if guard.state.loopback {
         let host = headers
             .get("host")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<axum::http::uri::Authority>().ok());
-        if !host.is_some_and(|a| matches!(a.host(), "localhost" | "127.0.0.1")) {
+        if !host.is_some_and(|a| matches!(a.host(), "localhost" | "127.0.0.1" | "[::1]")) {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -72,7 +75,9 @@ async fn guard(State(guard): State<Guard>, req: Request, next: Next) -> Response
             }
         }
     }
-    if public || path == "/api/auth/login" {
+    let login_path = path == "/api/auth/login"
+        || (path == "/api/v2/sessions" && req.method() == axum::http::Method::POST);
+    if public || login_path {
         let login = !public;
         let key = if login {
             "login".into()
@@ -110,7 +115,31 @@ async fn guard(State(guard): State<Guard>, req: Request, next: Next) -> Response
         window.1 += 1;
     }
     let no_cache = public || path.starts_with("/api/");
-    let mut response = next.run(req).await;
+    let protected = (path.starts_with("/api/") || path == "/metrics")
+        && !public
+        && !login_path
+        && !matches!(
+            path,
+            "/api/auth/status" | "/api/health/live" | "/api/health/ready" | "/api/v2/openapi.json"
+        );
+    let remember = protected && receipts::eligible(path, &req);
+    let req = if protected {
+        let template = path.to_owned();
+        let (mut parts, body) = req.into_parts();
+        if let Err(e) = crate::access::authorize(&guard.state, &mut parts, &template).await {
+            return e.into_response();
+        }
+        Request::from_parts(parts, body)
+    } else {
+        req
+    };
+    let mut response = if remember {
+        receipts::dispatch(&guard.state, req, next)
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
+    } else {
+        next.run(req).await
+    };
     let h = response.headers_mut();
     h.insert(
         "x-content-type-options",
@@ -128,6 +157,13 @@ pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_upload_bytes as usize;
 
     Router::new()
+        .nest(
+            "/api/v2",
+            v2::router()
+                .merge(crate::access::router())
+                .merge(eval::router()),
+        )
+        .route("/ws/v2/projects/:project", get(crate::ws::v2_upgrade))
         // Health & Prometheus
         .route("/api/health/live", get(api::health_live))
         .route("/api/health/ready", get(api::health_ready))
@@ -243,7 +279,11 @@ pub fn build_router(state: AppState) -> Router {
         // Public Capability Endpoints (No operator auth)
         .route("/p/:token", get(public::get_public_root))
         .route("/p/:token/:slot", get(public::get_public_slot))
-        .route("/f/:token", get(public::get_public_form_page))
+        .route(
+            "/f/:token",
+            get(public::get_public_form_page).post(public::submit_public_form),
+        )
+        .route("/f/:token/schema", get(public::get_public_form_schema))
         .route(
             "/api/public/forms/:token",
             get(public::get_public_form_schema),

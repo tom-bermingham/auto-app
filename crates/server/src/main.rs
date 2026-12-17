@@ -1,5 +1,9 @@
+mod access;
 mod auth;
 mod bench;
+mod control;
+mod local;
+mod operations;
 mod routes;
 mod state;
 mod templates;
@@ -11,9 +15,11 @@ use auto_core::db::{queries, Database};
 use auto_core::engine::{Engine, EngineEvent, RunRequest};
 use auto_core::fs_store::FileStore;
 use auto_core::model::TriggerCause;
-use auto_core::portable::{
-    export_project_bundle, export_project_toml, import_project_bundle, import_project_toml,
-};
+mod ai_cli;
+mod ai_setup;
+mod worktree;
+#[cfg(test)]
+use auto_core::portable::import_project_toml;
 use auto_core::recovery::{
     archive_old_events, create_online_backup, restore_backup, resume_restored_host,
     run_startup_recovery,
@@ -38,11 +44,13 @@ use tracing_subscriber::EnvFilter;
     about = "AUTO — Local-first high-speed visual automation engine"
 )]
 struct Cli {
+    #[command(flatten)]
+    assistant: ai_setup::Options,
     #[arg(
         long,
         global = true,
         env = "AUTO_DATA_DIR",
-        default_value = "./.auto-data"
+        default_value_os_t = control::default_dir()
     )]
     data_dir: PathBuf,
 
@@ -50,7 +58,7 @@ struct Cli {
     #[arg(long, global = true, env = "AUTO_PUBLIC_URL")]
     public_url: Option<String>,
 
-    /// SQLite durability mode: strict | balanced
+    /// Legacy option. All host writes use strict durability.
     #[arg(long, global = true, env = "AUTO_DURABILITY")]
     durability: Option<DurabilityMode>,
     #[arg(long, global = true, env = "AUTO_MASTER_KEY_FILE")]
@@ -96,8 +104,35 @@ struct Limits {
 
 #[derive(Subcommand)]
 enum Commands {
+    Status,
+    Apps,
+    Project {
+        #[command(subcommand)]
+        action: control::ProjectAction,
+    },
+    Inspect {
+        project: String,
+        #[arg(long)]
+        at: Option<String>,
+    },
+    History {
+        project: String,
+    },
+    Brief {
+        project: String,
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Execute a local authenticated /api/v2 request. Supply '-' to read JSON on stdin.
+    Api {
+        method: String,
+        path: String,
+        body: Option<String>,
+    },
     /// Start the AUTO HTTP + Binary WebSocket server & execution engine
     Serve {
+        #[arg(long)]
+        headless: bool,
         #[arg(long, alias = "bind", env = "AUTO_LISTEN")]
         listen: Option<String>,
         /// Disable login requirement on loopback for instant local development
@@ -107,7 +142,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_insecure_remote: bool,
         /// Seed default starter project on first boot if database has zero projects
-        #[arg(long, default_value_t = true, action=clap::ArgAction::Set, num_args=0..=1, default_missing_value="true")]
+        #[arg(long, default_value_t = false, action=clap::ArgAction::Set, num_args=0..=1, default_missing_value="true")]
         seed_starter: bool,
     },
     /// Manage local operator accounts
@@ -137,20 +172,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Export a project as .auto.toml or bundled .auto.tar.zst
-    Export {
-        project: String,
-        #[arg(long, num_args=0..=1, value_name="PATH")]
-        bundle: Option<Option<PathBuf>>,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-    },
-    /// Import a project from .auto.toml or .auto.tar.zst
-    Import {
-        file: PathBuf,
-        #[arg(long)]
-        slug: Option<String>,
-    },
+    #[command(flatten)]
+    Work(worktree::Work),
+    #[command(flatten)]
+    Ai(ai_cli::AiCli),
+    #[command(flatten)]
+    Ops(operations::Ops),
     /// Manage event log archival
     Events {
         #[command(subcommand)]
@@ -169,7 +196,19 @@ enum Commands {
         destination: Option<PathBuf>,
     },
     /// Clear restored_paused state and resume timers & execution
-    Resume,
+    Resume {
+        #[arg(long)]
+        plan: bool,
+        #[arg(long)]
+        apply: Option<String>,
+    },
+    /// List potentially reclaimable evidence. Pass its digest with --apply to prune.
+    Prune {
+        #[arg(long)]
+        plan: bool,
+        #[arg(long)]
+        apply: Option<String>,
+    },
     /// Run built-in bare-metal engine benchmarks
     Bench {
         #[arg(long)]
@@ -203,6 +242,12 @@ enum UserAction {
         username: String,
         #[arg(long)]
         password: Option<String>,
+        #[arg(long,default_value="operator",value_parser=["admin","operator","viewer"])]
+        role: String,
+    },
+    /// Reset credentials through the running host. Reads one line from stdin.
+    Password {
+        username: String,
     },
     List,
     Disable {
@@ -298,7 +343,7 @@ fn build_core_config(cli: &Cli) -> anyhow::Result<(CoreConfig, String, bool)> {
     );
     cfg.data_dir = cli.data_dir.clone();
     if let Some(mode) = cli.durability {
-        cfg.durability = mode;
+        let _ = mode;
     }
     if let Some(limit) = cli.max_upload_bytes {
         cfg.max_upload_bytes = limit;
@@ -322,6 +367,7 @@ fn build_core_config(cli: &Cli) -> anyhow::Result<(CoreConfig, String, bool)> {
         cfg.master_key_hex = None;
         cfg.master_key_file = Some(file.clone());
     }
+    cfg.durability = DurabilityMode::Strict;
     Ok((cfg, listen, no_auth))
 }
 
@@ -332,6 +378,14 @@ fn read_secret(prompt: &str, value: Option<String>) -> anyhow::Result<String> {
     }
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
+    #[cfg(windows)]
+    if terminal {
+        eprint!("{prompt}: ");
+        let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-Command","$s = Read-Host -AsSecureString; [Console]::Write([System.Net.NetworkCredential]::new('', $s).Password)"]).output()?;
+        ensure!(!output.stdout.is_empty(), "empty {prompt}");
+        ensure!(output.status.success(), "secure console entry failed");
+        return Ok(String::from_utf8(output.stdout)?);
+    }
     if terminal {
         eprint!("{prompt}: ");
         ensure!(
@@ -407,39 +461,39 @@ fn form_payload(
     Ok(Some(json!({"values":values,"uploaded_files":uploads})))
 }
 
-// Each downstream trigger may receive its own trace ID. Follow the durable
-// source event links, including the interval before delivery creates a child.
+// A watched execution ends at the selected box. Descendants have independent
+// outcomes, even when the first trigger is still the most recent cause.
 fn run_status(db: &Database, id: &str) -> anyhow::Result<Option<String>> {
-    let (busy,failed,waiting)=db.read(|c|Ok(c.query_row(
-        "WITH RECURSIVE runs(id) AS (
-            SELECT ?1 UNION
-            SELECT child.id FROM runs
-            JOIN events ev ON ev.execution_id=runs.id
-            JOIN triggers t ON t.source_event_id=ev.seq
-            JOIN executions child ON child.trigger_id=t.id
-        )
-        SELECT EXISTS(SELECT 1 FROM executions WHERE id IN runs AND state IN ('queued','running'))
-            OR EXISTS(SELECT 1 FROM outbox o JOIN events ev ON ev.seq=o.source_event_id WHERE ev.execution_id IN runs AND o.state='pending'),
-            (SELECT state || ': ' || COALESCE(error_detail,error_code,id) FROM executions WHERE id IN runs AND state IN ('failed','cancelled','expired') LIMIT 1),
-            (SELECT state FROM executions WHERE id IN runs AND state IN ('waiting_human','waiting_inputs') LIMIT 1)",
-        [id], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))
-    )?))?;
-    if busy {
-        return Ok(None);
+    let (state, reason): (String, Option<String>) = db.read(|c| {
+        Ok(c.query_row(
+            "SELECT state,COALESCE(error_detail,error_code) FROM executions WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    })?;
+    match state.as_str() {
+        "queued" | "running" | "retry_delay" => Ok(None),
+        "succeeded" | "waiting_human" | "waiting_inputs" => Ok(Some(state)),
+        _ => anyhow::bail!(
+            "Execution {id} {state}: {}",
+            reason.as_deref().unwrap_or("no detail")
+        ),
     }
-    if let Some(err) = failed {
-        anyhow::bail!("Execution {err}")
-    }
-    Ok(Some(waiting.unwrap_or_else(|| "succeeded".into())))
 }
 
 fn open_db(cfg: &CoreConfig) -> anyhow::Result<Database> {
-    Ok(Database::open(
+    let db = Database::open(
         &cfg.data_dir,
         cfg.durability,
         cfg.group_commit_max_batch,
         cfg.group_commit_window_us,
-    )?)
+    )?;
+    db.write_blocking(access::init_db)?;
+    db.write_blocking(|c| {
+        routes::v2::views::init(c)?;
+        routes::v2::assistant::init(c)
+    })?;
+    Ok(db)
 }
 
 fn open_fs(cfg: &CoreConfig) -> anyhow::Result<Arc<FileStore>> {
@@ -521,7 +575,9 @@ async fn forward_local(cfg: &CoreConfig, command: &LocalCommand) -> anyhow::Resu
         Err(e)
             if matches!(
                 e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::PermissionDenied
             ) =>
         {
             return Ok(false)
@@ -604,11 +660,39 @@ async fn local_command(cfg: CoreConfig, command: LocalCommand) -> anyhow::Result
     if forward_local(&cfg, &command).await? {
         return Ok(());
     }
+    if cfg.data_dir.join("control/session.json").is_file() {
+        let result =
+            control::request(&cfg, "POST", "control/command", Some(json!(&command))).await?;
+        print!("{}", result["output"].as_str().unwrap_or_default());
+        return Ok(());
+    }
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cfg.data_dir.join("owner.lock"))?;
+    lock.try_lock()
+        .context("AUTO is already running. Use its authenticated API")?;
     let db = open_db(&cfg)?;
     let store = open_fs(&cfg)?;
     let vault = open_vault(&cfg)?;
     let engine = Engine::new(cfg, db, store, vault, build_app_registry());
     let result = execute_local(&engine, command, None).await;
+    // A temporary standalone owner gives already-admitted local work a
+    // bounded drain before shutdown. Pending deliveries remain durable.
+    if result.is_ok() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let busy=engine.db.read(|c|Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE state IN ('queued','running')) OR EXISTS(SELECT 1 FROM outbox WHERE state='pending')",
+                [],|r|r.get::<_,bool>(0))?))?;
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
     engine.shutdown(Duration::from_secs(3)).await;
     result
 }
@@ -716,6 +800,9 @@ async fn execute_local(
                 ),
             )
             .await?;
+            if !watch && output.is_some() {
+                return Ok(());
+            }
             let mut poll = tokio::time::interval(Duration::from_millis(100));
             let state = loop {
                 tokio::select! {
@@ -743,10 +830,64 @@ async fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
 
-    let cli = Cli::parse();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let desktop = args.len() == 1
+        || Cli::try_parse_from(args.clone())
+            .err()
+            .is_some_and(|e| matches!(e.kind(), clap::error::ErrorKind::MissingSubcommand));
+    if desktop {
+        args.push("serve".into())
+    }
+    let cli = Cli::parse_from(args);
     let (cfg, bind, no_auth_local) = build_core_config(&cli)?;
 
+    if desktop && cfg.data_dir.join("control/session.json").exists() {
+        if let Ok(v) = control::request(&cfg, "POST", "bootstrap", Some(json!({}))).await {
+            if let Some(url) = v["url"].as_str() {
+                control::launch(url);
+                return Ok(());
+            }
+        }
+    }
     match cli.command {
+        Commands::Status => control::op(&cfg, "GET", "status", None).await?,
+        Commands::Apps => control::op(&cfg, "GET", "apps", None).await?,
+        Commands::History { project } => {
+            control::op(&cfg, "GET", &format!("projects/{project}/history"), None).await?
+        }
+        Commands::Inspect { project, at } => {
+            control::op(
+                &cfg,
+                "GET",
+                &format!(
+                    "projects/{project}/graph?at={}",
+                    at.unwrap_or_else(|| "main".into())
+                ),
+                None,
+            )
+            .await?
+        }
+        Commands::Brief { project, at } => {
+            control::op(
+                &cfg,
+                "GET",
+                &format!(
+                    "projects/{project}/brief?at={}",
+                    at.unwrap_or_else(|| "main".into())
+                ),
+                None,
+            )
+            .await?
+        }
+        Commands::Project { action } => control::project(&cfg, action).await?,
+        Commands::Api { method, path, body } => {
+            let data = match body.as_deref() {
+                None => None,
+                Some("-") => Some(serde_json::from_reader(std::io::stdin())?),
+                Some(x) => Some(serde_json::from_str(x)?),
+            };
+            control::op(&cfg, &method.to_uppercase(), &path, data).await?
+        }
         Commands::Bench {
             all,
             dag_noop,
@@ -806,7 +947,13 @@ async fn main() -> anyhow::Result<()> {
             );
         }
 
-        Commands::Resume => {
+        Commands::Prune { apply, .. } => control::maintenance(&cfg, "prunes", apply).await?,
+        Commands::Resume { plan, apply }
+            if plan || apply.is_some() || cfg.data_dir.join("control/session.json").exists() =>
+        {
+            control::maintenance(&cfg, "resume", apply).await?
+        }
+        Commands::Resume { .. } => {
             resume_restored_host(&cfg.data_dir)?;
             println!("Cleared restored_paused flag. Timers and executions will run normally.");
         }
@@ -821,14 +968,37 @@ async fn main() -> anyhow::Result<()> {
             local_command(cfg, LocalCommand::Backup(std::path::absolute(output)?)).await?;
         }
 
+        Commands::User { action } if cfg.data_dir.join("control/session.json").is_file() => {
+            control::user(&cfg, action).await?
+        }
+        Commands::Secret { action } if cfg.data_dir.join("control/session.json").is_file() => {
+            control::secret(&cfg, action).await?
+        }
         Commands::User { action } => {
             let db = open_db(&cfg)?;
             match action {
-                UserAction::Add { username, password } => {
+                UserAction::Password { .. } => {
+                    anyhow::bail!("Start AUTO first to reset credentials")
+                }
+                UserAction::Add {
+                    username,
+                    password,
+                    role,
+                } => {
                     let hash = auth::hash_password(&read_secret("Password", password)?)
                         .map_err(anyhow::Error::msg)?;
                     let u = db
-                        .write(move |c| queries::create_user(c, &username, &hash))
+                        .write(move |c| {
+                            let first = queries::count_users(c)? == 0;
+                            let user = queries::create_user(c, &username, &hash)?;
+                            if !first {
+                                c.execute(
+                                    "UPDATE user_roles SET role=? WHERE user_id=?",
+                                    rusqlite::params![role, user.id],
+                                )?;
+                            }
+                            Ok(user)
+                        })
                         .await?;
                     println!("Created operator '{}' (id={})", u.username, u.id);
                 }
@@ -908,49 +1078,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        Commands::Export {
-            ref project,
-            bundle,
-            output,
-        } => {
-            let db = open_db(&cfg)?;
-            if let Some(path) = bundle {
-                ensure!(
-                    path.is_none() || output.is_none(),
-                    "duplicate bundle destination"
-                );
-                let output = path.or(output).context("missing bundle destination")?;
-                let fs_store = open_fs(&cfg)?;
-                export_project_bundle(&db, &fs_store, project, &output)?;
-                println!("Exported bundle -> {}", output.display());
-            } else {
-                let toml_s = export_project_toml(&db, project)?;
-                if let Some(output) = output {
-                    std::fs::write(&output, &toml_s)?;
-                    println!("Exported flow TOML -> {}", output.display());
-                } else {
-                    print!("{toml_s}");
-                }
-            }
-        }
-
-        Commands::Import { ref file, ref slug } => {
-            let db = open_db(&cfg)?;
-            let fs_store = open_fs(&cfg)?;
-            let is_bundle = file.to_string_lossy().ends_with(".tar.zst");
-            let proj = if is_bundle {
-                import_project_bundle(&db, &fs_store, file, slug.clone()).await?
-            } else {
-                let toml_s = std::fs::read_to_string(file)?;
-                let (p, _) = import_project_toml(&db, &toml_s, slug.clone()).await?;
-                p
-            };
-            println!(
-                "Imported project '{}' (slug={}, id={})",
-                proj.name, proj.slug, proj.id
-            );
-        }
-
+        Commands::Ai(cmd) => ai_cli::execute(&cfg, cmd).await?,
+        Commands::Ops(cmd) => operations::execute(&cfg, cmd).await?,
+        Commands::Work(cmd) => worktree::execute(&cfg, cmd).await?,
         Commands::Events { ref action } => {
             let db = open_db(&cfg)?;
             match action {
@@ -1024,10 +1154,20 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Serve {
+            headless,
             allow_insecure_remote,
             seed_starter,
             ..
         } => {
+            std::fs::create_dir_all(&cfg.data_dir)?;
+            let owner = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(cfg.data_dir.join("owner.lock"))?;
+            owner
+                .try_lock()
+                .context("An AUTO host already owns this data directory")?;
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             let address = listener.local_addr()?;
             let mut cfg = cfg;
@@ -1049,11 +1189,24 @@ async fn main() -> anyhow::Result<()> {
             let db = open_db(&cfg)?;
             let fs_store = open_fs(&cfg)?;
             let vault = open_vault(&cfg)?;
+            db.write(|c|{
+                if queries::get_system_state(c,"individual_permissions")?.is_none(){
+                   c.execute("UPDATE boxes SET enabled=0 WHERE project_id IN (SELECT project_id FROM project_state WHERE paused=1) AND app_id IN ('timer','ai_prompt','ai_search','fetch_data','publish_files')",[])?;
+                   c.execute("UPDATE project_state SET paused=0,version=version+1 WHERE paused=1",[])?;
+                   queries::set_system_state(c,"individual_permissions",&json!(true))?;
+                }
+                Ok(())
+            }).await?;
+            if let Err(e) =
+                ai_setup::init(&cli.assistant, &db, &vault, !headless && is_loopback).await
+            {
+                eprintln!("Assistant setup skipped. {e}")
+            }
             let apps = build_app_registry();
 
             if !no_auth_local && db.read(queries::count_users)? == 0 {
                 let password = std::env::var("AUTO_ADMIN_PASSWORD").ok();
-                if password.is_some() || std::io::stdin().is_terminal() {
+                if password.is_some() || (!is_loopback && std::io::stdin().is_terminal()) {
                     let username =
                         std::env::var("AUTO_ADMIN_USER").unwrap_or_else(|_| "admin".into());
                     let hash =
@@ -1061,11 +1214,10 @@ async fn main() -> anyhow::Result<()> {
                             .map_err(anyhow::Error::msg)?;
                     db.write(move |c| queries::create_user(c, &username, &hash))
                         .await?;
-                } else {
-                    tracing::warn!(
-                        "No operators configured; run `auto user add admin` to enable login"
-                    );
                 }
+            }
+            if !is_loopback {
+                ensure!(db.read(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM users JOIN user_roles r ON users.id=r.user_id WHERE users.disabled_at IS NULL AND r.role='admin' AND password_hash LIKE '$argon2%')",[],|r|r.get::<_,bool>(0))?))?,"Set an administrator password before remote startup");
             }
             if seed_starter && !db.read(queries::is_restored_paused)? {
                 let existing = db.read(queries::list_projects)?;
@@ -1084,7 +1236,17 @@ async fn main() -> anyhow::Result<()> {
             );
 
             #[cfg(unix)]
-            let local_listener = listen_local(engine.clone()).await?;
+            let local_listener = match listen_local(engine.clone()).await {
+                Ok(x) => Some(x),
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    tracing::warn!("Local socket unavailable, using authenticated loopback");
+                    None
+                }
+                Err(e) => return Err(e),
+            };
             #[cfg(unix)]
             let local_path = socket_path(&cfg)?;
             let rec_report = run_startup_recovery(&engine).await?;
@@ -1098,7 +1260,9 @@ async fn main() -> anyhow::Result<()> {
 
             engine.start_background_services();
             #[cfg(unix)]
-            tokio::spawn(serve_local(local_listener, engine.clone()));
+            if let Some(l) = local_listener {
+                tokio::spawn(serve_local(l, engine.clone()));
+            }
 
             let ws_hub = ws::WsHub::new();
             let app_state = AppState {
@@ -1109,11 +1273,33 @@ async fn main() -> anyhow::Result<()> {
                 apps,
                 engine: engine.clone(),
                 ws_hub: ws_hub.clone(),
+                loopback: is_loopback,
+                headless,
                 no_auth_local,
                 started_at: Instant::now(),
             };
+            if is_loopback {
+                access::write_control(&app_state, &address.to_string()).await?;
+                if !no_auth_local {
+                    let key = access::bootstrap(&app_state).await?;
+                    let url = format!("http://{address}/#bootstrap={key}");
+                    if !headless {
+                        println!("Open {url}");
+                        if desktop {
+                            control::launch(&url)
+                        }
+                    } else {
+                        println!("Headless host http://{address}");
+                    }
+                }
+            }
+            println!(
+                "Data directory {}",
+                app_state.config.data_dir.canonicalize()?.display()
+            );
             ws_hub.start_fanout(app_state.clone());
 
+            let control_file = app_state.config.data_dir.join("control/session.json");
             let router = routes::build_router(app_state);
             tracing::info!(
                 "AUTO engine listening on http://{address} (durability={}, no_auth_local={no_auth_local})",
@@ -1124,11 +1310,13 @@ async fn main() -> anyhow::Result<()> {
                 .with_graceful_shutdown(async move {
                     let _ = tokio::signal::ctrl_c().await;
                     tracing::info!("Shutdown signal received, draining active runs...");
+                    local::shutdown().await;
                     engine.shutdown(Duration::from_secs(10)).await;
                 })
                 .await?;
             #[cfg(unix)]
             let _ = std::fs::remove_file(local_path);
+            let _ = std::fs::remove_file(control_file);
         }
     }
 
@@ -1222,6 +1410,11 @@ mod tests {
         )
         .await?;
         let pid = project_id(&db, "demo")?;
+        db.write(|c| {
+            c.execute("UPDATE project_state SET paused=0", [])?;
+            Ok(())
+        })
+        .await?;
         drop(db);
         let run = |input| LocalCommand::Run {
             project: "demo".into(),

@@ -1,0 +1,465 @@
+/* Lenses have a visible optical edge. Pinned readings rest on the canvas. */
+.v-ui {
+  font:
+    14px/1.5 Inter,
+    system-ui,
+    sans-serif;
+  letter-spacing: -0.025em;
+  color: #1b2026;
+  font-variant-numeric: tabular-nums;
+}
+.v-ui small,
+.v-meta {
+  font-size: 12px;
+  color: #53606c;
+  letter-spacing: 0;
+}
+.v-ui h1 {
+  font-size: clamp(30px, 4vw, 50px);
+  font-weight: 480;
+  letter-spacing: -0.065em;
+  line-height: 1.15;
+  margin: 18px 0 26px;
+}
+.v-ui h2 {
+  font-size: 21px;
+  font-weight: 510;
+  margin: 20px 0;
+}
+.v-ui button,
+.v-ui a {
+  background: transparent;
+  color: inherit;
+  border-radius: 12px;
+  gap: 6px;
+  white-space: normal;
+  font-size: 13px;
+  font-weight: 490;
+  line-height: 1.26;
+  min-height: 36px;
+  padding: 7px 10px;
+  text-align: left;
+}
+.v-ui button:hover,
+.v-ui a:hover {
+  background: #3641520c;
+}
+.v-ui button.v-primary,
+.v-ui button.primary {
+  background: linear-gradient(180deg, #383e43, #171b1f);
+  color: white;
+  box-shadow:
+    inset 0 1px 1px #fff4,
+    0 3px 7px #14272f1c;
+}
+.v-ui .v-error {
+  color: #953c20;
+}
+.v-ui input:not([type="checkbox"]),
+.v-ui select,
+.v-ui textarea {
+  background: #ffffffbe;
+  color: #243444;
+  border-radius: 11px;
+  width: auto;
+  border: 1px solid #24344412;
+  padding: 8px;
+  min-height: 36px;
+  font: inherit;
+  font-size: 13px;
+  max-width: 100%;
+}
+.v-ui textarea {
+  width: 100%;
+  font: 13px/1.55 var(--mono);
+}
+.v-ui pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #fff9;
+  color: #253747;
+  padding: 10px;
+  border-radius: 10px;
+}
+.v-line,
+.v-options,
+.v-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.v-tools {
+  position: fixed;
+  z-index: 3;
+  top: 78px;
+  left: 24px;
+}
+.v-tools > button {
+  color: #48596a;
+}
+.v-lens,
+.v-menu {
+  z-index: 9;
+  position: fixed;
+  box-shadow:
+    inset 0 1px 1px white,
+    inset 0 -1px 2px #53667820,
+    0 1px 2px #45576716,
+    0 24px 48px -8px #25416520;
+  backdrop-filter: blur(25px);
+  background: linear-gradient(115deg, #ffffffed, #eef4f7e6 86%, #fff7f3ed);
+  border: 1px solid white;
+  border-radius: 24px;
+  padding: 15px;
+}
+.v-menu {
+  position: absolute;
+  top: 41px;
+  width: max-content;
+  max-width: 320px;
+  max-height: 60vh;
+  overflow: auto;
+  display: grid;
+  padding: 9px;
+  border-radius: 16px;
+}
+.v-menu > button {
+  justify-content: space-between;
+}
+.v-lens {
+  width: 428px;
+  min-width: 336px;
+  max-width: min(82vw, 950px);
+  max-height: min(69dvh, 780px);
+  overflow: auto;
+  resize: both;
+}
+.v-options {
+  flex-wrap: wrap;
+  padding-block: 8px;
+  gap: 4px;
+}
+.v-options select,
+.v-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  max-width: 48%;
+  margin: 0;
+}
+.v-options select {
+  padding: 6px;
+  min-height: 31px;
+}
+.v-lens > .v-line:first-child {
+  position: sticky;
+  top: -15px;
+  background: #f8fafb;
+  padding-block: 5px;
+  z-index: 2;
+}
+.v-lens > .v-line:last-child {
+  margin-top: 5px;
+}
+.v-meta {
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+.v-pin {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  width: 318px;
+  max-height: 315px;
+  overflow: auto;
+  padding: 8px;
+  transform-origin: 0 0;
+  pointer-events: auto;
+}
+.v-pin > button {
+  font-size: 17px;
+  padding-left: 0;
+  letter-spacing: -0.035em;
+}
+.v-pin .v-overflow {
+  max-height: 170px;
+}
+.v-focus {
+  position: fixed;
+  inset: 0 0 72px;
+  overflow: auto;
+  z-index: 7;
+  background:
+    radial-gradient(ellipse at 10% 85%, #e4edf1, transparent 42%), #f6f6f4;
+  padding: clamp(20px, 4vw, 85px) max(32px, calc(50vw - 510px));
+}
+.v-focus .v-body {
+  margin-top: 42px;
+}
+.v-focus .v-bars,
+.v-focus .v-group {
+  max-width: 780px;
+}
+.v-body {
+  position: relative;
+  min-width: 0;
+}
+.v-overflow {
+  overflow: auto;
+  max-height: 40dvh;
+  min-width: 0;
+}
+.v-ui table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.v-ui table :is(td, th) {
+  border: none;
+  padding: 0;
+  text-align: left;
+  position: static;
+  max-width: 240px;
+  background: none;
+  font-weight: 440;
+  border-bottom: 1px solid #536e851f;
+}
+.v-ui table button {
+  max-width: 210px;
+  white-space: nowrap;
+  display: block;
+  text-align: left;
+  overflow: hidden;
+  color: inherit;
+  text-overflow: ellipsis;
+  background: none;
+  font-size: 14px;
+  padding: 5px 8px;
+  font-weight: 440;
+  min-height: 34px;
+}
+.v-ui th button {
+  color: #53606c;
+  font-size: 12px;
+}
+.v-ui tbody tr {
+  cursor: pointer;
+}
+.v-ui tbody tr:hover {
+  background: #738caa12;
+}
+.v-ui tr.v-soon {
+  color: #9c351c;
+}
+.v-detail {
+  position: relative;
+  background: #ffffffbf;
+  border-radius: 14px;
+  padding: 10px;
+  margin-top: 12px;
+  box-shadow: 0 1px 1px #53606c0c;
+}
+.v-detail > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px;
+  overflow-wrap: anywhere;
+}
+.v-detail button {
+  flex-shrink: 0;
+}
+.v-bars {
+  margin: 14px 0 22px;
+  max-height: 326px;
+  overflow: auto;
+}
+.v-bars button {
+  display: grid;
+  grid-template-columns: minmax(68px, 22%) 1fr minmax(34px, auto);
+  width: 100%;
+  text-align: right;
+  font-size: 15px;
+  font-feature-settings: "tnum";
+  padding: 7px 5px;
+  align-items: center;
+}
+.v-bars span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+  white-space: nowrap;
+}
+.v-bars i b {
+  height: 18px;
+  border-radius: 6px;
+  background: #b7cbd9;
+  display: block;
+}
+.v-bars button:hover i b {
+  background: #759ab6;
+}
+.v-bars button[aria-pressed="true"] {
+  color: #235fa3;
+}
+.v-bars button[aria-pressed="true"] i b {
+  background: #235fa3;
+}
+.v-filter button {
+  display: inline-flex;
+  width: auto;
+  gap: 8px;
+}
+.v-filter i {
+  display: none;
+}
+.v-filter button[aria-pressed="true"] {
+  background: #e2f0fc;
+}
+.v-reading {
+  margin: 7px 0 14px;
+  display: grid;
+  max-width: 400px;
+}
+.v-reading strong {
+  font-size: 40px;
+  line-height: 1.2;
+  font-weight: 450;
+  letter-spacing: -0.06em;
+  overflow-wrap: anywhere;
+}
+.v-reading strong span {
+  font-size: 19px;
+  color: #53606c;
+  letter-spacing: -0.03em;
+}
+.v-reading svg {
+  margin-top: 18px;
+}
+.v-reading meter {
+  width: 100%;
+}
+.v-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 28px;
+}
+.v-mobile {
+  position: fixed;
+  inset: 0;
+  overflow-y: auto;
+  padding: max(22px, env(safe-area-inset-top)) 20px
+    calc(100px + env(safe-area-inset-bottom));
+  background:
+    radial-gradient(ellipse at 6% 100%, #d9e5ed, transparent 52%),
+    radial-gradient(ellipse at 85% 0%, #f7ebe3, transparent 52%), #f6f6f4;
+}
+.v-mobile p {
+  white-space: pre-line;
+  margin: 16px 0;
+  overflow-wrap: anywhere;
+}
+.v-mobile h1 {
+  font-size: 40px;
+  margin-top: 43px;
+}
+.v-mobile .v-line > select {
+  min-width: 78px;
+  flex: 1;
+}
+.v-mobile > .v-line {
+  margin-bottom: 10px;
+}
+.v-mobile > select {
+  width: 100%;
+  margin-bottom: 22px;
+}
+.v-mobile nav {
+  position: fixed;
+  left: 10px;
+  right: 10px;
+  bottom: max(10px, env(safe-area-inset-bottom));
+  background: #ffffffea;
+  border: 1px solid #fff;
+  backdrop-filter: blur(30px);
+  border-radius: 24px;
+  padding: 6px;
+  display: flex;
+  gap: 4px;
+  box-shadow: var(--shadow);
+  z-index: 20;
+}
+.v-mobile nav button {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  background: none;
+  font-size: 12px;
+  padding: 8px 0;
+  color: #53606c;
+}
+.v-mobile nav button[aria-current="page"] {
+  background: #e4edf3;
+  color: #1b384e;
+  border-radius: 18px;
+}
+.v-mobile button,
+.v-mobile a,
+.v-mobile table button,
+.v-mobile input:not([type="checkbox"]),
+.v-mobile select,
+.v-mobile textarea {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+}
+.v-mobile button.v-entry {
+  display: flex;
+  width: 100%;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  justify-content: space-between;
+  text-align: left;
+  padding: 15px 0;
+}
+.v-mobile .v-entry small {
+  margin-left: auto;
+}
+.v-mobile .v-line button {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+.v-mobile > .v-line strong {
+  font-size: 18px;
+  letter-spacing: -0.05em;
+}
+.v-mobile textarea,
+.v-mobile input:not([type="checkbox"]) {
+  width: 100%;
+  margin: 10px 0;
+}
+.v-mobile .v-overflow {
+  margin-inline: -8px;
+}
+/* The ruler stays on a solid surface while a view covers the canvas. */
+body:has(.v-focus) .ruler::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: 100vw;
+  height: 72px;
+  left: 50%;
+  bottom: -25px;
+  transform: translateX(-50%);
+  background: #f6f6f4;
+  pointer-events: none;
+}
+.v-mobile .v-line button,
+.v-mobile a {
+  min-height: 44px;
+}

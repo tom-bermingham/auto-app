@@ -1,0 +1,69 @@
+AUTO 2.5.0 | Linux x86-64
+455c789f01d04813ed470f1c78e2a97824ac4c99c2b3b25ed41e902bfc9b315c  bin/linux-x64/auto
+
+auto 2.5.0
+PASS  scripts/check_startup
+PASS  scripts/acceptance
+PASS  scripts/check_assistant
+PASS  scripts/rehearsal
+PASS  web/tests/v25
+PASS  web/tests/studio
+PASS  web/tests/save_run
+PASS  web/tests/collaboration
+PASS  scripts/check_views
+PASS  Active and suspended 2.3 samples, IDs, historical and served bytes, disabled effects, two restarts
+
+check_startup
+PASS  Headless startup, environment, AI modes, stdin, file, temporary keys and vault restart
+PASS  Interactive prompt, remembered Skip and saved credential
+
+acceptance
+PASS  per-tool activation and stale and incomplete plan rejection
+PASS  clean boot, live CLI, idempotent creation, local sample, activation
+PASS  River 92, offline, 96. Identical served bytes through failure and historical seek
+PASS  leases 1,2,3. Approval wins once. Republish without fresh proof blocked
+PASS  stale approval after a publication change refused
+PASS  calendar next-three, single exception and stale version protection
+PASS  simultaneous approval and rejection yield one winner and one conflict
+PASS  reference waits for trigger, matched inventory, rejected bytes stay private
+PASS  headless restart, historical and live publication pointers recovered
+
+rehearsal
+PASS  Named failure cursor returns original file bytes while the live slot advances
+PASS  Competing stale checkout refused with local edits preserved
+PASS  Checkout, isolated transform against the failed input, consistent live bytes
+PASS  Two-head merge, stale merge refused, revert stored, zero new executions
+PASS  One-byte backup corruption rejected before destination writes
+PASS  Backup, protected restore, branch retention, paused across two starts, plan checked
+PASS  Resume persisted, operational admission recovered, reference-only update
+
+check_assistant
+Assistant CLI checks passed
+
+v25
+PASS  Ember selected, actual project context in consent, cancellation without dispatch
+PASS  Manual two-condition filter and saved View reload
+PASS  Multiple sources, exact historical address, invalid time rejection and return to now
+PASS  Fresh phone deep link without the desktop canvas bundle
+
+collaboration
+PASS  distinct operators, collaborator discovery, camera sharing, follow and return
+PASS  private thread hidden, explicit sharing, loss of access after revocation
+
+check_views
+Regional Operations, historical queries and mobile review passed.
+
+ Test Files  4 passed (4)
+      Tests  15 passed (15)
+   Start at  02:01:00
+   Duration  491ms (transform 39%, import 30%, tests 27%, worker 4%)
+
+
+.Verified worker.zip
+Verified test.gguf
+Verified worker.zip
+..ss..
+----------------------------------------------------------------------
+Ran 7 tests in 0.012s
+
+OK (skipped=2)

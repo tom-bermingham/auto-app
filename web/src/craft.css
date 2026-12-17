@@ -1,0 +1,691 @@
+html.spatial,
+html.spatial body {
+  overscroll-behavior-x: none;
+}
+.spatial .workroom,
+.workspace {
+  overscroll-behavior: none;
+}
+.workroom {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+.at-home {
+  background: radial-gradient(ellipse at 47% 35%, #fffbf488, transparent 58%);
+}
+.workroom :is(button, input, label, small, select, summary, h2, h3, .row) {
+  text-transform: none;
+  letter-spacing: -0.022em;
+  font-family: Inter, system-ui, sans-serif;
+}
+.workroom h2 {
+  font-weight: 560;
+  font-size: 20px;
+  letter-spacing: -0.04em;
+}
+.bar .project-name {
+  font-size: 16px;
+  letter-spacing: -0.04em;
+  max-width: 28vw;
+  overflow: hidden;
+}
+.bar.top {
+  z-index: 14;
+}
+.bar button {
+  color: #34414a;
+  border-radius: 32px;
+  gap: 7px;
+}
+.bar .new-btn,
+.v-tools > button {
+  background: #ffffffa6;
+  box-shadow:
+    inset 0 1px 1px #fff,
+    0 2px 6px #1938480a,
+    0 0 0 1px #19384809;
+  padding: 8px 15px;
+}
+.bar .home-mark {
+  padding: 0;
+  width: 43px;
+}
+.bar.bottom.right {
+  bottom: 24px;
+  gap: 0;
+}
+.bar.bottom button {
+  padding: 6px 9px;
+}
+.brand {
+  font-weight: 600;
+  color: #242728;
+  letter-spacing: 0.04em;
+}
+.project-actions {
+  padding-top: 20px;
+  margin-top: 15px;
+  border-top: 1px solid var(--line);
+}
+.unavailable,
+.large-selection {
+  position: fixed;
+  left: 50%;
+  top: 40%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+}
+.unavailable p {
+  margin-bottom: 12px;
+}
+.row.danger {
+  color: #a33c20;
+}
+.tools-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.tools-grid button {
+  min-height: 60px;
+  background: #eef2f366;
+  justify-content: start;
+  gap: 12px;
+  border-radius: 14px;
+}
+.tools-grid button:hover {
+  background: #dfebf1;
+}
+.ask.working,
+.ask.working.narrowed,
+.sampleSheet.isolated + .ask.working {
+  width: min(585px, 62vw);
+  left: 50%;
+  bottom: 26px;
+  z-index: 11;
+  pointer-events: none;
+}
+.ask.working > * {
+  pointer-events: auto;
+}
+.ask.working form {
+  background: #ffffffea;
+  box-shadow:
+    0 1px 3px #4254690a,
+    0 16px 45px -16px #20344727,
+    inset 0 1px 0 #fff;
+}
+.ask.start h1 {
+  font-size: clamp(32px, 3vw, 47px);
+  font-weight: 470;
+}
+.answer {
+  max-height: min(48vh, 480px);
+  overflow: auto;
+  margin-bottom: 12px;
+}
+.answer .reply {
+  white-space: pre-line;
+  line-height: 1.55;
+  font-size: 15px;
+  letter-spacing: -0.017em;
+}
+.evidence {
+  flex-wrap: wrap;
+}
+.context select {
+  max-width: 215px;
+}
+.consent {
+  max-height: 48vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.panel dl {
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.panel dl > div {
+  display: flex;
+  align-items: baseline;
+  border-top: 1px solid #26333c0e;
+  padding: 3px 0;
+}
+.panel dt {
+  flex: 0 0 24%;
+  color: var(--muted);
+}
+.panel dd {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
+.instrument {
+  width: 222px;
+  height: 108px;
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+  color: #20282f;
+  line-height: 1.28;
+  z-index: 1;
+}
+.instrument.chosen {
+  z-index: 5;
+}
+.instrument.chosen:before,
+.instrument.needs-care:before {
+  content: "";
+  position: absolute;
+  inset: -8px -5px;
+  border-radius: 27px;
+  background: radial-gradient(ellipse, #c7def08c, #c7def01a 72%);
+  box-shadow: 0 0 0 1px #235fa32a;
+}
+.instrument.needs-care:before {
+  background: radial-gradient(ellipse, #fdded6df, #ed471e0b 76%);
+  box-shadow: 0 0 0 1px #b234162a;
+}
+.face {
+  position: absolute;
+  inset: 0 17px;
+  display: flex;
+  gap: 11px;
+  align-items: center;
+}
+.obj-label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  color: inherit;
+}
+.obj-label strong {
+  font-weight: 560;
+  font-size: 15.5px;
+  letter-spacing: -0.04em;
+  line-height: 1.14;
+}
+.obj-label svg {
+  flex-shrink: 0;
+  color: #405466;
+}
+.engraving {
+  min-width: 0;
+  flex: auto;
+}
+.engraving strong,
+.origin,
+.metric {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.metric {
+  margin-top: 4px;
+  white-space: nowrap;
+  letter-spacing: -0.06em;
+  font-size: 29px;
+  line-height: 1.08;
+  font-weight: 460;
+}
+.metric.absent {
+  font-size: 18px;
+  letter-spacing: -0.04em;
+  font-weight: 460;
+}
+.metric small {
+  font-size: 14px;
+  font-weight: 420;
+}
+.origin,
+.object-state {
+  color: #53606c;
+  font-size: 11.5px;
+  margin-top: 5px;
+}
+.object-state {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 480;
+}
+.object-state.s5 {
+  color: #11725a;
+}
+.needs-care .face,
+.object-state.s6 {
+  color: #a13420;
+}
+.object-state.s3 {
+  color: #8a5110;
+}
+.object-state.s4 {
+  color: #245eac;
+}
+.inlet,
+.outlet {
+  position: absolute;
+  top: 49px;
+  left: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.3px solid #586571;
+  box-shadow: 0 0 0 2px #f6f6f4;
+  background: linear-gradient(160deg, #fff, #d3dee3);
+}
+.outlet {
+  left: auto;
+  right: -5px;
+}
+.chosen .outlet,
+.chosen .inlet {
+  border-color: #235fa3;
+  background: #91bddc;
+}
+.tiny .origin,
+.tiny .object-state,
+.tiny .dial,
+.tiny .paper {
+  display: none;
+}
+.tiny strong {
+  font-size: 23px;
+}
+.object-tools {
+  transform-origin: 0 0;
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  background: #ffffffed;
+  backdrop-filter: blur(14px);
+  border-radius: 18px;
+  padding: 5px;
+  box-shadow: var(--shadow);
+  width: max-content;
+  max-width: 350px;
+  border: 1px solid white;
+}
+.object-tools p {
+  margin: 7px 10px 10px;
+  line-height: 1.4;
+  font-size: 13px;
+  max-width: 320px;
+  max-height: 76px;
+  overflow: auto;
+}
+.obj-buttons,
+.sources,
+.week {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+}
+.obj-buttons button,
+.sources button,
+.week button {
+  font-size: 12px;
+  padding: 7px 9px;
+  gap: 4px;
+  border-radius: 13px;
+}
+.obj-buttons button:not(.primary),
+.sources button {
+  background: transparent;
+}
+.obj-buttons button:hover:not(.primary),
+.sources button:hover {
+  background: #53606c14;
+}
+.sources {
+  padding: 0 5px;
+  color: var(--muted);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+.sources button {
+  color: #235fa3;
+  min-height: 24px;
+}
+.paper {
+  width: 43px;
+  flex: none;
+  height: 54px;
+  padding: 7px;
+  background: linear-gradient(154deg, white, #fafafa);
+  box-shadow:
+    0 4px 6px #48533914,
+    0 1px 2px #48533920;
+  border-radius: 6px;
+  color: #646e7b;
+  transform: rotate(-5deg);
+  margin-right: 1px;
+}
+.paper i {
+  height: 2px;
+  background: #d0d7db;
+  display: block;
+  margin-top: 4px;
+}
+.dial {
+  position: relative;
+  width: 80px;
+  aspect-ratio: 1;
+  flex: none;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: repeating-conic-gradient(
+    #8d969b 0deg,
+    #e8edef 1.15deg,
+    #fff 2deg,
+    #b6bfc4 3deg
+  );
+  box-shadow:
+    inset 1px 1px 1px #fff,
+    0 5px 8px #20323f2b,
+    0 1px 2px #0e253726;
+  color: #495662;
+}
+.dial:before {
+  content: "";
+  position: absolute;
+  inset: 5%;
+  border-radius: inherit;
+  background: linear-gradient(135deg, #fff, #e9ebeb);
+  box-shadow:
+    inset 1px 1px 1px #fff,
+    0 1px 4px #16282f25;
+}
+.dial svg {
+  position: relative;
+  width: 89%;
+  height: 89%;
+}
+.black-dial {
+  background: linear-gradient(
+    135deg,
+    #ebeced,
+    #777e82 22%,
+    #d7dbe0 36%,
+    #fff 60%,
+    #6c7b83 80%,
+    #d0d6d7
+  );
+  color: #fcfaf4;
+}
+.black-dial:before {
+  inset: 4%;
+  background: linear-gradient(150deg, #373f45, #12181b);
+  box-shadow:
+    inset 0 3px 4px #07090c,
+    inset 0 -1px 1px #ffffff66;
+}
+.set-dial {
+  width: 136px;
+  touch-action: none;
+  cursor: grab;
+  margin: 12px;
+}
+.week {
+  justify-content: space-between;
+  margin: 16px 0;
+}
+.week button {
+  background: transparent;
+}
+.week button[aria-pressed="true"] {
+  color: white;
+  background: #243642;
+}
+.tool-editor.inspector {
+  position: relative;
+  inset: auto;
+  width: min(590px, 91vw);
+  min-height: 360px;
+  max-height: min(760px, 88dvh);
+  padding-top: 4px;
+}
+.tool-editor header {
+  padding: 12px 22px;
+}
+.tool-editor nav {
+  padding: 0 20px 12px;
+}
+.tool-editor .scroll {
+  padding: 4px 22px 14px;
+}
+.tool-editor .line {
+  flex-wrap: wrap;
+}
+.tool-editor .line label {
+  flex: 1 1 100px;
+}
+.tool-editor nav button {
+  border-radius: 18px;
+}
+.tool-editor textarea {
+  font-size: 14px;
+}
+.shade.edit-scrim {
+  z-index: 35;
+}
+.in-project .v-tools {
+  top: 78px;
+  left: clamp(19px, 2.5vw, 45px);
+  z-index: 10;
+}
+.in-project .v-tools > button {
+  min-height: 30px;
+  padding: 6px 12px;
+  border-radius: 24px;
+  font-size: 12px;
+}
+.v-ui.v-focus {
+  inset: 65px 0 167px;
+  padding-top: 18px;
+  z-index: 9;
+}
+.v-ui.v-focus .v-line:first-child {
+  justify-content: center;
+}
+.v-focus h1 {
+  letter-spacing: -0.055em;
+  font-weight: 490;
+}
+.v-ui.v-lens {
+  z-index: 20;
+  background: #fffffff7;
+  max-height: 75vh;
+}
+.v-reading strong {
+  font-weight: 480;
+}
+.looking-back .workspace {
+  filter: sepia(0.21) saturate(0.77);
+}
+.looking-back:before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  background: linear-gradient(150deg, #ffc68312, #eac4af1a);
+  pointer-events: none;
+  box-shadow: inset 0 0 75px #ce945b20;
+}
+.looking-back .object-state.s5 {
+  color: #62594b;
+}
+.clockbar {
+  width: 100%;
+  position: relative;
+  border-radius: 20px;
+  transition: background 0.15s;
+  user-select: none;
+  color: #37434c;
+  padding: 0 5px 1px;
+  margin-bottom: 6px;
+}
+.clockline,
+.clockmore {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.clockbar button {
+  font-size: 11.5px;
+  min-height: 30px;
+  padding: 6px 7px;
+  gap: 4px;
+  color: inherit;
+  background: none;
+  border-radius: 19px;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.clockbar button:hover {
+  background: #3042510e;
+}
+.clockmore span {
+  font-size: 11px;
+}
+.clockmore {
+  display: none;
+  padding: 2px 8px 0;
+}
+.clockbar:is(:hover, :focus-within, .scrubbing) {
+  background: #fffffff0;
+  box-shadow: var(--shadow);
+}
+.clockbar:is(:hover, :focus-within, .scrubbing) .clockmore {
+  display: flex;
+}
+.clockbar .returnnow {
+  color: #a23d19;
+}
+.scale {
+  height: 36px;
+  position: relative;
+  flex: 1;
+  touch-action: none;
+  cursor: ew-resize;
+  outline-offset: 0;
+}
+.scale:before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: #5e708220;
+}
+.scale i,
+.scale b,
+.scale em {
+  display: block;
+  position: absolute;
+  width: 1px;
+  background: #39495668;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  pointer-events: none;
+}
+.scale b {
+  width: 4px;
+  height: 4px;
+  top: 79%;
+  background: #286485;
+  pointer-events: auto;
+}
+.scale em {
+  height: 21px;
+  background: #ee5125;
+  width: 3px;
+  margin-left: -1px;
+}
+.clockbar form.picktime {
+  position: absolute;
+  bottom: 100%;
+  background: white;
+  border-radius: 15px;
+  box-shadow: var(--shadow);
+  padding: 12px;
+  gap: 12px;
+}
+.picktime input {
+  max-width: 280px;
+}
+@media (max-width: 1070px) {
+  .bar.bottom.right {
+    flex-direction: column;
+    bottom: 13px;
+  }
+  .bar.bottom i {
+    display: none;
+  }
+  .ask.working,
+  .ask.working.narrowed {
+    width: 76vw;
+  }
+  .clockbar button {
+    padding: 5px;
+  }
+  .bar .project-name {
+    max-width: 23vw;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+.v-ui tr[aria-selected="true"] {
+  background: #c4ddf370;
+}
+.v-ui .v-stack {
+  display: grid;
+  gap: 16px;
+}
+.v-ui .v-stack > div {
+  min-width: 0;
+}
+.v-ui .v-stack h3 {
+  font-size: 15px;
+  font-weight: 540;
+}
+.v-ui .join-sources {
+  padding: 8px 0;
+  font-size: 12px;
+}
+.v-ui .filter-rows button[aria-pressed="true"] {
+  background: #295985;
+  color: white;
+}
+.v-ui .filter-rows {
+  padding: 8px 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.v-ui .filter-rows small {
+  display: block;
+  margin: 5px 0;
+}
+.v-ui.mobile-past {
+  background: #fbf3e7;
+}
+.v-ui.v-mobile button {
+  min-height: 44px;
+}

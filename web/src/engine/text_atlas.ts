@@ -84,9 +84,9 @@ export class Atlas {
       const c = this.ctx,
         gl = this.gl;
       const font = sans
-        ? `600 ${size}px Inter, system-ui, sans-serif`
+        ? `${size > 14 ? 580 : 470} ${size}px Inter, system-ui, sans-serif`
         : `${icon < 0 ? 500 : 600} ${size}px "JetBrains Mono", "SF Mono", Menlo, monospace`;
-      const pad = icon < 0 ? 0 : 23;
+      const pad = icon < 0 ? 0 : 39;
       c.font = font;
       let value = text;
       if (c.measureText(text).width > width - pad) {
@@ -104,7 +104,7 @@ export class Atlas {
         SIZE,
         Math.ceil((pad + c.measureText(value).width + 4) * density),
       );
-      const h = Math.ceil(Math.max(20, size + 8) * density);
+      const h = Math.ceil(Math.max(icon < 0 ? 20 : 42, size + 8) * density);
       const shelf = this.reserve(w, h, flush);
       c.canvas.width = w;
       c.canvas.height = h;
@@ -114,11 +114,48 @@ export class Atlas {
       c.fillStyle = color;
       c.fillText(value, 2 + pad, h / density / 2 + 0.5);
       if (icon >= 0) {
-        c.translate(2, h / density / 2 - 8);
-        c.strokeStyle = "#c7d0e2";
+        c.translate(17, h / density / 2);
+        c.beginPath();
+        if (icon === 7) c.arc(0, 0, 15, 0, Math.PI * 2);
+        else c.roundRect(-14, -14, 28, 28, icon === 1 ? 4 : 10);
+        const g = c.createLinearGradient(-3, -14, 4, 14);
+        g.addColorStop(0, "#fff");
+        g.addColorStop(1, icon === 3 ? "#d6dde9" : "#edf0f3");
+        c.shadowColor = "#27354344";
+        c.shadowBlur = 3 * density;
+        c.shadowOffsetY = 2 * density;
+        c.fillStyle = g;
+        c.fill();
+        c.shadowColor = "transparent";
+        c.strokeStyle = "#fff";
+        c.lineWidth = 0.7;
+        c.stroke();
+        c.strokeStyle = "#263743";
+        if (icon === 7) {
+          for (let i = 0; i < 60; i++) {
+            c.rotate(Math.PI / 30);
+            c.beginPath();
+            c.moveTo(0, -13);
+            c.lineTo(0, i % 5 === 0 ? -10 : -12);
+            c.stroke();
+          }
+          c.strokeStyle = "#da481d";
+          c.lineWidth = 1;
+          c.beginPath();
+          c.moveTo(0, 0);
+          c.lineTo(5, -6);
+          c.stroke();
+          c.strokeStyle = "#1b2026";
+          c.beginPath();
+          c.moveTo(0, 0);
+          c.lineTo(-7, -1);
+          c.stroke();
+        }
+        c.translate(-8, -8);
+
         c.lineWidth = 1.3;
         c.lineJoin = c.lineCap = "round";
-        c.stroke(new Path2D(icons[icon]));
+        if (icon !== 7) c.stroke(new Path2D(icons[icon]));
       }
       const tile = { x: shelf.x, y: shelf.y, w, h };
       gl.bindTexture(gl.TEXTURE_2D, this.texture);

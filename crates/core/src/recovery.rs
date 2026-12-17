@@ -23,6 +23,7 @@ pub struct RecoveryReport {
 /// Startup recovery sequence (SPEC.md Section 10).
 pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport> {
     use crate::app_contract::{AppError, RetryDecision};
+    crate::prune::recover(engine).await?;
     let boot_id = engine.boot_id.clone();
     let apps = engine.apps.clone();
     let (lost_count, committed_rels, active_box_ids, restored_paused) = engine
@@ -50,10 +51,16 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
                      JOIN executions e ON e.id=a.execution_id JOIN boxes b ON b.id=e.box_id WHERE a.id=?1",
                     [aid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
                 let cfg = queries::get_config_version(conn, &config_id)?;
-                // A live asset draft set cannot be reconstructed as an exact snapshot.
+                // Only an immutable, admitted revision is safe to replay.
+                let saved_assets:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM asset_snapshots WHERE owner=?1)", [eid], |r|r.get(0))?;
+                let guarded=crate::engine::effect_pending(conn,aid)? ||
+                    matches!(app.as_str(),"ai_prompt"|"ai_search") ||
+                    (app=="fetch_data" && (!cfg["method"].as_str().unwrap_or("GET").eq_ignore_ascii_case("GET") || cfg["billable"]==true));
                 let decision = match apps.get(&app) {
+                    _ if guarded => RetryDecision::UncertainOutcome,
+                    Some(_) if app == "asset_table" && saved_assets => RetryDecision::RetryAfterMs(0),
                     Some(handler) if app != "asset_table" => handler.retry_policy(&cfg, &AppError::Transient {
-                        code:"process_restarted".into(), message:"lost lease on restart".into(), retry_after_ms:None
+                        code:"process_restarted".into(), message:"interrupted on restart".into(), retry_after_ms:None
                     }),
                     _ => RetryDecision::NoRetry,
                 };
@@ -102,7 +109,8 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let mut b_stmt = conn.prepare("SELECT id FROM boxes WHERE deleted_at IS NULL")?;
+            let mut b_stmt = conn.prepare("SELECT id FROM boxes WHERE deleted_at IS NULL
+                UNION SELECT substr(rel_path,8,26) FROM asset_evidence WHERE rel_path LIKE 'drafts/%' ")?;
             let boxes: HashSet<String> = b_stmt
                 .query_map([], |r| r.get(0))?
                 .collect::<Result<HashSet<_>, _>>()?;
@@ -139,10 +147,16 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
     let known_rels: HashSet<String> = committed_rels.iter().map(|(_, r, ..)| r.clone()).collect();
     let mut corrupt_ids = Vec::new();
     for (gid, rel, sha, lifecycle) in &committed_rels {
-        if lifecycle != "committed" {continue;}
+        if lifecycle != "committed" {
+            continue;
+        }
         let manifest = engine.fs_store.resolve_rel(rel).join("manifest.json");
-        if !compute_file_sha256(&manifest).is_ok_and(|actual| actual==*sha)
-            || !engine.fs_store.verify_generation_files(rel).unwrap_or(false) {
+        if !compute_file_sha256(&manifest).is_ok_and(|actual| actual == *sha)
+            || !engine
+                .fs_store
+                .verify_generation_files(rel)
+                .unwrap_or(false)
+        {
             corrupt_ids.push(gid.clone());
         }
     }
@@ -151,11 +165,15 @@ pub async fn run_startup_recovery(engine: &Engine) -> CoreResult<RecoveryReport>
     let store_root = engine.fs_store.root().join("store");
     if let Ok(projects) = fs::read_dir(&store_root) {
         for p_entry in projects.flatten() {
-            if !p_entry.file_type()?.is_dir() { continue; }
+            if !p_entry.file_type()?.is_dir() {
+                continue;
+            }
             let p_name = p_entry.file_name().to_string_lossy().to_string();
             if let Ok(boxes) = fs::read_dir(p_entry.path()) {
                 for b_entry in boxes.flatten() {
-                    if !b_entry.file_type()?.is_dir() { continue; }
+                    if !b_entry.file_type()?.is_dir() {
+                        continue;
+                    }
                     let b_name = b_entry.file_name().to_string_lossy().to_string();
                     if let Ok(gens) = fs::read_dir(b_entry.path()) {
                         for g_entry in gens.flatten() {
@@ -259,6 +277,58 @@ fn snapshot_entries(path: &Path) -> CoreResult<Vec<BackupGenEntry>> {
     Ok(entries)
 }
 
+// These paths remain immutable for the lifetime of the corresponding input
+// snapshot. SQLite is the inventory so no second manifest can omit an input.
+fn draft_entries(path: &Path) -> CoreResult<Vec<(String, String)>> {
+    use crate::fs_store::validate_ulid_segment;
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !c
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_evidence'")?
+        .exists([])?
+    {
+        return Ok(Vec::new()); // older backup
+    }
+    let mut stmt = c.prepare(
+        "SELECT rel_path,sha256 FROM asset_drafts WHERE op='upsert' AND rel_path LIKE 'drafts/%'
+        UNION SELECT rel_path,sha256 FROM asset_evidence WHERE rel_path LIKE 'drafts/%' ORDER BY rel_path",
+    )?;
+    let mut entries = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let rel: String = row.get(0)?;
+        if let ["drafts", bid, file] = rel.split('/').collect::<Vec<_>>().as_slice() {
+            validate_ulid_segment(bid)?;
+            validate_ulid_segment(file.strip_suffix(".part").unwrap_or(""))?;
+        } else {
+            return Err(CoreError::Validation(
+                "invalid draft path in snapshot".into(),
+            ));
+        }
+        entries.push((rel, row.get(1)?));
+    }
+    Ok(entries)
+}
+
+fn copy_drafts(src: &Path, dst: &Path, files: &[(String, String)]) -> CoreResult<()> {
+    for (rel, expected) in files {
+        let from = src.join(rel);
+        let dp = dst.join(rel);
+        if !from.symlink_metadata()?.is_file() {
+            return Err(CoreError::Validation("invalid draft file".into()));
+        }
+        if let Some(parent) = dp.parent() {
+            fs::create_dir_all(parent)?
+        }
+        fast_clone_file(&from, &dp)?;
+        if compute_file_sha256(&dp)? != *expected {
+            return Err(CoreError::Validation(format!(
+                "draft checksum mismatch for '{rel}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Consistent online SQLite backup + GC pin barrier + immutable file copy (SPEC.md Section 10).
 pub async fn create_online_backup(
     db: &Database,
@@ -267,7 +337,9 @@ pub async fn create_online_backup(
     dest_dir: &Path,
 ) -> CoreResult<BackupManifest> {
     if dest_dir.exists() && fs::read_dir(dest_dir)?.next().is_some() {
-        return Err(CoreError::Conflict("backup destination is not empty".into()));
+        return Err(CoreError::Conflict(
+            "backup destination is not empty".into(),
+        ));
     }
     fs::create_dir_all(dest_dir)?;
     let backup_id = new_ulid();
@@ -326,6 +398,7 @@ pub async fn create_online_backup(
             }
         }
 
+        copy_drafts(fs_store.root(), dest_dir, &draft_entries(&db_snap_path)?)?;
         let sqlite_sha256 = compute_file_sha256(&db_snap_path)?;
         let manifest = BackupManifest {
             backup_id: backup_id.clone(),
@@ -357,7 +430,9 @@ pub async fn create_online_backup(
 /// Restore a verified backup into a fresh data directory and arm `restored_paused = true`.
 pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<BackupManifest> {
     if target_data_dir.exists() && fs::read_dir(target_data_dir)?.next().is_some() {
-        return Err(CoreError::Conflict("restore destination is not empty".into()));
+        return Err(CoreError::Conflict(
+            "restore destination is not empty".into(),
+        ));
     }
     let manifest_raw = fs::read(backup_dir.join("backup_manifest.json"))?;
     let mut manifest: BackupManifest = serde_json::from_slice(&manifest_raw)?;
@@ -396,11 +471,20 @@ pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<B
         }
     }
 
+    let drafts = draft_entries(&src_db)?;
+    for (rel, sha) in &drafts {
+        if compute_file_sha256(&backup_dir.join(rel))? != *sha {
+            return Err(CoreError::Validation(format!(
+                "backup draft checksum mismatch for '{rel}'"
+            )));
+        }
+    }
     fs::create_dir_all(target_data_dir.join("staging"))?;
     fs::create_dir_all(target_data_dir.join("drafts"))?;
     fs::create_dir_all(target_data_dir.join("store"))?;
     fs::create_dir_all(target_data_dir.join("backups"))?;
 
+    copy_drafts(backup_dir, target_data_dir, &drafts)?;
     let dst_db = target_data_dir.join("auto.sqlite3");
 
     for gen in &manifest.generations {
@@ -431,12 +515,22 @@ pub fn restore_backup(backup_dir: &Path, target_data_dir: &Path) -> CoreResult<B
         "UPDATE executions SET state = 'failed', finished_at = ?1, error_code = 'restored_from_backup' WHERE state = 'running'",
         params![now],
     )?;
+    if conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_effects'")?
+        .exists([])?
+    {
+        conn.execute("UPDATE executions SET error_code='outcome_uncertain' WHERE error_code='restored_from_backup' AND id IN (SELECT execution_id FROM external_effects WHERE state='outcome_uncertain')",[])?;
+    }
+    conn.execute(
+        "UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL",
+        [now],
+    )?;
     queries::set_system_state(&conn, "restored_paused", &serde_json::json!(true))?;
     conn.execute("DELETE FROM file_pins WHERE holder_kind='backup' OR
-        (holder_kind='execution' AND holder_id IN (SELECT id FROM executions WHERE error_code='restored_from_backup'))",[])?;
+        (holder_kind='execution' AND holder_id IN (SELECT id FROM executions WHERE error_code IN ('restored_from_backup','outcome_uncertain')))",[])?;
     conn.commit()?;
     drop(db);
-    fs::rename(tmp,dst_db)?;
+    fs::rename(tmp, dst_db)?;
 
     Ok(manifest)
 }

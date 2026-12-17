@@ -37,6 +37,7 @@ pub struct GraphSnapshot {
 }
 
 struct PeerConn {
+    user_id: String,
     peer_id: u16,
     graph_rev: i64,
     handle: String,
@@ -215,6 +216,7 @@ impl ProjectRoom {
             .ok_or_else(|| CoreError::QueueFull("room full".into()))?;
         let color_idx = (peer_id % 6) as u8;
         let peer = PeerConn {
+            user_id: user.user_id.clone(),
             peer_id,
             graph_rev: snap.project.graph_rev,
             color_idx,
@@ -273,6 +275,8 @@ pub fn build_graph_snapshot(state: &AppState, project_id: &str) -> CoreResult<Gr
 }
 
 pub struct WsHub {
+    pub local_keys: crate::access::LocalKeys,
+    pub presence: tokio::sync::broadcast::Sender<(String, Value)>,
     rooms: DashMap<String, Arc<ProjectRoom>>,
 }
 
@@ -280,6 +284,8 @@ impl WsHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             rooms: DashMap::new(),
+            local_keys: Default::default(),
+            presence: tokio::sync::broadcast::channel(512).0,
         })
     }
     pub fn room(&self, project_id: &str) -> Arc<ProjectRoom> {
@@ -287,6 +293,17 @@ impl WsHub {
             .entry(project_id.to_string())
             .or_insert_with(|| Arc::new(ProjectRoom::new(project_id.to_string())))
             .clone()
+    }
+    pub fn disconnect_user(&self, uid: &str, project: Option<&str>) {
+        for room in self
+            .rooms
+            .iter()
+            .filter(|r| project.is_none_or(|p| p == r.key()))
+        {
+            for peer in room.peers.read().values().filter(|p| p.user_id == uid) {
+                peer.disconnect.cancel();
+            }
+        }
     }
     pub fn total_peers(&self) -> usize {
         self.rooms.iter().map(|r| r.peer_count()).sum()
@@ -558,6 +575,9 @@ pub async fn ws_project_handler(
     else {
         return ApiError::not_found("project not found").into_response();
     };
+    if let Err(e) = crate::access::check(&state, &user, &project.id, false) {
+        return e.into_response();
+    }
     ws.max_message_size(1024 * 1024)
         .max_frame_size(1024 * 1024)
         .on_upgrade(move |socket| {
@@ -611,7 +631,7 @@ async fn handle_ws_connection(
     let cursor_period = Duration::from_nanos(1_000_000_000 / 30);
     let mut next_cursor = tokio::time::Instant::now();
     let mut pending_cursor = None;
-    let mut verify = tokio::time::interval(Duration::from_secs(15));
+    let mut verify = tokio::time::interval(Duration::from_secs(2));
     verify.tick().await;
     let reauthenticate = || async {
         let current = authenticate_headers(&state, auth.as_deref(), cookie.as_deref())
@@ -624,6 +644,7 @@ async fn handle_ws_connection(
             .db
             .read(|conn| queries::get_project(conn, &project_id))
             .ok()??;
+        crate::access::check(&state, &current, &project_id, false).ok()?;
         Some(current)
     };
     loop {
@@ -1380,6 +1401,12 @@ async fn execute(
         return Err(CoreError::Unauthorized(format!("missing scope {scope}")));
     }
     let pid = &room.project_id;
+    if !state
+        .db
+        .read(|c| crate::access::allows(c, user, pid, true))?
+    {
+        return Err(CoreError::Unauthorized("write grant required".into()));
+    }
     if let CancelExec { execution_id }
     | RetryExec { execution_id }
     | SubmitHitl { execution_id, .. } = &cmd
@@ -1671,8 +1698,11 @@ mod tests {
             engine: engine.clone(),
             ws_hub: WsHub::new(),
             no_auth_local: false,
+            headless: false,
+            loopback: true,
             started_at: Instant::now(),
         };
+        crate::access::init(&db).await?;
         let pid = db
             .write(|c| {
                 let u = queries::create_user(c, "operator", "test")?;
@@ -1701,7 +1731,9 @@ mod tests {
                     Some(r#"{"scopes":["projects:read"]}"#),
                     None,
                 )?;
-                Ok(queries::create_project(c, "p", "p", None)?.id)
+                let pid = queries::create_project(c, "p", "p", None)?.id;
+                crate::access::grant(c, &other.id, &pid, Some("operator"))?;
+                Ok(pid)
             })
             .await?;
         state.ws_hub.start_fanout(state.clone());
@@ -1943,6 +1975,7 @@ mod tests {
             room.peers.write().insert(
                 peer_id,
                 PeerConn {
+                    user_id: peer_id.to_string(),
                     peer_id,
                     graph_rev: 0,
                     handle: peer_id.to_string(),
@@ -1988,4 +2021,216 @@ mod tests {
             samples[949]
         );
     }
+}
+
+// V2 sends durable history over both transports. Presence uses a bounded,
+// volatile channel. A slow reader loses pointer samples, never journal entries.
+#[derive(Deserialize, Default)]
+pub struct Resume {
+    #[serde(default, alias = "after_seq")]
+    after: i64,
+}
+struct StreamCursor {
+    state: AppState,
+    id: String,
+    auth: Option<String>,
+    cookie: Option<String>,
+    seq: i64,
+    user: AuthUser,
+}
+impl StreamCursor {
+    fn start(
+        state: AppState,
+        user: AuthUser,
+        headers: &HeaderMap,
+        project: &str,
+        q: Resume,
+    ) -> crate::state::ApiResult<Self> {
+        user.require_scope("projects:read")?;
+        let id = state
+            .db
+            .read(|c| queries::get_project(c, project))?
+            .ok_or_else(|| ApiError::not_found("project"))?
+            .id;
+        crate::access::check(&state, &user, &id, false)?;
+        let value = |name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let seq = headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .unwrap_or(q.after)
+            .max(0);
+        Ok(Self {
+            state,
+            id,
+            auth: value(AUTHORIZATION),
+            cookie: value(COOKIE),
+            seq,
+            user,
+        })
+    }
+    async fn permitted(&self) -> bool {
+        let Ok(u) =
+            authenticate_headers(&self.state, self.auth.as_deref(), self.cookie.as_deref()).await
+        else {
+            return false;
+        };
+        u.user_id == self.user.user_id
+            && u.has_scope("projects:read")
+            && crate::access::check(&self.state, &u, &self.id, false).is_ok()
+            && matches!(self.state.db.read(|c|queries::get_project(c,&self.id)),Ok(Some(p)) if p.id==self.id)
+    }
+    fn poll(&mut self) -> CoreResult<VecDeque<(i64, Value)>> {
+        let events=self.state.db.read(|c|{
+            let mut q=c.prepare_cached("SELECT seq,branch,head,recorded_at_ms,kind,message,actor FROM history_ticks WHERE project_id=? AND seq>? ORDER BY seq ASC LIMIT 128")?;
+            let out=q.query_map(params![self.id,self.seq],|r|{
+                let seq=r.get::<_,i64>(0)?;
+                let b=r.get::<_,String>(1)?;
+                Ok((seq,json!({"type":"event","seq":seq,"branch":b,"cursor":format!("{b}@{seq}"),
+                    "head":r.get::<_,String>(2)?,"recorded_at_ms":r.get::<_,i64>(3)?,
+                    "kind":r.get::<_,String>(4)?,"message":r.get::<_,String>(5)?,"actor":r.get::<_,String>(6)?})))
+            })?.collect::<Result<VecDeque<_>,_>>()?;
+            Ok(out)
+        })?;
+        if let Some((n, _)) = events.back() {
+            self.seq = *n
+        }
+        Ok(events)
+    }
+}
+
+pub async fn events(
+    user: AuthUser,
+    State(s): State<AppState>,
+    Path(project): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<Resume>,
+    headers: HeaderMap,
+) -> crate::state::ApiResult<axum::response::Response> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let mut cursor = StreamCursor::start(s, user, &headers, &project, q)?;
+    if !headers
+        .get("accept")
+        .is_some_and(|v| v.to_str().unwrap_or("").contains("text/event-stream"))
+    {
+        let events: Vec<_> = cursor.poll()?.into_iter().map(|(_, v)| v).collect();
+        return Ok(axum::Json(json!({"events":events,"after_seq":cursor.seq})).into_response());
+    }
+    let batch: VecDeque<(i64, Value)> = Default::default();
+    let stream = futures::stream::unfold((cursor, batch), |(mut cursor, mut batch)| async move {
+        loop {
+            if !cursor.permitted().await {
+                return None;
+            }
+            if let Some((seq, v)) = batch.pop_front() {
+                let event = Event::default().id(seq.to_string()).data(v.to_string());
+                return Some((Ok::<_, std::convert::Infallible>(event), (cursor, batch)));
+            }
+            batch = cursor.poll().ok()?;
+            if batch.is_empty() {
+                tokio::time::sleep(Duration::from_millis(500)).await
+            }
+        }
+    });
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+pub async fn v2_upgrade(
+    ws: WebSocketUpgrade,
+    user: AuthUser,
+    Path(project): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<Resume>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> crate::state::ApiResult<axum::response::Response> {
+    if !origin_allowed(
+        &headers,
+        &state.config.public_url,
+        user.via_api_token || state.no_auth_local,
+    ) {
+        return Err(ApiError::forbidden("invalid WebSocket origin"));
+    }
+    let cursor = StreamCursor::start(state, user, &headers, &project, q)?;
+    Ok(ws
+        .max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| json_socket(socket, cursor)))
+}
+
+async fn deliver(socket: &mut WebSocket, msg: &Value) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            socket.send(Message::Text(msg.to_string()))
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+async fn json_socket(mut socket: WebSocket, mut cursor: StreamCursor) {
+    let send = cursor.state.ws_hub.presence.clone();
+    let mut feed = send.subscribe();
+    let peer = auto_core::new_ulid();
+    let mut tick = tokio::time::interval(Duration::from_millis(400));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last = None::<Instant>;
+    let leave = json!({"type":"leave","peer":peer,"user_id":cursor.user.user_id});
+    if !deliver(
+        &mut socket,
+        &json!({"type":"hello","peer":peer,"project":cursor.id,"after_seq":cursor.seq}),
+    )
+    .await
+    {
+        return;
+    }
+    'session: loop {
+        tokio::select! {
+            _=tick.tick()=>{
+                if !cursor.permitted().await {break}
+                let Ok(batch)=cursor.poll()else{break};
+                for (_,event) in batch {
+                    if !deliver(&mut socket,&event).await {break 'session}
+                }
+            }
+            result=feed.recv()=>{
+                if let Ok((project,v))=result {
+                    if project==cursor.id && v["peer"]!=peer && (!cursor.permitted().await || !deliver(&mut socket,&v).await){break}
+                }
+            }
+            result=socket.next()=>{
+                let Some(Ok(message))=result else {break};
+                let text=match message{Message::Text(t)=>t,Message::Close(_)=>break,_=>continue};
+                let Ok(msg)=serde_json::from_str::<Value>(&text)else{continue};
+                if msg["type"]=="leave"{let _=send.send((cursor.id.clone(),leave.clone()));continue}
+                if msg["type"]!="presence"||last.is_some_and(|t|t.elapsed()<Duration::from_millis(30)){continue}
+                let (Some(x),Some(y))=(msg["x"].as_f64(),msg["y"].as_f64()) else{continue};
+                if x.abs()>1e8||y.abs()>1e8{continue}
+                let selection=msg["selection"].as_str().filter(|s|s.len()<=128);
+                let camera=verified_camera(&msg["camera"]);
+                if !cursor.permitted().await{break}
+                last=Some(Instant::now());
+                let _=send.send((cursor.id.clone(),json!({"type":"presence","peer":peer,"user_id":cursor.user.user_id,"username":cursor.user.username,"x":x,"y":y,"selection":selection,"camera":camera})));
+            }
+        }
+    }
+    let _ = send.send((cursor.id, leave));
+}
+
+fn verified_camera(value: &Value) -> Option<Value> {
+    let (x, y, z) = (
+        value["x"].as_f64()?,
+        value["y"].as_f64()?,
+        value["z"].as_f64()?,
+    );
+    (x.is_finite()
+        && y.is_finite()
+        && x.abs() <= 1e8
+        && y.abs() <= 1e8
+        && (0.01..=10.).contains(&z))
+    .then(|| json!({"x":x,"y":y,"z":z}))
 }

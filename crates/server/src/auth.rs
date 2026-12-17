@@ -2,7 +2,7 @@ use crate::state::{ApiError, ApiResult, AppState};
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use auto_core::db::queries;
-use auto_core::model::User;
+
 use auto_core::vault::{generate_api_token, sha256_hex};
 use auto_core::{new_ulid, now_ms};
 use axum::extract::FromRequestParts;
@@ -35,11 +35,16 @@ pub struct AuthUser {
     pub user_id: String,
     pub username: String,
     pub scopes: Vec<String>,
+    pub role: String,
+    pub projects: Option<Vec<String>>,
     pub csrf_token: Option<String>,
     pub via_api_token: bool,
 }
 
 impl AuthUser {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin" && self.projects.is_none() && self.has_scope("ops:admin")
+    }
     pub fn has_scope(&self, scope: &str) -> bool {
         if !self.via_api_token {
             return true;
@@ -79,6 +84,21 @@ pub async fn authenticate_headers(
     if let Some(ah) = auth_header {
         if let Some(token) = ah.strip_prefix("Bearer ").map(|s| s.trim()) {
             let hash = sha256_hex(token.as_bytes());
+            if let Some(u) = crate::access::control(state, &hash) {
+                let role = state.db.read(|c| crate::access::role(c, &u.id))?;
+                if role != "admin" {
+                    return Err(ApiError::unauthorized("local administrator changed"));
+                }
+                return Ok(AuthUser {
+                    role,
+                    user_id: u.id,
+                    username: u.username,
+                    projects: None,
+                    scopes: vec!["*".into()],
+                    via_api_token: true,
+                    csrf_token: None,
+                });
+            }
             if let Some(s) = state
                 .db
                 .read(|conn| queries::lookup_session(conn, &hash))?
@@ -87,6 +107,8 @@ pub async fn authenticate_headers(
                 let meta: serde_json::Value =
                     serde_json::from_str(s.label.as_deref().unwrap_or(""))
                         .map_err(|_| ApiError::unauthorized("invalid token metadata"))?;
+                let projects = serde_json::from_value(meta["projects"].clone())
+                    .map_err(|_| ApiError::unauthorized("invalid project scopes"))?;
                 let scopes = serde_json::from_value(meta["scopes"].clone()).unwrap_or_default();
                 let now = now_ms();
                 if now - meta["last_used_at"].as_i64().unwrap_or(0) > 60000 {
@@ -96,6 +118,8 @@ pub async fn authenticate_headers(
                     }).await?;
                 }
                 return Ok(AuthUser {
+                    role: state.db.read(|c| crate::access::role(c, &s.user_id))?,
+                    projects,
                     user_id: s.user_id,
                     username: s.username,
                     scopes,
@@ -114,6 +138,8 @@ pub async fn authenticate_headers(
             let sess = state.db.read(|conn| queries::lookup_session(conn, &hash))?;
             if let Some(s) = sess.filter(|s| s.kind == "cookie" && s.label.is_some()) {
                 return Ok(AuthUser {
+                    role: state.db.read(|c| crate::access::role(c, &s.user_id))?,
+                    projects: None,
                     user_id: s.user_id,
                     username: s.username,
                     scopes: vec!["*".into()],
@@ -126,8 +152,10 @@ pub async fn authenticate_headers(
 
     // 3. Explicit --no-auth-local mode (loopback dev convenience)
     if state.no_auth_local {
-        let local_user = ensure_local_operator(state).await?;
+        let local_user = crate::access::owner(state).await?;
         return Ok(AuthUser {
+            role: state.db.read(|c| crate::access::role(c, &local_user.id))?,
+            projects: None,
             user_id: local_user.id,
             username: local_user.username,
             scopes: vec!["*".into()],
@@ -139,26 +167,6 @@ pub async fn authenticate_headers(
     Err(ApiError::unauthorized("authentication required"))
 }
 
-pub async fn ensure_local_operator(state: &AppState) -> ApiResult<User> {
-    if let Some((u, _)) = state
-        .db
-        .read(|conn| queries::get_user_by_username(conn, "local"))?
-    {
-        return Ok(u);
-    }
-    let pw = hash_password(&generate_api_token()).map_err(ApiError::internal)?;
-    let u = state
-        .db
-        .write(move |conn| {
-            if let Some((existing, _)) = queries::get_user_by_username(conn, "local")? {
-                return Ok(existing);
-            }
-            queries::create_user(conn, "local", &pw)
-        })
-        .await?;
-    Ok(u)
-}
-
 #[axum::async_trait]
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
@@ -167,6 +175,9 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(user) = parts.extensions.get::<AuthUser>() {
+            return Ok(user.clone());
+        }
         let auth_hdr = parts
             .headers
             .get(AUTHORIZATION)
@@ -202,12 +213,31 @@ pub async fn create_api_token(
     name: &str,
     scopes: &[String],
     expires_in_days: Option<i64>,
+    projects: Option<Vec<String>>,
 ) -> ApiResult<(String, String)> {
     let raw = generate_api_token();
     let hash = sha256_hex(raw.as_bytes());
     let id = new_ulid();
     let uid = user_id.to_string();
-    let label = serde_json::json!({"id":id,"name":name,"scopes":scopes}).to_string();
+    if let Some(ids) = &projects {
+        if ids.is_empty()
+            || ids.len() > 1024
+            || !state.db.read(|c| {
+                for id in ids {
+                    if queries::get_project(c, id)?.is_none_or(|p| p.id != *id) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?
+        {
+            return Err(ApiError::bad_request(
+                "projects must contain valid project IDs",
+            ));
+        }
+    }
+    let label =
+        serde_json::json!({"id":id,"name":name,"scopes":scopes,"projects":projects}).to_string();
     if expires_in_days.is_some_and(|v| !(1..=36500).contains(&v)) {
         return Err(ApiError::bad_request("invalid expiration"));
     }

@@ -50,6 +50,8 @@ export class SpatialEngine {
     canvas: HTMLCanvasElement,
     graph: any,
     onEvent: (type: string, data: any) => void,
+    readonly historical = false,
+    readonly locked = historical,
   ) {
     this.canvas = canvas;
     this.emit = onEvent;
@@ -90,64 +92,70 @@ export class SpatialEngine {
       },
       options,
     );
-    this.channel = new Channel(graph.project.id, {
-      emit: (type, data) => {
-        if (type === "connected" && !data) {
-          this.controller.cancel();
-          this.roster([]);
-          this.self = 0;
-          for (const [req] of this.pending)
-            this.ack(
-              req,
-              1,
-              "Disconnected before acknowledgment; reconnecting to sync changes",
-            );
-        }
-        this.emit(type, data);
-      },
-      delta: (rev, actor, change) => this.delta(rev, actor, change),
-      roster: (list) => this.roster(list),
-      cursor: (id, _tool, x, y) => {
-        const peer = this.peers.get(id);
-        if (
-          !peer ||
-          !Number.isFinite(x) ||
-          !Number.isFinite(y) ||
-          (!peer.target && x === 0 && y === 0)
-        )
-          return;
-        if (peer.target?.x === x && peer.target.y === y) return;
-        peer.target = { x, y };
-        peer.pos ??= { x, y };
-        this.dirty();
-      },
-      preview: (id, kind, items) => {
-        const peer = this.peers.get(id);
-        if (!peer || kind > 2) return;
-        peer.kind = kind;
-        peer.items = items.flatMap((item) => {
-          const slot = this.slotToIndex[item.slot];
-          return slot === undefined ? [] : [{ ...item, slot }];
-        });
-        this.dirty();
-      },
-      state: (slot, v, p) => this.state(slot, v, p),
-      pulse: (slot, kind, value) => {
-        const id = this.slotToEdge[slot];
-        if (id && Number.isFinite(value) && !this.motion.matches) {
-          this.pulses.push(id, kind, value);
+    this.channel = new Channel(
+      graph.project.id,
+      {
+        emit: (type, data) => {
+          if (type === "connected" && !data) {
+            this.controller.cancel();
+            this.roster([]);
+            this.self = 0;
+            for (const [req] of this.pending)
+              this.ack(
+                req,
+                1,
+                "Disconnected before acknowledgment; reconnecting to sync changes",
+              );
+          }
+          this.emit(type, data);
+        },
+        delta: (rev, actor, change) => this.delta(rev, actor, change),
+        roster: (list) => this.roster(list),
+        cursor: (id, _tool, x, y) => {
+          const peer = this.peers.get(id);
+          if (
+            !peer ||
+            !Number.isFinite(x) ||
+            !Number.isFinite(y) ||
+            (!peer.target && x === 0 && y === 0)
+          )
+            return;
+          if (peer.target?.x === x && peer.target.y === y) return;
+          peer.target = { x, y };
+          peer.pos ??= { x, y };
           this.dirty();
-        }
+        },
+        preview: (id, kind, items) => {
+          const peer = this.peers.get(id);
+          if (!peer || kind > 2) return;
+          peer.kind = kind;
+          peer.items = items.flatMap((item) => {
+            const slot = this.slotToIndex[item.slot];
+            return slot === undefined ? [] : [{ ...item, slot }];
+          });
+          this.dirty();
+        },
+        state: (slot, v, p) => this.state(slot, v, p),
+        pulse: (slot, kind, value) => {
+          const id = this.slotToEdge[slot];
+          if (id && Number.isFinite(value) && !this.motion.matches) {
+            this.pulses.push(id, kind, value);
+            this.dirty();
+          }
+        },
+        stream: (slot, kind, text) => {
+          const id = this.graph.boxes[this.slotToIndex[slot]]?.id;
+          if (id && id === this.focused)
+            this.emit("stream", { id, kind, text });
+        },
+        ack: (req, status, detail) => this.ack(req, status, detail),
       },
-      stream: (slot, kind, text) => {
-        const id = this.graph.boxes[this.slotToIndex[slot]]?.id;
-        if (id && id === this.focused) this.emit("stream", { id, kind, text });
-      },
-      ack: (req, status, detail) => this.ack(req, status, detail),
-    });
+      historical,
+    );
     this.channel.revision = graph.project.graph_rev;
   }
 
+  readonly readings = new Map<string, string>();
   private replace(g: Snapshot) {
     const old = this.graph;
     this.graph = g;
@@ -278,6 +286,8 @@ export class SpatialEngine {
       last_duration_us: v.getUint32(p + 20, true),
       cost_microusd: v.getUint32(p + 24, true),
     };
+    if (s.state !== old?.state || s.gen_seq !== old?.gen_seq)
+      this.readings.delete(b.id);
     if (s.state !== 3) s.pending_hitl = 0;
     if (s.state === 0 || s.state >= 5) s.active_execution_id = null;
     this.graph.box_states[b.id] = s;
@@ -347,6 +357,7 @@ export class SpatialEngine {
   }
   command(cmd: any) {
     if (this.disposed) return;
+    if (this.locked) return this.emit("error", "Read-only view");
     const box = this.space.boxes.get(cmd.box_id);
     if (box && cmd.expected_config_rev == null)
       cmd = { ...cmd, expected_config_rev: box.config_rev };
@@ -362,7 +373,16 @@ export class SpatialEngine {
     else if (!this.channel.send(frame))
       this.ack(req, 1, "Project is disconnected");
   }
+  loadSnapshot(g: any) {
+    if (!this.historical) throw Error("Not a history viewer");
+    this.controller.cancel();
+    this.readings.clear();
+    this.replace({ ...g, box_slots: {}, edge_slots: {} });
+    this.dirty();
+  }
   run(id: string) {
+    if (this.locked) return this.select(id);
+
     if (this.space.boxes.get(id)?.app_id === "input_form") {
       this.select(id);
       this.emit("open", id);
@@ -423,6 +443,8 @@ export class SpatialEngine {
         moving = true;
       }
     }
+    if (this.graph.boxes.length <= 80)
+      this.canvas.dispatchEvent(new Event("worldchange"));
     const result = this.renderer.render(
       this.camera,
       this.graph,
@@ -433,6 +455,8 @@ export class SpatialEngine {
       this.peers.values(),
       now,
       reduced,
+      this.locked,
+      this.readings,
     );
     if (moving || result.animated) this.dirty();
     else if (result.ticking)

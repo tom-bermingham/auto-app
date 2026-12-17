@@ -113,10 +113,10 @@ export class Channel {
   private url: string;
   private sink: Sink;
 
-  constructor(project: string, sink: Sink) {
+  constructor(project: string, sink: Sink, readOnly = false) {
     this.sink = sink;
     this.url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/projects/${encodeURIComponent(project)}`;
-    this.connect();
+    if (!readOnly) this.connect();
   }
   private connect() {
     const ws = (this.ws = new WebSocket(this.url));

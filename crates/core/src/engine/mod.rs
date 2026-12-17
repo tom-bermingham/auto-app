@@ -1,5 +1,9 @@
 pub mod dag;
+mod effects;
 mod fan_in;
+pub(crate) use effects::pending as effect_pending;
+pub use effects::{reconcile_effect, DispatchGuard};
+pub use fan_in::{init, validate_inputs};
 
 use crate::app_contract::*;
 use crate::db::{queries, Database};
@@ -104,6 +108,15 @@ pub struct RunRequest {
     pub form_payload: Option<serde_json::Value>,
 }
 
+/// Preconditions captured together with the Transform draft preview.
+/// Every active alias must be present, including absent optional inputs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SaveRun {
+    pub expected_head: String,
+    pub expected_inputs: std::collections::BTreeMap<String, Option<String>>,
+    pub config: serde_json::Value,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RunAccepted {
     pub execution_id: String,
@@ -204,7 +217,7 @@ impl Engine {
         self.db.read(queries::is_restored_paused)
     }
 
-    /// Spawn background services (timer scheduler, outbox sweeper, pin-safe GC, WAL checkpoint).
+    /// Spawn background services (timer scheduler, outbox sweeper, WAL checkpoint).
     pub fn start_background_services(self: &Arc<Self>) {
         // 1. Timer Scheduler loop
         let eng = self.clone();
@@ -215,27 +228,26 @@ impl Engine {
         // 2. Outbox delivery sweeper (catches any delayed/recovered outbox rows)
         let eng = self.clone();
         tokio::spawn(async move {
-            let mut recover_queue = true;
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
                     _ = eng.shutdown_token.cancelled() => break,
                     _ = interval.tick() => {
                         if eng.is_restored_paused().unwrap_or(true) {
-                            recover_queue = true;
+
                             continue;
                         }
                         // Delivery and enqueue commit together, but a crash can lose
                         // the in-memory notification after that commit.
-                        if recover_queue {
+                        {
                             match eng.db.read(|conn| {
-                                let mut stmt = conn.prepare("SELECT DISTINCT box_id FROM executions WHERE state = 'queued'")?;
+                                let mut stmt = conn.prepare("SELECT DISTINCT e.box_id FROM executions e JOIN boxes b ON b.id=e.box_id WHERE e.state='queued' AND b.enabled=1 AND b.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM project_state ps WHERE ps.project_id=e.project_id AND ps.paused=1)")?;
                                 let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
                                 Ok(ids)
                             }) {
                                 Ok(ids) => {
                                     for id in ids { eng.wake_box_actor(&id); }
-                                    recover_queue = false;
+
                                 }
                                 Err(e) => tracing::error!("Could not recover queued executions: {e}"),
                             }
@@ -249,7 +261,7 @@ impl Engine {
             }
         });
 
-        // 3. Pin-safe GC & WAL checkpoint loop
+        // 3. WAL checkpoint loop
         let eng = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -257,7 +269,7 @@ impl Engine {
                 tokio::select! {
                     _ = eng.shutdown_token.cancelled() => break,
                     _ = interval.tick() => {
-                        let _ = eng.run_gc_pass().await;
+                        // Retain history until explicit pruning.
                         let _ = eng.db.checkpoint_wal().await;
                     }
                 }
@@ -293,6 +305,39 @@ impl Engine {
         req: RunRequest,
         token_hash: Option<String>,
     ) -> CoreResult<RunAccepted> {
+        self.admit(req, token_hash, None).await
+    }
+
+    /// Save local Transform settings and admit against the exact previewed inputs.
+    /// Any admission error also rolls back the edit, revision and audit entry.
+    pub async fn save_and_run(
+        self: &Arc<Self>,
+        req: RunRequest,
+        edit: SaveRun,
+    ) -> CoreResult<RunAccepted> {
+        if !matches!(req.cause, TriggerCause::Manual)
+            || req.expected_config_rev.is_none()
+            || req
+                .idempotency_key
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            || req.form_payload.is_some()
+        {
+            return Err(CoreError::Validation(
+                "Save & run requires a manual request, config revision and idempotency key".into(),
+            ));
+        }
+        self.admit(req, None, Some(edit)).await
+    }
+
+    async fn admit(
+        self: &Arc<Self>,
+        req: RunRequest,
+        token_hash: Option<String>,
+        edit: Option<SaveRun>,
+    ) -> CoreResult<RunAccepted> {
         let t0 = Instant::now();
         if self.shutting_down.load(Ordering::Relaxed) {
             return Err(CoreError::Conflict("server is shutting down".into()));
@@ -306,12 +351,28 @@ impl Engine {
         let apps = self.apps.clone();
         let per_box_cap = self.config.per_box_queue_cap as i64;
         let global_cap = self.config.global_trigger_watermark as i64;
+        let fingerprint = sha256_hex(&serde_json::to_vec(&(
+            &req.actor_user_id,
+            req.cause,
+            &req.form_payload,
+            req.expected_config_rev,
+        ))?);
+        let fingerprint = match &edit {
+            Some(change) => {
+                sha256_hex(&serde_json::to_vec(&("save_and_run", fingerprint, change))?)
+            }
+            None => fingerprint,
+        };
+        let keys = self
+            .db
+            .read(|c| fan_in::manual_keys(c, &self.fs_store, &req.box_id))?;
         let req_clone = req.clone();
+        let store = self.fs_store.clone();
 
         let (accepted, project_id, event_opt, app_id, box_id_ret) = self
             .db
             .write(move |conn| {
-                let b = queries::get_box(conn, &req_clone.box_id)?
+                let mut b = queries::get_box(conn, &req_clone.box_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("box '{}'", req_clone.box_id)))?;
                 if let Some(hash) = token_hash {
                     consume_form_link(conn,&hash,&b.id)?;
@@ -319,21 +380,6 @@ impl Engine {
                         return Err(CoreError::Conflict("form now requires review".into()));
                     }
                 }
-                if !b.enabled {
-                    return Err(CoreError::Validation(format!(
-                        "box '{}' is disabled",
-                        b.name
-                    )));
-                }
-                if let Some(exp) = req_clone.expected_config_rev {
-                    if b.config_rev != exp {
-                        return Err(CoreError::Conflict(format!(
-                            "box config revision mismatch: expected {}, actual {}",
-                            exp, b.config_rev
-                        )));
-                    }
-                }
-
                 // Scoped idempotency check
                 if let Some(ref ikey) = req_clone.idempotency_key {
                     let existing: Option<(String, String, String)> = conn
@@ -348,6 +394,14 @@ impl Engine {
                         )
                         .optional()?;
                     if let Some((eid, tid, trace)) = existing {
+                        let prior = conn.query_row(
+                            "SELECT fingerprint FROM run_keys WHERE trigger_id=?1",
+                            [&tid], |r| r.get::<_, String>(0),
+                        ).optional()?;
+                        if prior.is_some_and(|f| f != fingerprint) {
+                            return Err(CoreError::Conflict("idempotency_conflict".into()));
+                        }
+
                         return Ok((
                             RunAccepted {
                                 execution_id: eid,
@@ -364,9 +418,24 @@ impl Engine {
                     }
                 }
 
-                // Queue & global watermarks
+                if !b.enabled {
+                    return Err(CoreError::Validation(format!(
+                        "box '{}' is disabled",
+                        b.name
+                    )));
+                }
+                if let Some(exp) = req_clone.expected_config_rev {
+                    if b.config_rev != exp {
+                        return Err(CoreError::Conflict(format!(
+                            "box config revision mismatch: expected {}, actual {}",
+                            exp, b.config_rev
+                        )));
+                    }
+                }
+
+                fan_in::check_active(conn,&b.project_id)?; // Queue & global watermarks
                 let box_queued: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM executions WHERE box_id = ?1 AND state IN ('queued', 'running')",
+                    "SELECT COUNT(*) FROM executions WHERE box_id = ?1 AND state IN ('queued', 'running','waiting_human','waiting_inputs')",
                     params![b.id],
                     |r| r.get(0),
                 )?;
@@ -377,7 +446,7 @@ impl Engine {
                     )));
                 }
                 let global_queued: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM executions WHERE state IN ('queued', 'running')",
+                    "SELECT COUNT(*) FROM executions WHERE state IN ('queued', 'running','waiting_human','waiting_inputs')",
                     [],
                     |r| r.get(0),
                 )?;
@@ -388,10 +457,34 @@ impl Engine {
                     )));
                 }
 
+                if let Some(change) = &edit {
+                    if b.app_id != "transform_data" || !change.config.is_object() {
+                        return Err(CoreError::Validation("Save & run expects a Transform configuration".into()));
+                    }
+                    let head: String = conn.query_row(
+                        "SELECT head FROM history_branches WHERE project_id=?1 AND name='main'",
+                        [&b.project_id], |r| r.get(0),
+                    )?;
+                    if head != change.expected_head {
+                        return Err(CoreError::Conflict("stale_head".into()));
+                    }
+                    if b.config["inputs"] != change.config["inputs"] || b.config["matching"] != change.config["matching"] {
+                        return Err(CoreError::Validation("Edit input policies separately before preview".into()));
+                    }
+                    let mut inputs = std::collections::BTreeMap::new();
+                    for edge in queries::incoming_data_edges(conn, &b.id)? {
+                        let generation = queries::get_box(conn, &edge.source_box_id)?
+                            .and_then(|source| source.current_generation_id);
+                        inputs.insert(edge.alias, generation);
+                    }
+                    if inputs != change.expected_inputs {
+                        return Err(CoreError::Conflict("stale_inputs".into()));
+                    }
+                }
                 let app = apps
                     .get(&b.app_id)
                     .ok_or_else(|| CoreError::Internal(format!("unknown app '{}'", b.app_id)))?;
-                app.validate_config(&b.config)
+                app.validate_config(edit.as_ref().map_or(&b.config, |change| &change.config))
                     .map_err(|e| CoreError::Validation(e.to_string()))?;
 
                 // Pin current committed upstream inputs from all enabled incoming data edges
@@ -413,21 +506,30 @@ impl Engine {
                 let mut missing_sources = Vec::new();
                 let mut ord: i64 = 0;
 
+                let mut chosen = None;
                 for edge in &in_edges {
+                    let before = ord;
                     let src_box = queries::get_box(conn, &edge.source_box_id)?;
                     let Some(src_box) = src_box else {
-                        missing_sources.push(edge.alias.clone());
+                        if fan_in::required(&b.config, edge) {
+                            missing_sources.push(edge.alias.clone());
+                        }
                         continue;
                     };
                     let Some(src_gen_id) = src_box.current_generation_id else {
-                        missing_sources.push(edge.alias.clone());
+                        if fan_in::required(&b.config, edge) {
+                            missing_sources.push(edge.alias.clone());
+                        }
                         continue;
                     };
                     let gen_rec = queries::get_generation(conn, &src_gen_id)?;
                     if gen_rec.as_ref().map(|g| g.lifecycle.as_str()) != Some("committed") {
-                        missing_sources.push(edge.alias.clone());
+                        if fan_in::required(&b.config, edge) {
+                            missing_sources.push(edge.alias.clone());
+                        }
                         continue;
                     }
+                    fan_in::check_key(&b, edge, &src_gen_id, &keys, &mut chosen)?;
                     let files = queries::list_generation_files(conn, &src_gen_id)?;
                     for f in files {
                         if dag::file_matches_edge_filter(
@@ -446,6 +548,9 @@ impl Engine {
                             ord += 1;
                         }
                     }
+                    if ((ord - before) as u64) < fan_in::minimum(&b.config, edge) {
+                        return Err(CoreError::Validation(format!("input_empty: {}", edge.alias)));
+                    }
                 }
 
                 if !missing_sources.is_empty() {
@@ -453,6 +558,19 @@ impl Engine {
                         "missing committed upstream output from: {}",
                         missing_sources.join(", ")
                     )));
+                }
+
+                // Manual matching keys were pre-read against the old config ID.
+                // Keep that exact ID through validation, then pin the new revision.
+                if let Some(change) = edit {
+                    b = queries::update_box_config(
+                        conn, &b.id, req_clone.expected_config_rev, &change.config, None, None, None,
+                    )?.0;
+                    queries::append_event(
+                        conn, &b.project_id, Some(&b.id), None, None,
+                        req_clone.actor_user_id.as_deref(), "box.saved", None, None,
+                        &serde_json::json!({"config_rev": b.config_rev, "cause": "save_and_run"}),
+                    )?;
                 }
 
                 let now = now_ms();
@@ -494,6 +612,13 @@ impl Engine {
                     ],
                 )?;
 
+                fan_in::snapshot_assets(conn,&b,&exec_id)?;
+                if let Some(payload)=&req_clone.form_payload {
+                    if b.app_id=="input_form" {fan_in::pin_uploads(conn,&store,&b.id,payload)?;}
+                }
+                if req_clone.idempotency_key.is_some() {
+                    conn.execute("INSERT INTO run_keys VALUES (?1,?2)", params![trigger_id, fingerprint])?;
+                }
                 let mut pinned_gens = std::collections::HashSet::new();
                 for (eid, ealias, palias, gid, fid, o) in &pinned_inputs {
                     conn.execute(
@@ -591,16 +716,33 @@ impl Engine {
             return Err(CoreError::RestoredPaused);
         }
         let prior_id = prior_execution_id.to_string();
+        let box_cap = self.config.per_box_queue_cap as i64;
+        let host_cap = self.config.global_trigger_watermark as i64;
         let store = self.fs_store.clone();
         let (accepted, box_id, project_id) = self
             .db
             .write(move |conn| {
                 let prior = queries::get_execution(conn, &prior_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("execution '{prior_id}'")))?;
+                if !prior.state.is_terminal() {
+                    return Err(CoreError::Conflict("Cannot retry active work".into()));
+                }
                 if !queries::get_box(conn, &prior.box_id)?.is_some_and(|b| b.enabled) {
                     return Err(CoreError::Conflict("box is disabled or deleted".into()));
                 }
+                if conn.query_row("SELECT EXISTS(SELECT 1 FROM external_effects WHERE execution_id=?1)",[&prior_id],|r|r.get::<_,bool>(0))? {
+                    return Err(CoreError::Conflict("External operation already attempted. Inspect its receipt and explicitly request a new operation.".into()));
+                }
+                let (local, host): (i64, i64) = conn.query_row(
+                    "SELECT COUNT(*) FILTER (WHERE box_id=?1), COUNT(*) FROM executions
+                     WHERE state IN ('queued','running','waiting_inputs','waiting_human')",
+                     [&prior.box_id], |r| Ok((r.get(0)?, r.get(1)?))
+                )?;
+                if local >= box_cap || host >= host_cap {
+                    return Err(CoreError::QueueFull("retry queue saturated".into()));
+                }
                 let prior_inputs = queries::list_execution_inputs(conn, &prior_id)?;
+                fan_in::check_active(conn, &prior.project_id)?;
                 let prior_trigger = queries::get_trigger(conn, &prior.trigger_id)?;
 
                 // Verify every pinned generation is still committed on disk
@@ -645,6 +787,7 @@ impl Engine {
                     ],
                 )?;
 
+                conn.execute("INSERT INTO asset_snapshots SELECT ?1,generation_id,drafts_json FROM asset_snapshots WHERE owner=?2",params![exec_id, prior.id])?;
                 let mut pinned = std::collections::HashSet::new();
                 for inp in &prior_inputs {
                     conn.execute(
@@ -735,7 +878,7 @@ impl Engine {
                 let ex = queries::get_execution(conn, &eid)?
                     .ok_or_else(|| CoreError::NotFound(format!("execution '{eid}'")))?;
                 if let Some(hash) = review_token {
-                    if ex.state != ExecutionState::WaitingHuman {
+                    fan_in::check_active(conn,&ex.project_id)?; if ex.state != ExecutionState::WaitingHuman {
                         return Err(CoreError::Conflict("review no longer pending".into()));
                     }
                     consume_form_link(conn, &hash, &ex.box_id)?;
@@ -757,7 +900,7 @@ impl Engine {
                 }
                 conn.execute("UPDATE triggers SET state='cancelled' WHERE id=?1",[&ex.trigger_id])?;
                 conn.execute(
-                    "UPDATE executions SET state = 'cancelled', finished_at = ?1, error_code = 'cancelled' WHERE id = ?2",
+                    "UPDATE executions SET state = 'cancelled', finished_at = ?1, error_code = CASE WHEN EXISTS(SELECT 1 FROM external_effects WHERE execution_id=?2 AND state='intent') THEN 'outcome_uncertain' ELSE 'cancelled' END WHERE id = ?2",
                     params![now, ex.id],
                 )?;
                 conn.execute(
@@ -832,20 +975,32 @@ impl Engine {
         }
         let eid = execution_id.to_string();
         let payload_str = serde_json::to_string(&form_payload)?;
+        let store = self.fs_store.clone();
         let box_id = self
             .db
             .write(move |conn| {
                 let ex = queries::get_execution(conn, &eid)?
                     .ok_or_else(|| CoreError::NotFound(format!("execution '{eid}'")))?;
-                if let Some(hash) = token_hash {
-                    consume_form_link(conn, &hash, &ex.box_id)?;
+                if let Some(ref hash) = token_hash {
+                    consume_form_link(conn, hash, &ex.box_id)?;
                 }
+                fan_in::check_active(conn, &ex.project_id)?;
+                fan_in::pin_uploads(conn, &store, &ex.box_id, &form_payload)?;
                 if ex.state != ExecutionState::WaitingHuman {
                     return Err(CoreError::Conflict(format!(
                         "execution '{}' is in state '{}', expected 'waiting_human'",
                         eid,
                         ex.state.as_str()
                     )));
+                }
+                if crate::review::decide(
+                    conn,
+                    &ex,
+                    actor_user_id.as_deref(),
+                    token_hash.as_deref(),
+                    &form_payload,
+                )? {
+                    return Ok(ex.box_id);
                 }
                 conn.execute(
                     "UPDATE triggers SET payload_json = ?1 WHERE id = ?2",
@@ -915,7 +1070,7 @@ impl Engine {
                 .read(|conn| {
                     let row = conn
                         .query_row(
-                            "SELECT id FROM executions WHERE box_id = ?1 AND state = 'queued' ORDER BY queued_at ASC, rowid ASC LIMIT 1",
+                            "SELECT id FROM executions WHERE box_id = ?1 AND state = 'queued' AND EXISTS(SELECT 1 FROM boxes WHERE id=?1 AND enabled=1 AND deleted_at IS NULL) AND NOT EXISTS (SELECT 1 FROM project_state s WHERE s.project_id=executions.project_id AND s.paused=1) ORDER BY queued_at ASC, rowid ASC LIMIT 1",
                             params![box_id],
                             |r| r.get::<_, String>(0),
                         )
@@ -975,15 +1130,31 @@ impl Engine {
         if box_node.app_id == "input_form" {
             let has_in_data = self
                 .db
-                .read(|c| queries::incoming_data_edges(c, &box_node.id))
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-            let has_submission = trigger
-                .payload_json
-                .as_ref()
-                .and_then(|v| v.get("values"))
-                .is_some();
-            if has_in_data && !has_submission {
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM execution_inputs WHERE execution_id=?1)
+                 OR EXISTS(SELECT 1 FROM delivery_plan WHERE execution_id=?1 AND edges_json!='[]')",
+                        [&exec.id],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap_or(true);
+            // Manual payloads and retries cannot create an approval.
+            let requires_review = self
+                .db
+                .read(|c| {
+                    Ok(queries::get_config_version(c, &exec.config_version_id)?["review"] == true)
+                })
+                .unwrap_or(true);
+            let has_submission = if requires_review {
+                self.db.read(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM review_decisions WHERE execution_id=? AND decision='approve')",[&exec.id],|r|r.get(0))?)).unwrap_or(false)
+            } else {
+                trigger
+                    .payload_json
+                    .as_ref()
+                    .is_some_and(|v| v.get("values").is_some())
+            };
+            if (requires_review || has_in_data) && !has_submission {
                 let eid = exec.id.clone();
                 let pid = exec.project_id.clone();
                 let bid = exec.box_id.clone();
@@ -995,6 +1166,7 @@ impl Engine {
                             "UPDATE executions SET state = 'waiting_human' WHERE id = ?1 AND state = 'queued'",
                             params![eid],
                         )?;
+                        crate::review::prepare(conn,&eid)?;
                         queries::append_event(
                             conn,
                             &pid,
@@ -1057,17 +1229,18 @@ impl Engine {
             attempt_no += 1;
             let attempt_id = new_ulid();
             let boot_id = self.boot_id.clone();
-            let lease_ms = self.config.lease_duration_ms;
+
             let eid = exec.id.clone();
             let bid = exec.box_id.clone();
             let pid = exec.project_id.clone();
             let trace_id = exec.trace_id.clone();
             let aid_clone = attempt_id.clone();
 
-            // Step 7: Atomically claim fence + lease, clear `current_generation_id`, mark running
+            // Step 7: Atomically claim fence, clear `current_generation_id`, mark running
             let claim_res = self
                 .db
                 .write(move |conn| {
+                    fan_in::check_active(conn, &pid)?;
                     let cur_state: Option<String> = conn
                         .query_row(
                             "SELECT state FROM executions WHERE id = ?1",
@@ -1095,7 +1268,7 @@ impl Engine {
                     conn.execute(
                         "INSERT INTO attempts (id, execution_id, attempt_no, boot_id, fence, lease_expires_at, started_at, state)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running')",
-                        params![aid_clone, eid, attempt_no, boot_id, fence, now + lease_ms, now],
+                        params![aid_clone, eid, attempt_no, boot_id, fence, 0, now],
                     )?;
                     queries::append_event(
                         conn,
@@ -1139,32 +1312,6 @@ impl Engine {
                 file_count: 0,
                 last_duration_us: 0,
                 cost_microusd: 0,
-            });
-
-            // Prepare lease heartbeat.
-            let hb_cancel = cancel_tok.clone();
-            let hb_db = self.db.clone();
-            let hb_aid = attempt_id.clone();
-            let hb_interval = self.config.heartbeat_interval_ms;
-            let hb_lease = self.config.lease_duration_ms;
-            let hb_task = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(hb_interval));
-                tick.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = hb_cancel.cancelled() => break,
-                        _ = tick.tick() => {
-                            let aid = hb_aid.clone();
-                            let _ = hb_db.write(move |conn| {
-                                conn.execute(
-                                    "UPDATE attempts SET lease_expires_at = ?1 WHERE id = ?2 AND state = 'running'",
-                                    params![now_ms() + hb_lease, aid],
-                                )?;
-                                Ok(())
-                            }).await;
-                        }
-                    }
-                }
             });
 
             // Live stream forwarder task -> ring buffer + WS broadcast
@@ -1231,7 +1378,8 @@ impl Engine {
                     let aid = attempt_id.clone();
                     let gid = generation_id.clone();
                     let files = std::mem::take(&mut output.staged_files);
-                    // Keep the lease alive while queued for the blocking filesystem pool.
+
+                    let _gc_reader = self.gc_barrier.read().await;
                     let fs_slot = self.fs_sem.clone().acquire_owned().await.ok();
                     let promoted = tokio::task::spawn_blocking(move || {
                         let _slot = fs_slot;
@@ -1245,7 +1393,7 @@ impl Engine {
                     })
                     .await
                     .unwrap_or_else(|err| Err(CoreError::Internal(err.to_string())));
-                    hb_task.abort();
+
                     match promoted {
                         Ok(prom) => {
                             let total_bytes: i64 =
@@ -1363,6 +1511,7 @@ impl Engine {
                                         for target in resolved_slots.values_mut() {
                                             target.generation_id = gid.clone();
                                         }
+                                        crate::review::publish(conn,&eid,&resolved_slots)?;
                                         queries::update_capability_slots(
                                             conn,
                                             &pi.capability_id,
@@ -1378,7 +1527,7 @@ impl Engine {
                                     if !drafts.is_empty() {
                                         let mut remove=conn.prepare_cached("DELETE FROM asset_drafts WHERE box_id=?1 AND id=?2")?;
                                         for draft in drafts {
-                                            if remove.execute(params![bid,draft.id])?==1 && !draft.rel_path.is_empty() {
+                                            if remove.execute(params![bid,draft.id])?==1 && !draft.rel_path.is_empty() && !conn.query_row("SELECT EXISTS(SELECT 1 FROM asset_evidence WHERE rel_path=?1)",[&draft.rel_path],|r|r.get::<_,bool>(0))? {
                                                 draft_rels.push(draft.rel_path);
                                             }
                                         }
@@ -1413,6 +1562,7 @@ impl Engine {
                                     )?;
 
                                     // Insert transactional outbox rows for every enabled outgoing edge!
+                                    fan_in::offer(conn, &bid, &gid)?;
                                     let out_edges = queries::outgoing_enabled_edges(conn, &bid)?;
                                     let mut edge_ids = Vec::with_capacity(out_edges.len());
                                     for oe in out_edges {
@@ -1423,6 +1573,7 @@ impl Engine {
                                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9, ?9)",
                                             params![ob_id, pid, ev_seq, bid, gid, oe.id, oe.dest_box_id, dedupe, now],
                                         )?;
+                                        fan_in::plan(conn, &ob_id, &oe, &gid)?;
                                         edge_ids.push((oe.id, oe.kind));
                                     }
 
@@ -1538,7 +1689,6 @@ impl Engine {
                     return;
                 }
                 Err((staging_opt, app_err)) => {
-                    hb_task.abort();
                     if let Some(st) = staging_opt {
                         st.cleanup();
                     }
@@ -1550,7 +1700,12 @@ impl Engine {
                         .read(|c| queries::get_config_version(c, &exec.config_version_id))
                         .unwrap_or(serde_json::json!({}));
                     let decision = app.retry_policy(&cfg, &app_err);
-                    let can_retry = matches!(decision, RetryDecision::RetryAfterMs(_))
+                    let uncertain = self
+                        .db
+                        .read(|c| effects::pending(c, &attempt_id))
+                        .unwrap_or(true);
+                    let can_retry = !uncertain
+                        && matches!(decision, RetryDecision::RetryAfterMs(_))
                         && attempt_no < max_attempts
                         && !cancel_tok.is_cancelled();
 
@@ -1632,18 +1787,35 @@ impl Engine {
                 )
             })?;
 
-        let required = app.ports().inputs.iter().any(|p| p.kind == EdgeKind::Data && p.required);
+        let required = app
+            .ports()
+            .inputs
+            .iter()
+            .any(|p| p.kind == EdgeKind::Data && p.required);
         let min_files = config["min_files"].as_u64().unwrap_or(u64::from(required));
         if (raw_inputs.len() as u64) < min_files {
-            return Err((None, AppError::Validation(format!(
-                "input requires at least {min_files} file(s), got {}", raw_inputs.len()
-            ))));
+            return Err((
+                None,
+                AppError::Validation(format!(
+                    "input requires at least {min_files} file(s), got {}",
+                    raw_inputs.len()
+                )),
+            ));
         }
         let mut input_handles = Vec::with_capacity(raw_inputs.len());
         for ri in raw_inputs {
             let f = self
                 .db
-                .read(|c| queries::get_file_record(c, &ri.file_id))
+                .read(|c| {
+                    if !queries::get_generation(c, &ri.source_generation_id)?
+                        .is_some_and(|g| g.lifecycle == "committed")
+                    {
+                        return Err(CoreError::PayloadPurged(
+                            "input generation unavailable".into(),
+                        ));
+                    }
+                    queries::get_file_record(c, &ri.file_id)
+                })
                 .map_err(|e| {
                     (
                         None,
@@ -1682,31 +1854,46 @@ impl Engine {
             });
         }
 
+        let snapshot = self.db.read(|c| fan_in::assets(c, &exec.id)).map_err(|e| {
+            (
+                None,
+                AppError::Permanent {
+                    code: "asset_snapshot".into(),
+                    message: e.to_string(),
+                },
+            )
+        })?;
+        let last_gid = snapshot
+            .as_ref()
+            .map_or(box_node.last_success_generation_id.as_ref(), |(last, _)| {
+                last.as_ref()
+            });
         // Previous generation files (used by `asset_table` for zero-copy reflink retention)
-        let prev_gen_files: Vec<(FileRecord, PathBuf)> =
-            if let Some(ref last_gid) = box_node.last_success_generation_id {
-                self.db
-                    .read(|c| queries::list_generation_files(c, last_gid))
-                    .map_err(|e| {
-                        (
-                            None,
-                            AppError::Permanent {
-                                code: "generation_read".into(),
-                                message: e.to_string(),
-                            },
-                        )
-                    })?
-                    .into_iter()
-                    .map(|f| {
-                        let p = self.fs_store.resolve_rel(&f.rel_path);
-                        (f, p)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let prev_gen_files: Vec<(FileRecord, PathBuf)> = if let Some(last_gid) = last_gid {
+            self.db
+                .read(|c| queries::list_generation_files(c, last_gid))
+                .map_err(|e| {
+                    (
+                        None,
+                        AppError::Permanent {
+                            code: "generation_read".into(),
+                            message: e.to_string(),
+                        },
+                    )
+                })?
+                .into_iter()
+                .map(|f| {
+                    let p = self.fs_store.resolve_rel(&f.rel_path);
+                    (f, p)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let drafts = if box_node.app_id == "asset_table" {
+        let drafts = if let Some((_, d)) = snapshot {
+            d
+        } else if box_node.app_id == "asset_table" {
             self.db
                 .read(|c| queries::list_asset_drafts(c, &box_node.id))
                 .map_err(|e| {
@@ -1734,6 +1921,7 @@ impl Engine {
 
         let redactor = Arc::new(SecretRedactor::new());
         let secrets = Arc::new(DbSecretResolver {
+            provider_tool: matches!(box_node.app_id.as_str(), "ai_prompt" | "ai_search"),
             db: self.db.clone(),
             vault: self.vault.clone(),
             project_id: exec.project_id.clone(),
@@ -1770,11 +1958,28 @@ impl Engine {
                 }
             });
 
+        let fixture_index = if config["url"] == "fixture:readings" {
+            Some(
+                self.db
+                    .read(|c| {
+                        Ok(c.query_row(
+                            "SELECT COUNT(*) FROM generations WHERE box_id=?",
+                            [&exec.box_id],
+                            |r| r.get::<_, i64>(0),
+                        )?)
+                    })
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
         let trig_meta = TriggerMeta {
             trigger_id: trigger.id.clone(),
             cause: trigger.cause,
             trace_id: trigger.trace_id.clone(),
-            payload: trigger.payload_json.clone(),
+            payload: fixture_index
+                .map(|idx| serde_json::json!({"index":idx}))
+                .or_else(|| trigger.payload_json.clone()),
             scheduled_at_ms: trigger
                 .payload_json
                 .as_ref()
@@ -1783,6 +1988,7 @@ impl Engine {
         };
 
         let mut ctx = ExecutionContext {
+            dispatch: Some(DispatchGuard(self.db.clone())),
             project_id: &exec.project_id,
             box_id: &exec.box_id,
             execution_id: &exec.id,
@@ -1875,6 +2081,7 @@ impl Engine {
             .db
             .write(move |conn| {
                 let now = now_ms();
+                let code_s=if effects::pending(conn,&aid)?{"outcome_uncertain".to_owned()}else{code_s};
                 let changed=conn.execute(
                     "UPDATE attempts SET state = 'failed', finished_at = ?1, duration_us = ?2, error_code = ?3, error_detail = ?4
                      WHERE id = ?5 AND fence = ?6 AND state='running'
@@ -1941,7 +2148,8 @@ impl Engine {
                 "SELECT id, project_id, source_event_id, source_box_id, source_generation_id,
                         edge_id, dest_box_id, dedupe_key, state, attempts, next_attempt_at, created_at
                  FROM outbox WHERE state = 'pending' AND next_attempt_at <= ?1
-                 ORDER BY created_at ASC, rowid ASC LIMIT 128",
+                 AND EXISTS (SELECT 1 FROM boxes b WHERE b.id=outbox.dest_box_id AND b.enabled=1 AND b.deleted_at IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM project_state p WHERE p.project_id=outbox.project_id AND p.paused=1) ORDER BY rowid LIMIT 128",
             )?;
             let rows = stmt.query_map(params![now_ms()], |r| {
                 Ok(OutboxEntry {
@@ -1972,113 +2180,14 @@ impl Engine {
         // Submit a bounded page in order before awaiting individual replies.
         // Each destination still has its own writer savepoint on failure.
         let wait_ms = self.config.wait_deadline_ms.min(i64::MAX as u64) as i64;
-        let deliveries = pending.into_iter().map(|ob_clone| {
+        let box_cap = self.config.per_box_queue_cap as i64;
+        let host_cap = self.config.global_trigger_watermark as i64;
+        let deliveries = pending.into_iter().map(|ob| {
+            let k = self.db.read(|c| fan_in::match_key(c, &self.fs_store, &ob));
             self.db.write(move |conn| {
-                    // A simultaneous sweeper may have processed this snapshot.
-                    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='pending')",params![ob_clone.id],|r| r.get::<_,bool>(0))? {
-                        return Ok(None);
-                    }
-                    // Check edge & destination box still enabled and not deleted
-                    let edge = queries::get_edge(conn, &ob_clone.edge_id)?;
-                    let dst = queries::get_box(conn, &ob_clone.dest_box_id)?;
-                    let (Some(edge), Some(dst)) = (edge, dst) else {
-                        conn.execute(
-                            "UPDATE outbox SET state = 'suppressed' WHERE id = ?1",
-                            params![ob_clone.id],
-                        )?;
-                        return Ok(None);
-                    };
-                    if !edge.enabled || !dst.enabled {
-                        conn.execute(
-                            "UPDATE outbox SET state = 'suppressed' WHERE id = ?1",
-                            params![ob_clone.id],
-                        )?;
-                        return Ok(None);
-                    }
-
-                    // Receiver deduplication on `triggers.dedupe_key`
-                    let already: Option<String> = conn
-                        .query_row(
-                            "SELECT id FROM triggers WHERE dedupe_key = ?1",
-                            params![ob_clone.dedupe_key],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if already.is_some() {
-                        conn.execute(
-                            "UPDATE outbox SET state = 'delivered' WHERE id = ?1",
-                            params![ob_clone.id],
-                        )?;
-                        return Ok(None);
-                    }
-
-                    let now = now_ms();
-                    let in_edges = queries::incoming_data_edges(conn, &dst.id)?;
-                    // Make older FIFO work runnable before exposing the new trigger.
-                    let earlier_ready = if dst.fan_in_policy == FanInPolicy::Coalesce {
-                        fan_in::coalesce(conn,&dst.id,now)?;
-                        false
-                    } else {
-                        fan_in::reconsider(conn,&dst.id,&in_edges,now)?
-                    };
-
-                    let trigger_id = new_ulid();
-                    let exec_id = new_ulid();
-                    let trace_id = new_ulid();
-
-                    conn.execute(
-                        "INSERT INTO triggers (id, project_id, box_id, cause, source_event_id, edge_id, source_generation_id, dedupe_key, trace_id, state, wait_deadline_at, created_at,payload_json)
-                         VALUES (?1, ?2, ?3, 'upstream', ?4, ?5, ?6, ?7, ?8, 'queued', NULL, ?9,
-                           CASE WHEN ?10 THEN (SELECT t.payload_json FROM generations g JOIN executions e ON e.id=g.execution_id
-                             JOIN triggers t ON t.id=e.trigger_id WHERE g.id=?6 AND t.cause='timer') END)",
-                        params![
-                            trigger_id,
-                            dst.project_id,
-                            dst.id,
-                            ob_clone.source_event_id,
-                            ob_clone.edge_id,
-                            ob_clone.source_generation_id,
-                            ob_clone.dedupe_key,
-                            trace_id,
-                            now,
-                            edge.kind == EdgeKind::Trigger
-                        ],
-                    )?;
-
-                    conn.execute(
-                        "INSERT INTO executions (id, project_id, box_id, trigger_id, config_version_id, state, trace_id, queued_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)",
-                        params![
-                            exec_id,
-                            dst.project_id,
-                            dst.id,
-                            trigger_id,
-                            dst.current_config_id,
-                            trace_id,
-                            now
-                        ],
-                    )?;
-
-                    let ready = fan_in::capture(conn,&in_edges,&exec_id,Some(&edge.id),Some(&ob_clone.source_generation_id),now)?;
-                    if !ready {
-                        conn.execute("UPDATE executions SET state='waiting_inputs' WHERE id=?1",[&exec_id])?;
-                        conn.execute("UPDATE triggers SET state='waiting_inputs',wait_deadline_at=?1 WHERE id=?2",params![now.saturating_add(wait_ms),trigger_id])?;
-                        if edge.kind == EdgeKind::Data {
-                            conn.execute(
-                                "INSERT OR IGNORE INTO file_pins (generation_id, holder_kind, holder_id, created_at)
-                                 VALUES (?1, 'execution', ?2, ?3)",
-                                params![ob_clone.source_generation_id, exec_id, now],
-                            )?;
-                        }
-                    }
-
-                    conn.execute(
-                        "UPDATE outbox SET state = 'delivered', attempts = attempts + 1 WHERE id = ?1",
-                        params![ob_clone.id],
-                    )?;
-
-                    Ok((ready || earlier_ready).then_some(dst.id))
-                })
+                let ready = fan_in::deliver(conn, &ob, k?, now_ms(), wait_ms, box_cap, host_cap)?;
+                Ok(ready.then_some(ob.dest_box_id))
+            })
         });
         for res in futures::future::join_all(deliveries).await {
             match res {
@@ -2104,7 +2213,7 @@ impl Engine {
     async fn sweep_waiting_inputs(self: &Arc<Self>) -> CoreResult<()> {
         let boxes = self.db.read(|conn| {
             let mut stmt = conn
-                .prepare("SELECT DISTINCT box_id FROM executions WHERE state='waiting_inputs'")?;
+                .prepare("SELECT DISTINCT box_id FROM executions WHERE state='waiting_inputs' UNION SELECT box_id FROM match_buckets WHERE state='open'")?;
             let ids = stmt
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2114,10 +2223,7 @@ impl Engine {
             let id = bid.clone();
             let ready = self
                 .db
-                .write(move |conn| {
-                    let edges = queries::incoming_data_edges(conn, &id)?;
-                    fan_in::reconsider(conn, &id, &edges, now_ms())
-                })
+                .write(move |conn| fan_in::reconsider(conn, &id, now_ms()))
                 .await?;
             if ready {
                 self.wake_box_actor(&bid);
@@ -2145,24 +2251,20 @@ impl Engine {
                 .read(|c| queries::list_due_timers(c, now))
                 .unwrap_or_default();
             for ts in due {
-                let plan = crate::timer::plan_due_ticks(
-                    ts.anchor_utc_ms,
-                    ts.offset_ms,
-                    ts.interval_ms,
-                    ts.next_due_ms,
-                    now,
-                    ts.misfire_policy,
-                    ts.max_replay.clamp(1, 100),
-                );
                 let ts_clone = ts.clone();
-                let fire_list = plan.fire_instants.clone();
-                let new_next = plan.new_next_due_ms;
                 let global_cap = self.config.global_trigger_watermark as i64;
                 let box_cap = self.config.per_box_queue_cap as i64;
 
                 let fired: CoreResult<Vec<(String, String, i64)>> = self
                     .db
                     .write(move |conn| {
+                        // Pause may have committed between polling and admission.
+                        if queries::is_restored_paused(conn)? || conn.query_row("SELECT EXISTS(SELECT 1 FROM boxes b JOIN project_state ps ON ps.project_id=b.project_id WHERE b.id=? AND ps.paused=1)",[&ts_clone.box_id],|r|r.get::<_,bool>(0))? {return Ok(Vec::new())}
+                        let plan=crate::calendar::plan(conn,&ts_clone,now)?;
+                        let fire_list=plan.fire_instants;
+                        let new_next=plan.new_next_due_ms;
+                        let except=conn.execute("INSERT OR IGNORE INTO timer_ticks SELECT box_id,version,instant,?4,0,'skipped' FROM exceptions WHERE box_id=?1 AND version=?2 AND instant BETWEEN ?3 AND ?4",params![ts_clone.box_id,ts_clone.schedule_version,ts_clone.next_due_ms,now])?;
+                        let _ = except;
                         let (global, local):(i64,i64) = conn.query_row(
                             "SELECT count(*),count(*) FILTER (WHERE box_id=?1) FROM executions WHERE state IN ('queued','running')",
                             [&ts_clone.box_id], |r| Ok((r.get(0)?,r.get(1)?)))?;
@@ -2239,62 +2341,13 @@ impl Engine {
     /// Pin-safe garbage collection pass: claims expired unreferenced generations transactionally,
     /// removes their immutable directories from disk, and marks them `purged`.
     pub async fn run_gc_pass(&self) -> CoreResult<usize> {
-        let _guard = self.gc_barrier.write().await;
-        let now = now_ms();
-
-        let claimed: Vec<(String, String)> = self
-            .db
-            .write(move |conn| {
-                // Clean expired AI cache rows first
-                conn.execute("DELETE FROM ai_cache WHERE expires_at_ms <= ?1", params![now])?;
-
-                let mut stmt = conn.prepare(
-                    "SELECT g.id, g.rel_path
-                     FROM generations g
-                     JOIN projects p ON p.id = g.project_id
-                     JOIN boxes b ON b.id = g.box_id
-                     WHERE g.lifecycle IN ('committed','deleting')
-                       AND g.id != COALESCE(b.current_generation_id, '')
-                       AND g.id != COALESCE(b.last_success_generation_id, '')
-                       AND g.created_at < (?1 - (p.retention_days * 86400000))
-                       AND NOT EXISTS (SELECT 1 FROM file_pins fp WHERE fp.generation_id = g.id)
-                       AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.source_generation_id = g.id AND o.state='pending')
-                       AND NOT EXISTS (SELECT 1 FROM ai_cache ac WHERE ac.generation_id = g.id)
-                     LIMIT 64",
-                )?;
-                let rows: Vec<(String, String)> = stmt
-                    .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                for (gid, _) in &rows {
-                    conn.execute(
-                        "UPDATE generations SET lifecycle = 'deleting' WHERE id = ?1 AND lifecycle = 'committed'",
-                        params![gid],
-                    )?;
-                }
-                Ok(rows)
-            })
-            .await?;
-
-        let count = claimed.len();
-        for (gid, rel_path) in claimed {
-            self.fs_store.remove_generation_dir(&rel_path)?;
-            self
-                .db
-                .write(move |conn| {
-                    conn.execute(
-                        "UPDATE generations SET lifecycle = 'purged' WHERE id = ?1 AND lifecycle='deleting'",
-                        params![gid],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-        }
-        Ok(count)
+        let batch = crate::prune::apply(self, None, None).await?;
+        Ok(batch["generations"].as_array().map_or(0, Vec::len))
     }
 }
 
 struct DbSecretResolver {
+    provider_tool: bool,
     db: Database,
     vault: Vault,
     project_id: String,
@@ -2304,6 +2357,11 @@ struct DbSecretResolver {
 #[async_trait]
 impl SecretResolver for DbSecretResolver {
     async fn resolve(&self, name: &str) -> Result<String, AppError> {
+        if name == "OPENROUTER_API_KEY" && !self.provider_tool {
+            return Err(AppError::Validation(
+                "The OpenRouter key is reserved for the assistant.".into(),
+            ));
+        }
         let row = self
             .db
             .read(|c| queries::get_secret_encrypted(c, &self.project_id, name))

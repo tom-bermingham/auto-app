@@ -94,7 +94,7 @@ impl BoxApp for FetchDataApp {
                         "max_pages": { "type": "integer", "default": 10 }
                     }
                 },
-                "retry_mutating": { "type": "boolean", "default": false }
+                "billable": { "type": "boolean", "default": false }
             },
             "anyOf":[{"required":["url"]},{"required":["url_template"]}]
         })
@@ -162,6 +162,29 @@ impl BoxApp for FetchDataApp {
 
     async fn execute(&self, ctx: &mut ExecutionContext<'_>) -> Result<AppOutput, AppError> {
         self.validate_config(ctx.config)?;
+        if ctx.config["url"] == "fixture:readings" {
+            let data = ctx.config["responses"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| AppError::Validation("Empty fixture".into()))?;
+            let index = ctx
+                .trigger
+                .payload
+                .as_ref()
+                .and_then(|v| v["index"].as_u64())
+                .unwrap_or(0) as usize;
+            let mut out = AppOutput::empty();
+            out.staged_files.push(
+                ctx.staging
+                    .write_bytes(
+                        "readings.json",
+                        Some("application/json"),
+                        data[index % data.len()].to_string().as_bytes(),
+                    )
+                    .map_err(|e| AppError::Validation(e.to_string()))?,
+            );
+            return Ok(out);
+        }
         let url_tpl = ctx
             .config
             .get("url_template")
@@ -298,7 +321,11 @@ impl BoxApp for FetchDataApp {
             ctx.http_allowlist,
             connect_ms,
             total_ms,
-            if unsafe_retry { 0 } else { max_redirects },
+            if is_mutating || ctx.config["billable"] == true {
+                0
+            } else {
+                max_redirects
+            },
         )?;
         let network_error = |code: &str, msg: &str| {
             if unsafe_retry {
@@ -348,6 +375,14 @@ impl BoxApp for FetchDataApp {
                 req_builder = req_builder.body(b.clone());
             }
 
+            ctx.before_dispatch(if is_mutating {
+                Some("http_mutation")
+            } else if ctx.config["billable"] == true {
+                Some("billable_read")
+            } else {
+                None
+            })
+            .await?;
             let resp_res = tokio::select! {
                 _ = ctx.cancel.cancelled() => return Err(AppError::Cancelled),
                 _ = tokio::time::sleep_until(deadline)=>return Err(network_error("http_timeout","Total timeout exceeded")),

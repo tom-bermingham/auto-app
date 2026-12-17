@@ -330,6 +330,13 @@ pub fn create_box(
 }
 
 // Bundle imports allocate IDs before streaming the corresponding draft files.
+pub fn needs_permission(app: &str, cfg: &serde_json::Value) -> bool {
+    match app {
+        "fetch_data" => cfg["url"] != "fixture:readings",
+        "ai_prompt" | "ai_search" | "timer" | "publish_files" => true,
+        _ => false,
+    }
+}
 pub(crate) fn create_box_with_id(
     conn: &Connection,
     box_id: String,
@@ -343,6 +350,10 @@ pub(crate) fn create_box_with_id(
     fan_in_policy: FanInPolicy,
     enabled: bool,
 ) -> CoreResult<(BoxNode, i64)> {
+    crate::engine::validate_inputs(config)?;
+    let enabled = enabled
+        && !(get_system_state(conn, "individual_permissions")?.is_some()
+            && needs_permission(app_id, config));
     let cfg_id = new_ulid();
     let now = now_ms();
     let cfg_json = serde_json::to_string(config)?;
@@ -511,6 +522,7 @@ pub fn update_box_config(
     new_fan_in: Option<FanInPolicy>,
     new_enabled: Option<bool>,
 ) -> CoreResult<(BoxNode, i64)> {
+    crate::engine::validate_inputs(new_config)?;
     let existing =
         get_box(conn, box_id)?.ok_or_else(|| CoreError::NotFound(format!("box '{box_id}'")))?;
     if let Some(exp) = expected_config_rev {
@@ -533,7 +545,16 @@ pub fn update_box_config(
 
     let name = new_name.unwrap_or(&existing.name);
     let fan_in = new_fan_in.unwrap_or(existing.fan_in_policy);
-    let enabled = new_enabled.unwrap_or(existing.enabled);
+    let mut enabled = new_enabled.unwrap_or(existing.enabled);
+    if existing.config != *new_config
+        && ((needs_permission(&existing.app_id, new_config)
+            && get_system_state(conn, "individual_permissions")?.is_some())
+            || (existing.app_id == "input_form"
+                && (existing.config["reviewers"] != new_config["reviewers"]
+                    || existing.config["review"] != new_config["review"])))
+    {
+        enabled = false;
+    }
 
     conn.execute(
         "UPDATE boxes
@@ -927,6 +948,15 @@ pub fn upsert_asset_draft(conn: &Connection, draft: &AssetDraft) -> CoreResult<O
             draft.created_at
         ],
     )?;
+    if let Some(path) = &prev_rel {
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM asset_evidence WHERE rel_path=?1)",
+            [path],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+    }
     Ok(prev_rel)
 }
 
@@ -958,7 +988,16 @@ pub fn clear_asset_drafts(conn: &Connection, box_id: &str) -> CoreResult<Vec<Str
     let drafts = list_asset_drafts(conn, box_id)?;
     let rels: Vec<String> = drafts
         .into_iter()
-        .filter(|d| !d.rel_path.is_empty())
+        .filter(|d| {
+            !d.rel_path.is_empty()
+                && !conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM asset_evidence WHERE rel_path=?1)",
+                        [&d.rel_path],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(true)
+        })
         .map(|d| d.rel_path)
         .collect();
     conn.execute(
@@ -1587,6 +1626,21 @@ pub fn update_capability_slots(
     expires_at: Option<i64>,
     max_uses: Option<i64>,
 ) -> CoreResult<()> {
+    // Repointing to a historical version and claiming a prune batch compete
+    // in the writer. Whichever transaction commits first determines eligibility.
+    for target in slots.values() {
+        let available: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files f
+                JOIN generations g ON g.id=f.generation_id
+                JOIN capabilities c ON c.project_id=g.project_id AND c.box_id=g.box_id
+                WHERE c.id=?1 AND f.id=?2 AND g.id=?3 AND g.lifecycle='committed' AND f.sha256=?4)",
+            params![cap_id, target.file_id, target.generation_id, target.sha256],
+            |r| r.get(0),
+        )?;
+        if !available {
+            return Err(CoreError::PayloadPurged(target.file_id.clone()));
+        }
+    }
     let slots_json = serde_json::to_string(slots)?;
     let changed = conn.execute(
         "UPDATE capabilities SET slots_json = ?1, expires_at = ?2, max_uses = ?3 WHERE id = ?4 AND revoked_at IS NULL",
@@ -1688,7 +1742,11 @@ pub fn sync_timer_schedule_from_config(
     let enabled = box_enabled && cfg_enabled;
 
     let now = now_ms();
-    let next_due = crate::timer::next_tick_after(anchor_utc_ms, offset_ms, interval_ms, now);
+    let next_due = if let Some(calendar) = crate::calendar::parse(config)? {
+        calendar.after(now)?
+    } else {
+        crate::timer::next_tick_after(anchor_utc_ms, offset_ms, interval_ms, now)
+    };
 
     let prev_ver: i64 = conn
         .query_row(
@@ -1734,7 +1792,7 @@ pub fn list_due_timers(conn: &Connection, now_utc_ms: i64) -> CoreResult<Vec<Tim
          JOIN boxes b ON b.id = ts.box_id
          JOIN projects p ON p.id = b.project_id
          WHERE ts.enabled = 1 AND ts.next_due_ms <= ?1
-           AND b.deleted_at IS NULL AND b.enabled = 1 AND p.archived_at IS NULL
+           AND b.deleted_at IS NULL AND b.enabled = 1 AND p.archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM project_state ps WHERE ps.project_id=p.id AND ps.paused=1)
          ORDER BY ts.next_due_ms ASC",
     )?;
     let rows = stmt.query_map(params![now_utc_ms], |r| {
@@ -1760,7 +1818,7 @@ pub fn next_timer_due_ms(conn: &Connection) -> CoreResult<Option<i64>> {
          FROM timer_schedules ts
          JOIN boxes b ON b.id = ts.box_id
          JOIN projects p ON p.id = b.project_id
-         WHERE ts.enabled = 1 AND b.deleted_at IS NULL AND b.enabled = 1 AND p.archived_at IS NULL",
+         WHERE ts.enabled = 1 AND b.deleted_at IS NULL AND b.enabled = 1 AND p.archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM project_state ps WHERE ps.project_id=p.id AND ps.paused=1)",
         [],
         |r| r.get(0),
     )

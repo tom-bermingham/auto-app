@@ -8,3 +8,8 @@
 *.sqlite3-shm
 master.key
 .DS_Store
+
+/release
+__pycache__/
+*.pyc
+.env

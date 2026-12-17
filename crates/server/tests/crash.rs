@@ -26,6 +26,7 @@ async fn start(root: &Path, point: Option<&str>) -> Host {
     cmd.env_clear().arg("--data-dir").arg(root).args([
         "serve",
         "--no-auth-local",
+        "--seed-starter=true",
         "--listen",
         &addr.to_string(),
     ]);
@@ -66,6 +67,14 @@ async fn start(root: &Path, point: Option<&str>) -> Host {
                     .json()
                     .await
                     .unwrap();
+                for b in graph["boxes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|b| b["enabled"] == false && b["app_id"] == "publish_files")
+                {
+                    client.post(format!("http://{addr}/api/v2/projects/{id}/activations")).json(&serde_json::json!({"box_id":b["id"],"revision":b["config_rev"],"enabled":true})).send().await.unwrap().error_for_status().unwrap();
+                }
                 let src = graph["boxes"]
                     .as_array()
                     .unwrap()
@@ -133,7 +142,9 @@ async fn sigkill_at_every_generation_boundary() {
         let _restarted = start(root, None).await;
         let db = open();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let expected = if committed { 4 } else { 0 };
+        // The saved source manifest is replayable. A crash before adoption
+        // retries within the original execution and must produce one delivery per edge.
+        let expected = 4usize;
         while count(
             &db,
             "SELECT count(*) FROM executions WHERE state='succeeded'",
@@ -147,17 +158,28 @@ async fn sigkill_at_every_generation_boundary() {
         }
         assert_eq!(
             count(&db, "SELECT count(*) FROM executions"),
-            expected.max(1),
+            expected,
             "{point}"
         );
         assert_eq!(
             count(&db, "SELECT count(*) FROM attempts WHERE state='lost'"),
             usize::from(!committed)
         );
-        assert_eq!(count(&db,"SELECT count(*) FROM executions WHERE state='failed' AND error_code='process_restarted'"),usize::from(!committed));
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM executions WHERE state='failed'"),
+            0
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM attempts"),
+            expected + usize::from(!committed)
+        );
+        assert_eq!(
+            count(&db, "SELECT count(distinct execution_id) FROM generations"),
+            expected
+        );
         assert_eq!(
             count(&db, "SELECT count(*) FROM outbox WHERE state='delivered'"),
-            if committed { 3 } else { 0 }
+            3
         );
         assert_eq!(
             count(

@@ -80,7 +80,7 @@ impl BoxApp for InputFormApp {
             "properties": {
                 "title": { "type": "string", "title": "Form Title" },
                 "description": { "type": "string", "title": "Description" },
-                "submit_label": { "type": "string", "title": "Submit Button Label", "default": "Run Flow" },
+                "submit_label": { "type": "string", "title": "Submit Button Label", "default": "Submit" },
                 "hitl_review_files": { "type": "boolean", "title": "Show Upstream Files for Review (HITL)", "default": true },
                 "passthrough_upstream": { "type": "boolean", "title": "Forward Upstream Files on Submit", "default": false },
                 "fields": {
@@ -391,7 +391,10 @@ fn stage_submission(
                         code: "upload_clone_error".into(),
                         message: e.to_string(),
                     })?;
-                ctx.file_store.remove_draft_file(rel_path);
+                if up["sha256"].as_str() != Some(cloned.sha256.as_str()) {
+                    return Err(AppError::Validation("Upload checksum mismatch".into()));
+                }
+                // Keep this immutable input for recovery and exact retries.
                 cloned
             } else if let Some(b64) = up.get("data_base64").and_then(|v| v.as_str()) {
                 let bytes = STANDARD.decode(b64).map_err(|e| {
@@ -426,7 +429,7 @@ fn stage_submission(
         .unwrap_or(false);
     if passthrough {
         for inp in ctx.inputs {
-            if inp.file.display_name == "input.json" {
+            if inp.file.display_name == "input.json" && ctx.config["review"] != true {
                 continue;
             }
             let cloned = ctx
@@ -446,6 +449,20 @@ fn stage_submission(
         }
     }
 
+    if ctx.config["review"] == true {
+        if !uploaded_meta.is_empty() || staged_files.is_empty() {
+            return Err(AppError::Validation(
+                "review must forward the original files".into(),
+            ));
+        }
+        return Ok(AppOutput {
+            staged_files,
+            ai: AiTelemetry::default(),
+            publication: None,
+            clear_asset_drafts: false,
+            cache_write: None,
+        });
+    }
     // 4. Write primary `input.json` (merge flat fields + `values` + `files` + metadata)
     let mut root = normalized.clone();
     root.insert("values".into(), Value::Object(normalized));

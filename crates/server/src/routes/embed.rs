@@ -6,7 +6,13 @@ use rust_embed::RustEmbed;
 #[folder = "../../web/dist"]
 pub struct WebAssets;
 
-pub async fn serve_embedded_spa(uri: Uri) -> Response {
+pub async fn serve_embedded_spa(
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    uri: Uri,
+) -> Response {
+    if state.headless || uri.path().starts_with("/api/") || uri.path().starts_with("/ws/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let raw_path = uri.path().trim_start_matches('/');
     let path = if raw_path.is_empty() {
         "index.html"

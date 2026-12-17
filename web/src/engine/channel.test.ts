@@ -134,4 +134,15 @@ it("joins, maps sparse slots, applies commits, and rolls rejected moves back", (
     engine.destroy();
   }
   expect(ws.close).toHaveBeenCalledTimes(1);
+
+  const history = new SpatialEngine(canvas, graph, emit, true);
+  try {
+    history.loadSnapshot({ ...graph, boxes: [{ ...box, pos_x: 420 }] });
+    history.command({ op: "run_box", box_id: "a" });
+    expect(history.space.bounds.get("a")).toMatchObject({ x: 420 });
+    expect(emit).toHaveBeenCalledWith("error", "Read-only view");
+    expect(Socket.current).toBe(ws);
+  } finally {
+    history.destroy();
+  }
 });

@@ -69,6 +69,7 @@ impl BoxApp for TimerApp {
         {
             return Err(AppError::Validation("Invalid timer configuration".into()));
         }
+        auto_core::calendar::parse(raw).map_err(|e| AppError::Validation(e.to_string()))?;
         let interval = if let Some(ms) = raw.get("interval_ms") {
             ms.as_i64()
         } else {

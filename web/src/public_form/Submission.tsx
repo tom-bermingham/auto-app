@@ -187,10 +187,10 @@ export function PublicPage({ token }: { token: string }) {
               <p>Nothing is waiting for review.</p>
             ) : (
               <Submission
-                config={schema.config}
+                config={schema.config.review ? { ...schema.config, allow_files: false, submit_label: "Approve" } : schema.config}
                 send={async (form) => {
-                  await request(endpoint, form);
-                  finish("Submission received");
+                  await request(schema.config.review ? endpoint + "&approve=true" : endpoint, form);
+                  finish(schema.config.review ? "Approved" : "Submission received");
                 }}
                 reject={
                   review

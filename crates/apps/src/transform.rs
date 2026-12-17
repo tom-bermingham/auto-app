@@ -357,6 +357,7 @@ impl BoxApp for TransformDataApp {
 
         let mut staged_files = Vec::new();
 
+        let csv = ctx.config["input_format"] == "csv";
         match mode.as_str() {
             "collection" => {
                 let deadline = deadline();
@@ -366,7 +367,8 @@ impl BoxApp for TransformDataApp {
                 let mut inputs = Vec::new();
 
                 for inp in ctx.inputs {
-                    if !(inp.file.media_type.contains("json")
+                    if !((csv && inp.file.display_name.ends_with(".csv"))
+                        || inp.file.media_type.contains("json")
                         || inp.file.display_name.ends_with(".json"))
                     {
                         continue;
@@ -394,6 +396,13 @@ impl BoxApp for TransformDataApp {
                             code: "input_read".into(),
                             message: e.to_string(),
                         })?;
+                        if csv && name.ends_with(".csv") {
+                            raw = serde_json::to_vec(
+                                &auto_core::views::csv_rows(&raw)
+                                    .map_err(|e| AppError::Validation(e.to_string()))?,
+                            )
+                            .map_err(|e| AppError::Validation(e.to_string()))?;
+                        }
                         let doc = parser
                             .parse(&mut raw)
                             .map_err(|e| AppError::Validation(format!("'{name}': {e}")))?;
@@ -532,7 +541,9 @@ impl BoxApp for TransformDataApp {
                     .inputs
                     .iter()
                     .filter(|i| {
-                        i.file.media_type.contains("json") || i.file.display_name.ends_with(".json")
+                        (csv && i.file.display_name.ends_with(".csv"))
+                            || i.file.media_type.contains("json")
+                            || i.file.display_name.ends_with(".json")
                     })
                     .collect();
 
@@ -551,6 +562,13 @@ impl BoxApp for TransformDataApp {
                                 code: "input_read".into(),
                                 message: e.to_string(),
                             })?;
+                            if csv && name.ends_with(".csv") {
+                                raw = serde_json::to_vec(
+                                    &auto_core::views::csv_rows(&raw)
+                                        .map_err(|e| AppError::Validation(e.to_string()))?,
+                                )
+                                .map_err(|e| AppError::Validation(e.to_string()))?;
+                            }
                             let doc = TransformParser::default()
                                 .parse(&mut raw)
                                 .map_err(|e| AppError::Validation(format!("'{name}': {e}")))?;

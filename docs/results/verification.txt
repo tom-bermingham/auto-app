@@ -1,0 +1,36 @@
+PASS  per-tool activation and stale and incomplete plan rejection
+PASS  clean boot, live CLI, idempotent creation, paused sample, activation
+PASS  River 92, offline, 96. Identical served bytes through failure and historical seek
+PASS  leases 1,2,3. Approval wins once. Republish without fresh proof blocked
+PASS  stale approval after a publication change refused
+PASS  calendar next-three, single exception and stale version protection
+PASS  simultaneous approval and rejection yield one winner and one conflict
+PASS  reference waits for trigger, matched inventory, rejected bytes stay private
+PASS  headless restart, historical and live publication pointers recovered
+PASS  scripts/acceptance.py
+PASS  Named failure cursor returns original file bytes while the live slot advances
+PASS  Competing stale checkout refused with local edits preserved
+PASS  Checkout, isolated transform against the failed input, consistent live bytes
+PASS  Two-head merge, stale merge refused, revert stored, zero new executions
+PASS  One-byte backup corruption rejected before destination writes
+PASS  Backup, protected restore, branch retention, paused across two starts, plan checked
+PASS  Resume persisted, operational admission recovered, reference-only update
+PASS  scripts/rehearsal.py
+Assistant CLI checks passed
+PASS  scripts/check_assistant.py
+PASS  web/tests/studio.py
+PASS  web/tests/save_run.py
+PASS  distinct operators, collaborator discovery, camera sharing, follow and return
+PASS  private thread hidden, explicit sharing, loss of access after revocation
+PASS  web/tests/collaboration.py
+Regional Operations, historical queries and mobile review passed.
+PASS  scripts/check_views.py
+cold 26.23 seconds completed answer The selected tool is named 'Convert'.
+warm 4.985 seconds completed propose Metres
+PASS  verified local model, scoped answer, validated proposal and unchanged main
+PASS  verified all 46 payloads in Linux x64 Complete archive 2782997918 bytes
+ Test Files  3 passed (3)
+      Tests  12 passed (12)
+   Duration  1.68s (tests 49%, import 20%, transform 18%, worker 13%)
+Ran 7 tests in 8.200s
+OK

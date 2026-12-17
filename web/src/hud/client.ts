@@ -8,9 +8,21 @@ export function warn(error: unknown) {
     }),
   );
 }
-export async function api(path: string, method = "GET", body?: unknown) {
+export async function api(
+  path: string,
+  method = "GET",
+  body?: unknown,
+  signal?: AbortSignal,
+) {
   const raw = body instanceof FormData || body instanceof File;
   const headers = new Headers();
+  if (method !== "GET")
+    headers.set(
+      "Idempotency-Key",
+      Array.from(crypto.getRandomValues(new Uint8Array(16)))
+        .map((v) => v.toString(16).padStart(2, "0"))
+        .join(""),
+    );
   if (csrf) headers.set("X-CSRF-Token", csrf);
   if (body !== undefined && !raw)
     headers.set("Content-Type", "application/json");
@@ -22,6 +34,7 @@ export async function api(path: string, method = "GET", body?: unknown) {
   const res = await fetch("/api/" + path, {
     method,
     headers,
+    signal,
     body: raw ? body : JSON.stringify(body),
   });
   const text = await res.text();
@@ -31,7 +44,7 @@ export async function api(path: string, method = "GET", body?: unknown) {
   } catch {
     throw Error(text.slice(0, 200) || res.statusText);
   }
-  if (!res.ok) throw Error(data.message || res.statusText);
+  if (!res.ok) throw Error(data.message || data.error || res.statusText);
   if (data.csrf_token) csrf = data.csrf_token;
   return data;
 }

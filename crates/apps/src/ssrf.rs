@@ -227,7 +227,7 @@ pub fn build_ssrf_safe_client(
         })
 }
 
-pub(crate) fn client_for(
+pub fn client_for(
     url: &Url,
     allowlist: &[String],
     connect: u64,

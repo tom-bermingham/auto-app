@@ -1,0 +1,7 @@
+id,model,market,status,monthly,expires_at
+1,QX60,NYC,active,499,2026-12-18
+2,QX65,NYC,active,559,2026-12-28
+3,QX80,Albany,active,799,2027-01-10
+4,QX60,Newark,active,529,2026-12-28
+5,QX65,NYC,expired,549,2026-12-01
+6,QX80,unknown,active,749,2027-01-15

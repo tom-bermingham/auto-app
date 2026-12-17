@@ -211,7 +211,10 @@ export class Spatial {
         return {
           id,
           part:
-            Math.hypot(p.x - r.x - W + 23, p.y - r.y - 22) < 14 ? "run" : "box",
+            this.boxes.size > 80 &&
+            Math.hypot(p.x - r.x - W + 23, p.y - r.y - 22) < 14
+              ? "run"
+              : "box",
         };
     }
     for (const id of this.wires.query(area)) {
@@ -314,10 +317,11 @@ export class Camera {
     this.tx = (l + r) / 2;
     this.ty = (t + b) / 2;
     this.tz = clamp(
-      Math.min((this.w * 0.84) / (r - l), (this.h * 0.67) / (b - t)),
+      Math.min((this.w * 0.84) / (r - l), (this.h * 0.56) / (b - t)),
       0.08,
       1.25,
     );
+    this.ty += Math.min(70, this.h * 0.075) / this.tz;
   }
   stop() {
     this.tx = this.x;

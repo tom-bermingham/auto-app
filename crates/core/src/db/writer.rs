@@ -19,8 +19,12 @@ fn task<T: Send + 'static>(
 ) -> BoxedWriteTask {
     Box::new(move |conn| {
         conn.execute_batch("SAVEPOINT op_guard")?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn)))
-            .unwrap_or_else(|_| Err(CoreError::Internal("writer operation panicked".into())));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let out = f(conn)?;
+            crate::history::flush(conn)?;
+            Ok(out)
+        }))
+        .unwrap_or_else(|_| Err(CoreError::Internal("writer operation panicked".into())));
         if result.is_err() {
             conn.execute_batch("ROLLBACK TO op_guard")?;
         }

@@ -102,6 +102,7 @@ impl Fixture {
         let (tx, rx) = mpsc::channel(100);
         (
             ExecutionContext {
+                dispatch: None,
                 project_id: "project",
                 box_id: "box",
                 execution_id: "execution",

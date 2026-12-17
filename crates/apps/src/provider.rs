@@ -195,6 +195,11 @@ impl Reply {
     }
 
     async fn event(&mut self, ctx: &ExecutionContext<'_>, ev: &Value) -> Result<(), AppError> {
+        if ctx.config["provider"] == "openrouter"
+            && (ev["model"] != ctx.config["model"] || ev["choices"][0]["finish_reason"] != "stop")
+        {
+            return Err(invalid());
+        }
         let kind = ev["type"].as_str().unwrap_or("");
         let doc = ev
             .get("response")
@@ -342,6 +347,11 @@ pub async fn request_with_key(
     body: Value,
     secret: Option<&str>,
 ) -> Result<Reply, AppError> {
+    if matches!(auto_core::assistant_mode::mode(), "off" | "local") {
+        return Err(AppError::Validation(
+            "Online assistance is turned off for this session.".into(),
+        ));
+    }
     let url = ssrf::validate_url_static(endpoint, ctx.http_allowlist)?;
     let total = ctx.config["timeout_seconds"]
         .as_u64()
@@ -357,7 +367,21 @@ pub async fn request_with_key(
     });
     let mut req = client.post(url).json(&body);
     if !name.is_empty() || provider != "openai_compatible" {
-        let key = ctx.secrets.resolve(name).await?;
+        let key = if name == "OPENROUTER_API_KEY" {
+            if provider != "openrouter"
+                || endpoint != "https://openrouter.ai/api/v1/chat/completions"
+            {
+                return Err(AppError::Validation(
+                    "Choose the OpenRouter connection.".into(),
+                ));
+            }
+            match auto_core::assistant_mode::temporary_key() {
+                Some(t) => t,
+                None => ctx.secrets.resolve(name).await?,
+            }
+        } else {
+            ctx.secrets.resolve(name).await?
+        };
         ctx.redactor.register(name, &key);
         req = match provider {
             "anthropic" => req
@@ -378,6 +402,7 @@ async fn receive(
     ctx: &ExecutionContext<'_>,
     req: reqwest::RequestBuilder,
 ) -> Result<Reply, AppError> {
+    ctx.before_dispatch(Some("provider")).await?;
     let mut resp = req.send().await.map_err(|e| {
         if e.is_builder() || e.is_redirect() || format!("{e:?}").contains("SSRF guard") {
             invalid()
@@ -423,7 +448,7 @@ async fn receive(
                 reply
                     .event(
                         ctx,
-                        &serde_json::from_slice(&pending).map_err(|_| invalid())?,
+                        &crate::ai_search::strict_json(&pending).ok_or_else(invalid)?,
                     )
                     .await?;
                 break;
@@ -447,7 +472,10 @@ async fn receive(
                     break;
                 }
                 reply
-                    .event(ctx, &serde_json::from_slice(&data).map_err(|_| invalid())?)
+                    .event(
+                        ctx,
+                        &crate::ai_search::strict_json(&data).ok_or_else(invalid)?,
+                    )
                     .await?;
                 data.clear();
                 if reply.finished {

@@ -115,8 +115,13 @@ impl Vault {
         for (table, data, iv) in [
             ("secrets", "ciphertext", "nonce"),
             ("capabilities", "token_ciphertext", "token_nonce"),
+            ("command_records", "signature", "nonce"),
+            ("command_records", "reply", "reply_nonce"),
         ] {
-            let mut stmt = conn.prepare(&format!("SELECT id,{data},{iv} FROM {table}"))?;
+            if table=="command_records" && !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='command_records')",[],|r|r.get::<_,bool>(0))? {continue;}
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id,{data},{iv} FROM {table} WHERE {data} IS NOT NULL"
+            ))?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -126,8 +131,13 @@ impl Vault {
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            let key = if table == "command_records" {
+                ""
+            } else {
+                ",key_version=?3"
+            };
             let mut update = conn.prepare(&format!(
-                "UPDATE {table} SET {data}=?1,{iv}=?2,key_version=?3 WHERE id=?4"
+                "UPDATE {table} SET {data}=?1,{iv}=?2{key} WHERE id=?4"
             ))?;
             for (id, ct, nonce) in rows {
                 let (new_ct, new_nonce) = next.encrypt(&self.decrypt(&ct, &nonce)?)?;

@@ -1,14 +1,18 @@
 pub mod app_contract;
+pub mod calendar;
 pub mod db;
 pub mod engine;
 pub mod error;
 pub mod fs_store;
+pub mod history;
 pub mod model;
 pub mod portable;
+pub mod prune;
 pub mod recovery;
 pub mod telemetry;
 pub mod timer;
 pub mod vault;
+pub mod views;
 
 // Only instrument explicitly opted-in debug binaries used by subprocess tests.
 #[inline(always)]
@@ -237,3 +241,8 @@ pub fn now_ms() -> i64 {
 pub fn new_ulid() -> String {
     ulid::Ulid::new().to_string()
 }
+
+pub mod assistant_mode;
+pub mod moment;
+pub mod predicate;
+pub mod review;
