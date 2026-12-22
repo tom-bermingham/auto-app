@@ -174,10 +174,10 @@ const steps = [
 const pick = (span: number, width: number, px: number) =>
   steps.find((s) => (s / span) * width >= px) || steps[steps.length - 1];
 const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
-// The arc clears the top of the input, then falls away on either side of it.
-const TOP = 37,
-  BEND = 0.000285,
-  TALL = 128;
+// Subtle horizon arc that clears the composer pill cleanly with no overlap.
+const TOP = 30,
+  BEND = 0.00011,
+  TALL = 76;
 
 /**
  * Time as a dial. The playhead stays put and time turns underneath it, so

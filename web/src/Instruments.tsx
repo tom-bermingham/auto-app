@@ -479,7 +479,7 @@ function Face({
                 >
                   Turn on
                 </button>
-              ) : (
+              ) : !files ? (
                 <button
                   className="primary"
                   disabled={st === 4}
@@ -489,7 +489,7 @@ function Face({
                   <Play size={12} />
                   {runLabel}
                 </button>
-              ))}
+              ) : null)}
             {draft && app === "transform_data" ? (
               <button onClick={() => edit("Draft")}>Edit and test</button>
             ) : lock ? (

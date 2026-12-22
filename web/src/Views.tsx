@@ -815,9 +815,7 @@ export function Views({
     api(root(pid) + "/views", "POST", {
       id: base?.id,
       name: title,
-      expected_revision: base?.revision,
       definition: def,
-      expected_head: library?.head,
     })
       .then((v) => {
         refresh(tick + 1);
@@ -851,31 +849,30 @@ export function Views({
   if (!pid || !graph) return null;
   return (
     <>
-      <div className="v-ui v-tools">
-        <button title="Inspect a file or wire" onClick={() => lens()}>
-          <ScanSearch size={17} />
-        </button>
-        <button onClick={() => list(!shown)}>
-          Views{views.length ? " · " + views.length : ""}
-        </button>
-        {shown && (
-          <section className="v-menu">
-            {views.map((v: any) => (
-              <button
-                key={v.id}
-                onClick={() => {
-                  close();
-                  open(v.id);
-                }}
-              >
-                {v.name}
-                <ChevronRight size={14} />
-              </button>
-            ))}
-            <button onClick={() => lens()}>New view</button>
-          </section>
-        )}
-      </div>
+      {(views.length > 0 || shown) && (
+        <div className="v-ui v-tools">
+          <button onClick={() => list(!shown)}>
+            Views · {views.length}
+          </button>
+          {shown && (
+            <section className="v-menu">
+              {views.map((v: any) => (
+                <button
+                  key={v.id}
+                  onClick={() => {
+                    close();
+                    open(v.id);
+                  }}
+                >
+                  {v.name}
+                  <ChevronRight size={14} />
+                </button>
+              ))}
+              <button onClick={() => lens()}>New view</button>
+            </section>
+          )}
+        </div>
+      )}
       {views
         .filter((v: any) => v.definition.pinned)
         .map((v: any) => (

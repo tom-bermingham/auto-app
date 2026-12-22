@@ -123,7 +123,7 @@ pub fn create(c: &Connection, fs: &FileStore, name: &str, example: &str) -> Core
             wire(&b, &t, "levels", "readings.json")?;
             publish(&t, "river.json", "levels.json", false)?;
             tests = json!([{"name":"Mill Bridge in metres","box_id":t,"input":{"names":{"stations.json":names},"levels":{"readings.json":[{"station":"207","cm":92}]}},"expected":[{"name":"Mill Bridge","m":0.92}]}]);
-            "These are sample readings saved on this computer. Run Stations once to load stations.json. Run Gauge readings three times, waiting for each result. Mill Bridge should show 0.92 m, hold that publication through an offline reading and recover to 0.96 m. Inspect the middle failure on the time ruler."
+            "These are sample readings saved on this computer. Run Gauge readings three times, waiting for each result. Mill Bridge should show 0.92 m, hold that publication through an offline reading and recover to 0.96 m. Inspect the middle failure on the time ruler."
         }
         "lease-offers" => {
             let a = tool("Lease offers", "asset_table", -490., 0., json!({"rows":[]}))?;

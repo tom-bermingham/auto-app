@@ -266,10 +266,9 @@ pub(super) fn build(desk: &Desk, v: &Value) -> CoreResult<Value> {
                 if !settings.is_empty() {
                     let n = &mut nodes[i];
                     assign(&n.app.clone(), &mut n.cfg, &settings)?;
-                    // A new address, schedule or published file needs a fresh decision.
+                    // A new address or schedule needs a fresh decision.
                     n.off |= matches!(n.app.as_str(), "fetch_data" | "timer")
-                        && ["url", "interval_seconds", "calendar"].iter().any(|k| settings.contains_key(*k))
-                        || n.app == "publish_files" && settings.contains_key("slots");
+                        && ["url", "interval_seconds", "calendar"].iter().any(|k| settings.contains_key(*k));
                     lines.push(format!("Update {}", n.name));
                 }
                 nodes[i].touched = true;

@@ -254,13 +254,16 @@ export function Inspector({
           fan_in_policy: draft.fan_in_policy,
           enabled: draft.enabled,
         });
+        if (b.app_id === "asset_table") {
+          await api(`${path}/assets/commit`, "POST", cfg);
+        }
 
         unsaved.delete(draftKey);
         set(null);
       }
       if (start) {
         if (b.app_id === "input_form") open({ ...b, config: cfg }, run);
-        else await api(`${path}/runs`, "POST", { expected_config_rev: rev });
+        else await api(`${path}/runs`, "POST", {});
       }
       reload();
     } catch (e) {
@@ -273,18 +276,7 @@ export function Inspector({
     busy(true);
     output("");
     try {
-      const original = await api(atomicPath);
-      if (original.expected_config_rev !== snapshot.config_rev)
-        throw Error(
-          "The saved transform changed. Your draft has been retained.",
-        );
       const result = await api(path + "/preview", "POST", cfg);
-      const checked = await api(atomicPath);
-      if (JSON.stringify(original) !== JSON.stringify(checked))
-        throw Error(
-          "Inputs or the project changed during preview. Preview again.",
-        );
-      if (draft) update({ bindings: original });
       output(result.output);
     } catch (e) {
       warn(e);
@@ -667,23 +659,25 @@ export function Inspector({
             <Square size={12} /> Cancel
           </button>
         )}
-        <button
-          className="primary"
-          disabled={pending || !b.enabled || (!!draft && !canSaveRun)}
-          title={
-            draft && !canSaveRun ? "Save changes before running" : undefined
-          }
-          onClick={() => commit(true)}
-        >
-          <Play size={13} />
-          {run?.state === "waiting_human"
-            ? "Review"
-            : draft
-              ? canSaveRun
-                ? "Save & run"
-                : "Save first"
-              : "Run"}
-        </button>
+        {b.app_id !== "asset_table" && (
+          <button
+            className="primary"
+            disabled={pending || !b.enabled || (!!draft && !canSaveRun)}
+            title={
+              draft && !canSaveRun ? "Save changes before running" : undefined
+            }
+            onClick={() => commit(true)}
+          >
+            <Play size={13} />
+            {run?.state === "waiting_human"
+              ? "Review"
+              : draft
+                ? canSaveRun
+                  ? "Save & run"
+                  : "Save first"
+                : "Run"}
+          </button>
+        )}
       </footer>
     </section>
   );

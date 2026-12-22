@@ -254,14 +254,6 @@ export function Turn({
                   >
                     Discard
                   </button>
-                  <button
-                    type="button"
-                    className="subtle"
-                    disabled={busy}
-                    onClick={() => decide(prop, t.id, "draft")}
-                  >
-                    Save as draft
-                  </button>
                 </div>
               )}
               {ready && !old && !canEdit && (

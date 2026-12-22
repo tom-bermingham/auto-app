@@ -1114,6 +1114,8 @@ async fn asset_template_publishes_rotates_and_revokes() {
         .unwrap()["id"]
         .as_str()
         .unwrap();
+    h.generation(assets).await;
+    h.post(&format!("boxes/{publisher}/runs"), json!({})).await;
     h.generation(publisher).await;
     let preview = h
         .post(

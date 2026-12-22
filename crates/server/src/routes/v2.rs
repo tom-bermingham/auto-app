@@ -87,7 +87,7 @@ async fn status(u: AuthUser, State(s): State<AppState>) -> Json<Value> {
         json!({"version":"2.5","headless":s.headless,"ready":true,"model":crate::local::available(),"restored_paused":s.engine.is_restored_paused().unwrap_or(true),"data_dir":(s.loopback&&u.is_admin()).then_some(s.config.data_dir)}),
     )
 }
-async fn create(_: AuthUser, State(s): State<AppState>, Json(v): Json<Value>) -> Res {
+async fn create(u: AuthUser, State(s): State<AppState>, Json(v): Json<Value>) -> Res {
     let fs = s.fs_store.clone();
     let p =
         s.db.write(move |c| {
@@ -99,6 +99,35 @@ async fn create(_: AuthUser, State(s): State<AppState>, Json(v): Json<Value>) ->
             )
         })
         .await?;
+    // Commit any seeded asset_table drafts immediately so sample input files are ready to read.
+    let pid = p.id.clone();
+    let asset_ids: Vec<String> = s
+        .db
+        .read(move |c| {
+            let mut ids = Vec::new();
+            for b in auto_core::db::queries::list_boxes(c, &pid)? {
+                if b.app_id == "asset_table"
+                    && b.current_generation_id.is_none()
+                    && !auto_core::db::queries::list_asset_drafts(c, &b.id)?.is_empty()
+                {
+                    ids.push(b.id);
+                }
+            }
+            Ok(ids)
+        })?;
+    for bid in asset_ids {
+        let _ = s
+            .engine
+            .run_box(auto_core::engine::RunRequest {
+                box_id: bid,
+                actor_user_id: Some(u.user_id.clone()),
+                idempotency_key: None,
+                expected_config_rev: None,
+                cause: auto_core::model::TriggerCause::Manual,
+                form_payload: None,
+            })
+            .await;
+    }
     Ok(Json(json!(p)))
 }
 pub(super) fn effect_app(app: &str) -> bool {
@@ -148,7 +177,7 @@ async fn set_state(
                 let b = q::get_box(c, &id)?
                     .filter(|b| b.project_id == pid)
                     .ok_or_else(|| CoreError::NotFound("Item unavailable".into()))?;
-                if v["revision"] != b.config_rev {
+                if v.get("revision").is_some_and(|r| *r != b.config_rev) {
                     return Err(CoreError::Conflict(
                         "The settings changed. Review them again.".into(),
                     ));

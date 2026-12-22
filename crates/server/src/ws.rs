@@ -5,7 +5,7 @@ use auto_core::db::queries;
 use auto_core::engine::{dag, EngineEvent, RunRequest};
 use auto_core::error::{CoreError, CoreResult};
 use auto_core::model::{
-    AssetDraft, BoxNode, BoxRuntimeSummary, Edge, EdgeKind, FanInPolicy, Project, TriggerCause,
+    BoxNode, BoxRuntimeSummary, Edge, EdgeKind, FanInPolicy, Project, TriggerCause,
 };
 use auto_core::telemetry::*;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -922,7 +922,7 @@ enum Inverse {
         target: BoxNode,
     },
     RemoveBox(BoxNode, Vec<Edge>),
-    RestoreBox(BoxNode, Vec<Edge>, Vec<AssetDraft>),
+    RestoreBox(BoxNode, Vec<Edge>),
     RemoveEdge(Edge),
     RestoreEdge(Edge),
     EditEdge {
@@ -1033,14 +1033,12 @@ fn incident(conn: &Connection, b: &BoxNode) -> CoreResult<Vec<Edge>> {
 }
 
 fn remove_box(conn: &Connection, b: BoxNode, edges: Vec<Edge>) -> CoreResult<Change> {
-    // Deleting drops the uploads and the link to the latest result. Keep both
-    // so that undo gives back the box as it was.
-    let drafts = queries::list_asset_drafts(conn, &b.id)?;
+    // Deleting clears the link to the latest result. Keep it so undo restores the box as it was.
     let (_, rev) = queries::tombstone_box(conn, &b.id)?;
     Ok(Change {
         rev,
         delta: json!({"op":"delete_box","box_id":b.id}),
-        inverse: Inverse::RestoreBox(b, edges, drafts),
+        inverse: Inverse::RestoreBox(b, edges),
     })
 }
 
@@ -1115,15 +1113,12 @@ fn apply_inverse(conn: &Connection, pid: &str, action: Inverse) -> CoreResult<Ch
             }
             remove_box(conn, b, edges)
         }
-        Inverse::RestoreBox(b, edges, drafts) => {
+        Inverse::RestoreBox(b, edges) => {
             if conn.execute("UPDATE boxes SET deleted_at=NULL, enabled=?1,
                 current_generation_id=(SELECT id FROM generations WHERE id=?5 AND box_id=?2 AND lifecycle='committed'),
                 last_success_generation_id=(SELECT id FROM generations WHERE id=?6 AND box_id=?2 AND lifecycle='committed')
                 WHERE id=?2 AND project_id=?3 AND deleted_at IS NOT NULL AND config_rev=?4",
                 params![b.enabled,b.id,pid,b.config_rev,b.current_generation_id,b.last_success_generation_id])?!=1{return Err(conflict());}
-            for d in &drafts {
-                queries::upsert_asset_draft(conn, d)?;
-            }
             if b.app_id == "timer" {
                 queries::sync_timer_schedule_from_config(conn, &b.id, &b.config, b.enabled)?;
             }
@@ -1674,19 +1669,10 @@ mod tests {
             )
         };
         let (e, _) = edge(&a.id, &b.id)?;
-        c.execute(
-            "INSERT INTO asset_drafts(id,box_id,display_name,op,sha256,rel_path,created_at) VALUES('d',?,'counts.json','upsert','aa','drafts/x/d',1)",
-            [&b.id],
-        )?;
         let deleted = remove_box(&c, b.clone(), vec![e.clone()])?;
         assert!(queries::get_edge(&c, &e.id)?.is_none());
-        assert!(queries::list_asset_drafts(&c, &b.id)?.is_empty());
         apply_inverse(&c, &pid, deleted.inverse)?;
         assert!(queries::get_edge(&c, &e.id)?.is_some());
-        assert_eq!(
-            queries::list_asset_drafts(&c, &b.id)?[0].display_name,
-            "counts.json"
-        );
         let removed = remove_edge(&c, e)?;
         edge(&b.id, &a.id)?;
         assert!(matches!(

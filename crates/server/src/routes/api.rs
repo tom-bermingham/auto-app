@@ -872,6 +872,56 @@ pub async fn run_box_json(
     if let Some(payload) = &b.form_payload {
         validate_json_uploads(payload)?;
     }
+    // Auto-commit any incoming asset_table boxes that still have uncommitted drafts
+    // (e.g. older projects created before asset_table committed on upload/create).
+    let bid_for_deps = box_id.clone();
+    let pending_assets: Vec<String> = state
+        .db
+        .read(move |conn| {
+            let mut ids = Vec::new();
+            for edge in queries::incoming_data_edges(conn, &bid_for_deps)? {
+                if let Some(src) = queries::get_box(conn, &edge.source_box_id)? {
+                    if src.app_id == "asset_table"
+                        && src.current_generation_id.is_none()
+                        && !queries::list_asset_drafts(conn, &src.id)?.is_empty()
+                    {
+                        ids.push(src.id);
+                    }
+                }
+            }
+            Ok(ids)
+        })?;
+    for aid in pending_assets {
+        if state
+            .engine
+            .run_box(RunRequest {
+                box_id: aid.clone(),
+                actor_user_id: Some(user.user_id.clone()),
+                idempotency_key: None,
+                expected_config_rev: None,
+                cause: TriggerCause::Manual,
+                form_payload: None,
+            })
+            .await
+            .is_ok()
+        {
+            for _ in 0..250 {
+                let check_id = aid.clone();
+                let ready = state
+                    .db
+                    .read(move |conn| {
+                        Ok(queries::get_box(conn, &check_id)?
+                            .is_some_and(|b| b.current_generation_id.is_some()))
+                    })
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
     let accepted = state
         .engine
         .run_box(RunRequest {
@@ -1191,11 +1241,15 @@ pub async fn upload_box_assets(
 }
 
 pub async fn delete_box_asset(
+    Query(query): Query<CommitQuery>,
     user: AuthUser,
     Path((box_id, asset_name)): Path<(String, String)>,
     State(state): State<AppState>,
 ) -> ApiResult<Json<Value>> {
     user.require_scope("projects:write")?;
+    if query.commit {
+        user.require_scope("runs:trigger")?;
+    }
     let draft = AssetDraft {
         id: new_ulid(),
         box_id: box_id.clone(),
@@ -1206,7 +1260,7 @@ pub async fn delete_box_asset(
         byte_size: 0,
         sha256: String::new(),
         meta_json: None,
-        uploaded_by: Some(user.user_id),
+        uploaded_by: Some(user.user_id.clone()),
         created_at: now_ms(),
     };
     let draft_c = draft.clone();
@@ -1216,6 +1270,11 @@ pub async fn delete_box_asset(
         .await?;
     if let Some(r) = old_rel {
         state.fs_store.remove_draft_file(&r);
+    }
+    if query.commit {
+        let Json(mut result) = commit_box_assets(user, Path(box_id), State(state), None).await?;
+        result["removed"] = json!(draft);
+        return Ok(Json(result));
     }
     Ok(Json(json!({ "staged_removal": draft })))
 }

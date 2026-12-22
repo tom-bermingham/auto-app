@@ -215,17 +215,13 @@ export function Assets({ detail, config, update, reload }: any) {
       .filter((f) => f.display_name !== (config.table_filename || "table.json"))
       .map((f) => [f.display_name, f]),
   );
-  for (const draft of detail.drafts)
-    draft.op === "delete"
-      ? all.delete(draft.display_name)
-      : all.set(draft.display_name, draft);
   async function upload(list: FileList | null) {
     if (!list?.length) return;
     const form = new FormData();
     for (const file of list) form.append("file", file);
     busy(true);
     try {
-      await api(path, "POST", form);
+      await api(`${path}?commit=true`, "POST", form);
       reload();
     } catch (e) {
       warn(e);
@@ -270,9 +266,12 @@ export function Assets({ detail, config, update, reload }: any) {
           <span>{f.display_name}</span>
           <small>{size(f.byte_size)}</small>
           <button
-            title="Stage removal"
+            title="Remove file"
             onClick={() =>
-              api(`${path}/${encodeURIComponent(f.display_name)}`, "DELETE")
+              api(
+                `${path}/${encodeURIComponent(f.display_name)}?commit=true`,
+                "DELETE",
+              )
                 .then(reload)
                 .catch(warn)
             }
@@ -281,7 +280,6 @@ export function Assets({ detail, config, update, reload }: any) {
           </button>
         </div>
       ))}
-      <small>Run sends these files to the next tool</small>
       <div className="scroll">
         <table>
           <thead>

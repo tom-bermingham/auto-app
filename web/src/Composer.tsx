@@ -47,6 +47,7 @@ export function Composer({
   clock,
   activeView,
   actor,
+  collaborators,
   onProposalChange,
   jump,
 }: any) {
@@ -65,7 +66,7 @@ export function Composer({
     [live, setLive] = useState<Live | null>(null),
     [deciding, decideBusy] = useState(false),
     [reading, readFile] = useState(""),
-    [panelOpen, setPanelOpen] = useState(true),
+    [panelOpen, setPanelOpen] = useState(false),
     [showList, setShowList] = useState(false),
     [selection, scope] = useState<any>({}),
     [asset, preview] = useState<any>(),
@@ -101,6 +102,10 @@ export function Composer({
   useEffect(() => {
     const el = prompt.current;
     if (!el) return;
+    if (!text) {
+      el.style.height = "";
+      return;
+    }
     el.style.height = "auto";
     el.style.height = Math.min(el.scrollHeight, 160) + "px";
   }, [text]);
@@ -137,7 +142,7 @@ export function Composer({
       preview(null);
       scope({});
       setShowList(false);
-      setPanelOpen(!!saved);
+      setPanelOpen(false);
     }
     pathId.current = pid;
   }, [pid, threadKey, draftKey]);
@@ -564,7 +569,9 @@ export function Composer({
               <span>
                 {showList ? "Conversations" : shortTitle(log?.subject || "")}
               </span>
-              {!showList && log?.owner === actor && (
+              {!showList &&
+                log?.owner === actor &&
+                (collaborators || conversation) && (
                 <button
                   title={
                     conversation
@@ -688,21 +695,6 @@ export function Composer({
               e.target.value = "";
             }}
           />
-          {chip && !blank && (
-            <div className="chip">
-              {chip}
-              <button
-                type="button"
-                title={"Ask about the whole project instead of " + chip}
-                onClick={() => {
-                  scope({});
-                  prompt.current?.focus();
-                }}
-              >
-                <X size={12} />
-              </button>
-            </div>
-          )}
           <div className="ask-row">
             {!viewer && !at && (
               <button
@@ -714,6 +706,21 @@ export function Composer({
               >
                 <Paperclip size={17} />
               </button>
+            )}
+            {chip && !blank && (
+              <div className="chip">
+                <span>{chip}</span>
+                <button
+                  type="button"
+                  title={"Ask about the whole project instead of " + chip}
+                  onClick={() => {
+                    scope({});
+                    prompt.current?.focus();
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
             )}
             <textarea
               className="question"
@@ -757,14 +764,18 @@ export function Composer({
                           : "Ask anything, or describe a change"
               }
             />
-            {pid && !blank && !showConversation && (
+            {pid && !blank && (
               <button
                 type="button"
-                className="icon"
-                title="Conversations"
+                className={"icon" + (showConversation ? " active" : "")}
+                title={showConversation ? "Hide conversation" : "Conversations"}
                 onClick={() => {
-                  setPanelOpen(true);
-                  setShowList(!turns.length);
+                  if (showConversation) {
+                    setPanelOpen(false);
+                  } else {
+                    setPanelOpen(true);
+                    setShowList(!turns.length);
+                  }
                 }}
               >
                 <MessageCircle size={17} />

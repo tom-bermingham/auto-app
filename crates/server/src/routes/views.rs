@@ -133,7 +133,9 @@ async fn save(
  }
  if let Some(at)=req.definition["freeze"].as_str(){history::resolve(c,&p,Some(at))?;}
  let current:i64=c.query_row("SELECT revision FROM views WHERE project_id=? AND id=?",params![p,id],|r|r.get(0)).optional()?.unwrap_or(0);
- if req.expected_revision.unwrap_or(0)!=current{return Err(CoreError::Conflict(format!("View is now at revision {current}")))}
+ if let Some(expected)=req.expected_revision{
+ if expected!=current{return Err(CoreError::Conflict(format!("View is now at revision {current}")))}
+ }
  let revision=current+1;
  if let Some(role)=req.definition["default_role"].as_str(){
  c.execute("UPDATE views SET definition=json_remove(definition,'$.default_role'),revision=revision+1 WHERE project_id=?1 AND id!=?2 AND json_extract(definition,'$.default_role')=?3",params![p,id,role])?;

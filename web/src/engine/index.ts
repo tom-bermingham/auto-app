@@ -358,9 +358,6 @@ export class SpatialEngine {
   command(cmd: any) {
     if (this.disposed) return;
     if (this.locked) return this.emit("error", "Read-only view");
-    const box = this.space.boxes.get(cmd.box_id);
-    if (box && cmd.expected_config_rev == null)
-      cmd = { ...cmd, expected_config_rev: box.config_rev };
     const req = ++this.sequence;
     const timer = window.setTimeout(
       () => this.ack(req, 1, "Command acknowledgment timed out"),

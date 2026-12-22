@@ -1412,6 +1412,7 @@ impl Engine {
                             let prom_files = prom.files.clone();
                             let gid = generation_id.clone();
                             let is_timer = box_node.app_id == "timer";
+                            let is_asset_table = box_node.app_id == "asset_table";
 
                             let commit_res = self
                                 .db
@@ -1561,20 +1562,25 @@ impl Engine {
                                         }),
                                     )?;
 
-                                    // Insert transactional outbox rows for every enabled outgoing edge!
+                                    // Insert transactional outbox rows for every enabled outgoing edge
+                                    // (except asset_table: uploading/editing input files saves immediately
+                                    // without surprising downstream auto-runs).
                                     fan_in::offer(conn, &bid, &gid)?;
-                                    let out_edges = queries::outgoing_enabled_edges(conn, &bid)?;
-                                    let mut edge_ids = Vec::with_capacity(out_edges.len());
-                                    for oe in out_edges {
-                                        let ob_id = new_ulid();
-                                        let dedupe = format!("{}:{}:{}", ev_seq, oe.id, oe.dest_box_id);
-                                        conn.execute(
-                                            "INSERT OR IGNORE INTO outbox (id, project_id, source_event_id, source_box_id, source_generation_id, edge_id, dest_box_id, dedupe_key, state, attempts, next_attempt_at, created_at)
-                                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9, ?9)",
-                                            params![ob_id, pid, ev_seq, bid, gid, oe.id, oe.dest_box_id, dedupe, now],
-                                        )?;
-                                        fan_in::plan(conn, &ob_id, &oe, &gid)?;
-                                        edge_ids.push((oe.id, oe.kind));
+                                    let mut edge_ids = Vec::new();
+                                    if !is_asset_table {
+                                        let out_edges = queries::outgoing_enabled_edges(conn, &bid)?;
+                                        edge_ids.reserve(out_edges.len());
+                                        for oe in out_edges {
+                                            let ob_id = new_ulid();
+                                            let dedupe = format!("{}:{}:{}", ev_seq, oe.id, oe.dest_box_id);
+                                            conn.execute(
+                                                "INSERT OR IGNORE INTO outbox (id, project_id, source_event_id, source_box_id, source_generation_id, edge_id, dest_box_id, dedupe_key, state, attempts, next_attempt_at, created_at)
+                                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9, ?9)",
+                                                params![ob_id, pid, ev_seq, bid, gid, oe.id, oe.dest_box_id, dedupe, now],
+                                            )?;
+                                            fan_in::plan(conn, &ob_id, &oe, &gid)?;
+                                            edge_ids.push((oe.id, oe.kind));
+                                        }
                                     }
 
                                     Ok((next_seq, edge_ids, draft_rels, ev_seq))

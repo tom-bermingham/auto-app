@@ -303,6 +303,8 @@ async fn asset_batch_publishes_private_metadata_and_bundle_round_trips() {
         .unwrap();
     assert_eq!(h.count("SELECT count(*) FROM executions"), 0);
     h.engine.run_box(request(&a, Value::Null)).await.unwrap();
+    h.wait(&a, Succeeded, 1).await;
+    h.engine.run_box(request(&p, Value::Null)).await.unwrap();
     h.wait(&p, Succeeded, 1).await;
     assert_eq!(h.count("SELECT count(*) FROM asset_drafts"), 0);
     assert_eq!(h.bytes(&p, "car.bin"), [0, 255, 42]);
@@ -326,6 +328,8 @@ async fn asset_batch_publishes_private_metadata_and_bundle_round_trips() {
     assert_eq!(cap.slots["car.bin"].generation_id, h.generation(&p));
     assert!(!cap.slots.contains_key("table.json"));
     h.engine.run_box(request(&a, Value::Null)).await.unwrap();
+    h.wait(&a, Succeeded, 2).await;
+    h.engine.run_box(request(&p, Value::Null)).await.unwrap();
     h.wait(&p, Succeeded, 2).await;
     assert_eq!(h.bytes(&p, "car.bin"), [0, 255, 42]);
     assert_eq!(
@@ -380,12 +384,12 @@ async fn mixed_cycles_rollback_and_timer_replay_deduplicates() {
         .run_box(request(&timer, Value::Null))
         .await
         .unwrap();
-    h.wait(&b, Succeeded, 1).await;
+    h.wait(&a, Succeeded, 1).await;
     assert_eq!(h.count("SELECT next_due_ms FROM timer_schedules"), cursor);
     assert_eq!(h.count("SELECT count(*) FROM timer_ticks"), 0);
     h.sql("UPDATE timer_schedules SET next_due_ms=next_due_ms-4*interval_ms");
     h.engine.start_background_services();
-    h.wait(&b, Succeeded, 3).await;
+    h.wait(&a, Succeeded, 3).await;
     assert_eq!(h.count("SELECT count(*) FROM timer_ticks"), 2);
     assert_eq!(h.count("SELECT sum(missed_count) FROM timer_ticks"), 2);
     h.sql("UPDATE timer_schedules SET next_due_ms=next_due_ms-2*interval_ms");

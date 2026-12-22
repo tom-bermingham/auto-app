@@ -476,7 +476,6 @@ export default function Studio({ session }: { session: any }) {
   const enable = async (b: any): Promise<void> => {
     const v = await api("v2/projects/" + pid + "/activations", "POST", {
       box_id: b.id,
-      revision: b.config_rev,
       enabled: !b.enabled,
     });
     setGraph((g: any) => ({
@@ -543,18 +542,6 @@ export default function Studio({ session }: { session: any }) {
         </Popover>
         {pid && graph && (
           <>
-            <Popover
-              title="Project brief"
-              panel="brief-panel"
-              label={
-                <>
-                  <BookOpen size={15} />
-                  Brief
-                </>
-              }
-            >
-              {(shut) => <Brief pid={pid} at={at} lock={lock} close={shut} />}
-            </Popover>
             <Popover title="Project options" label={<Ellipsis size={18} />}>
               {(shut) => (
                 <>
@@ -571,6 +558,16 @@ export default function Studio({ session }: { session: any }) {
                       onBlur={(e) => rename(e.target.value)}
                     />
                   )}
+                  <button
+                    className="row"
+                    onClick={() => {
+                      shut();
+                      open("Brief");
+                    }}
+                  >
+                    <BookOpen size={15} />
+                    Brief
+                  </button>
                   <a
                     className="row"
                     onClick={shut}
@@ -610,24 +607,6 @@ export default function Studio({ session }: { session: any }) {
             count={peers.length}
             seq={timeline.history[0]?.seq}
           />
-        )}
-        {pid && (
-          <button title="Copy link" onClick={copyLink} disabled={waiting}>
-            <Link2 size={17} />
-          </button>
-        )}
-        {pid && graph && (
-          <Popover title="Find a tool" align="right" label={<Search size={17} />}>
-            {(shut) => (
-              <Find
-                graph={graph}
-                pick={(b: any) => {
-                  shut();
-                  jump(b);
-                }}
-              />
-            )}
-          </Popover>
         )}
         {!lock &&
           (pid ? (
@@ -810,6 +789,7 @@ export default function Studio({ session }: { session: any }) {
           }
           activeView={viewId}
           actor={session.user.id}
+          collaborators={peers.length > 1}
           pid={pid}
           graph={graph}
           at={at}
@@ -864,6 +844,9 @@ export default function Studio({ session }: { session: any }) {
                 <X size={17} />
               </button>
             </header>
+            {mode === "Brief" && (
+              <Brief pid={pid} at={at} lock={lock} close={close} />
+            )}
             {mode === "History" && (
               <Logbook
                 chosen={at ? graph : undefined}
