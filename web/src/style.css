@@ -158,7 +158,8 @@ nav button:hover,
   text-overflow: ellipsis;
 }
 .brand {
-  font: 700 14px var(--mono);
+  font-weight: 700;
+  font-size: 14px;
   letter-spacing: 0.14em;
   padding: 0 12px 0 9px;
 }
@@ -175,14 +176,19 @@ nav button:hover,
 }
 .metrics,
 kbd,
-code,
-pre,
 small,
 th,
 h3,
 .events,
 summary {
-  font: 11.5px/1.55 var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+code,
+pre {
+  font: 12px/1.55 var(--mono);
+  letter-spacing: 0;
   color: var(--muted);
 }
 .metrics {
@@ -191,9 +197,7 @@ summary {
 .top small,
 h3,
 th {
-  text-transform: uppercase;
-  letter-spacing: 0.09em;
-  font-size: 10px;
+  font-size: 12px;
 }
 kbd {
   border: 1px solid #393c44;
@@ -346,7 +350,6 @@ input[type="checkbox"] {
 }
 textarea {
   resize: vertical;
-  font-family: var(--mono);
 }
 label {
   display: flex;

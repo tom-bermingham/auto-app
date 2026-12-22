@@ -12,21 +12,21 @@ def save_and_run(page):
 
     def inspect(name):
         page.get_by_title("Find a tool", exact=True).first.click()
-        page.locator(".dialog button.row").filter(has_text=re.compile("^"+name)).first.click()
+        page.locator(".pop-panel button.row").filter(has_text=re.compile("^"+name)).first.click()
         page.get_by_title("Edit tool").click()
-        page.locator(".inspector h2").filter(has_text=name).wait_for()
+        expect(page.locator(".inspector").get_by_label("Name", exact=True)).to_have_value(name)
 
     button("River levels").click()
     for label in ["Stations", "Gauge readings"]:
         inspect(label)
         page.locator(".inspector footer button.primary").click()
-        expect(page.locator(".instrument.chosen")).to_contain_text("Ready")
+        page.locator(".instrument.chosen .fine").wait_for()
         page.keyboard.press("Escape")
     inspect("Convert")
-    expect(page.locator(".instrument.chosen")).to_contain_text("Ready")
+    page.locator(".instrument.chosen .fine").wait_for()
     expr = page.locator(".inspector textarea:visible").first
     expr.fill(expr.input_value() + " | .")
-    button("Preview transform").click()
+    button("Preview result").click()
     expect(page.locator(".inspector pre").first).to_contain_text("0.92")
 
     def mutation(r):

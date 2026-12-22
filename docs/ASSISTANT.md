@@ -51,10 +51,10 @@ For the normal setup use the [first launch instructions](../README.md). The foll
     auto secret set OPENROUTER_API_KEY --project northeast
     auto model configure northeast '{"routes":["ember","qwen"],"credential_ref":"OPENROUTER_API_KEY","daily_requests":20,"daily_tokens":75000}'
     auto model policy northeast
-    auto model use northeast ember --reasoning minimal
+    auto model use northeast ember --reasoning medium
     auto ask northeast THREAD "Suggest a project brief for this job"
 
-Before a remote turn, inspect the returned `route` and `scope`. The scope shows the message, cursor, selected tool label and type, row key, previous request from the same actor when available, and any supplied excerpt. The host also sends its fixed instructions and structured response settings. The HTTP caller may include `excerpt` up to 4 KiB. No source files or full transcripts are attached automatically. To proceed, repeat the same request with the returned digest.
+Before a remote turn, inspect the returned `route` and `scope`. The scope shows the question, how the project is set up, the brief and any supplied excerpt. It also states that the model may look things up while it answers. Those lookups can read tool settings, project files, recent runs, errors and recent changes. Earlier turns in the same thread are included. Credentials, headers and URL queries are removed. The host also sends its fixed instructions. The HTTP caller may include `excerpt` up to 4 KiB. Each answer lists what was read in `response.looked_at`. To proceed, repeat the same request with the returned digest.
 
     auto ask northeast THREAD "Suggest a project brief for this job" --confirm-egress DIGEST
     auto model usage northeast
@@ -68,7 +68,7 @@ A single custom OpenAI-compatible endpoint can also be configured. For example, 
     auto model configure northeast '{"routes":["custom"],"endpoint":"http://127.0.0.1:11434/v1","custom_model":"my-model"}'
     auto model use northeast custom
 
-Server endpoints outside loopback must use HTTPS. A custom key can be referenced with `custom_credential_ref`. Every request outside AUTO's private worker goes through the confirmation step. Local models and remote models can answer, clarify, propose brief changes, rename a tool, group or filter fields, and propose the lease and regional view examples. Other graph edits use the project editor or API. A bad response cannot authorize a change. Model IDs, reasoning options and schema support vary by service. There is no automatic retry or provider substitution.
+Server endpoints outside loopback must use HTTPS. A custom key can be referenced with `custom_credential_ref`. Every request outside AUTO's private worker goes through the confirmation step. Remote models can look things up, answer, ask a question, and propose adding, changing, connecting or removing several tools at once, as well as views and brief changes. The local model has a smaller set: answers, brief changes, renames, grouping and filtering. The host checks every proposal and nothing changes until a person applies it. New tools that act outside the project start turned off. Model IDs, reasoning options and tool support vary by service. A dropped connection, a rate limit or a server error is retried once. There is no provider substitution.
 
 ## HTTP equivalents
 
@@ -78,7 +78,7 @@ Use `/api/v2`, authenticated project access and a fresh `Idempotency-Key` per mu
 | --- | --- |
 | `GET /models`, `GET /models/{key}` | Profiles and model details |
 | `GET P/ai-policy`, `PUT P/ai-policy` | Read or replace policy. PUT accepts the JSON shown above. |
-| `PUT P/preferences/model` | `{"model":"ember","reasoning":"minimal"}` |
+| `PUT P/preferences/model` | `{"model":"ember","reasoning":"medium"}` |
 | `GET P/usage` | Latest 250 receipts for this actor |
 | `POST P/threads` | `{"branch":"main","subject":"New York"}` |
 | `GET P/threads`, `GET P/threads/{id}` | Latest 250 threads and up to 100 recent turns in a thread |
@@ -90,4 +90,4 @@ Use `/api/v2`, authenticated project access and a fresh `Idempotency-Key` per mu
 | `POST P/proposals/{id}/apply` | `{"expected_head":"HEAD","digest":"HASH"}` |
 | `POST P/proposals/{id}/dismiss` or `/refresh` | Close the proposal or recompute an offline proposal. Model requests require explicit resubmission. |
 
-The message endpoint waits for its complete structured response. The thread endpoint can be polled for a running turn while another request is pending. Ready proposals expire after 24 hours. A conflict returns `409 proposal_stale`. Review the changed project and refresh or resubmit before accepting. Assistant policies govern conversational turns. Operational AI search and prompt boxes have their own explicit provider settings.
+The message endpoint waits for its complete structured response. Send `Accept: text/event-stream` to follow it live as `turn`, `step`, `delta`, `reset`, `done` and `error` events. `POST /api/projects/{id}/restore` brings back an archived project. Ready proposals expire after 24 hours. A conflict returns `409 proposal_stale`. Review the changed project and refresh or resubmit before accepting. Assistant policies govern conversational turns. Operational AI search and prompt boxes have their own explicit provider settings.

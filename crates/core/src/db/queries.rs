@@ -294,10 +294,18 @@ pub fn archive_project(conn: &Connection, project_id: &str) -> CoreResult<()> {
     if n == 0 {
         return Err(CoreError::NotFound(format!("project '{project_id}'")));
     }
-    conn.execute(
-        "UPDATE timer_schedules SET enabled = 0 WHERE box_id IN (SELECT id FROM boxes WHERE project_id = ?1)",
+    // Schedules skip archived projects, so they need no change here and an undo is exact.
+    Ok(())
+}
+
+pub fn restore_project(conn: &Connection, project_id: &str) -> CoreResult<()> {
+    let n = conn.execute(
+        "UPDATE projects SET archived_at = NULL WHERE id = ?1 AND archived_at IS NOT NULL",
         params![project_id],
     )?;
+    if n == 0 {
+        return Err(CoreError::NotFound(format!("project '{project_id}'")));
+    }
     Ok(())
 }
 

@@ -7,6 +7,7 @@ import "./style.css";
 import { Mobile } from "./Views";
 import "./studio.css";
 import "./craft.css";
+import "./flow.css";
 const Studio = lazy(() => import("./Studio"));
 function Brand() {
   return (
@@ -19,13 +20,14 @@ function Brand() {
   );
 }
 function Toast() {
-  const [message, set] = useState("");
+  const [note, set] = useState<any>(null);
   useEffect(() => {
     let timer = 0;
     function notice(e: Event) {
-      set((e as CustomEvent).detail);
+      const v = (e as CustomEvent).detail;
+      set(typeof v === "string" ? { message: v } : v);
       clearTimeout(timer);
-      timer = window.setTimeout(() => set(""), 5000);
+      timer = window.setTimeout(() => set(null), v?.act ? 9000 : 5000);
     }
     window.addEventListener("notice", notice);
     return () => {
@@ -33,10 +35,24 @@ function Toast() {
       window.removeEventListener("notice", notice);
     };
   }, []);
-  return message ? (
-    <button role="alert" className="toast" onClick={() => set("")}>
-      {message} <X size={14} />
-    </button>
+  return note ? (
+    <div role="alert" className="toast">
+      <span>{note.message}</span>
+      {note.act && (
+        <button
+          className="toast-act"
+          onClick={() => {
+            set(null);
+            note.act();
+          }}
+        >
+          {note.label}
+        </button>
+      )}
+      <button title="Dismiss" onClick={() => set(null)}>
+        <X size={14} />
+      </button>
+    </div>
   ) : null;
 }
 function Login() {

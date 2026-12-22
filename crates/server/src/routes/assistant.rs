@@ -10,7 +10,8 @@ use auto_core::{
 };
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
@@ -18,8 +19,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+#[path = "assistant/changes.rs"]
+mod changes;
 #[path = "assistant/compose.rs"]
 mod compose;
+#[path = "assistant/lookup.rs"]
+mod lookup;
 #[path = "assistant/provider.rs"]
 mod provider;
 
@@ -67,7 +72,7 @@ pub fn router() -> Router<AppState> {
             get(get_thread).delete(delete_thread),
         )
         .route("/projects/:project/threads/:id/visibility", put(share))
-        .route("/projects/:project/threads/:id/messages", post(ask))
+        .route("/projects/:project/threads/:id/messages", post(converse))
         .route("/projects/:project/turns/:id", get(get_turn))
         .route("/projects/:project/turns/:id/cancel", post(cancel))
         .route("/projects/:project/proposals/:id", get(get_proposal))
@@ -300,25 +305,12 @@ async fn dismiss(u: AuthUser, State(s): State<AppState>, Path((p, id)): Key) -> 
     ))
 }
 
+/// What a person agrees to send. The assistant reads what a question needs, so
+/// one honest list covers the project instead of a new prompt per question.
 fn scope_categories(scope: &Value) -> Vec<&'static str> {
-    let mut cats = Vec::new();
-    if scope.get("project").is_some() || scope.get("tools").is_some() || scope.get("connections").is_some() {
-        cats.push("project_structure");
-    }
-    if scope.get("purpose").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
-        cats.push("brief");
-    }
-    if scope.get("tools").and_then(Value::as_array).is_some_and(|arr| arr.iter().any(|t| t.get("file_schema").is_some())) {
-        cats.push("file_schemas");
-    }
-    if scope.get("sheet").is_some() {
-        cats.push("sample_rows");
-    }
+    let mut cats = vec!["question", "project_structure", "brief", "lookups"];
     if scope.get("excerpt").is_some() {
         cats.push("excerpt");
-    }
-    if scope.get("message").is_some() {
-        cats.push("question");
     }
     cats
 }
@@ -463,11 +455,106 @@ async fn refresh(u: AuthUser, State(s): State<AppState>, Path((p, id)): Key) -> 
     .await
 }
 
+/// Clients that accept an event stream see each lookup and the text as it is
+/// written. The turn finishes and is saved even if the reader goes away.
+async fn converse(
+    u: AuthUser,
+    State(s): State<AppState>,
+    Path(key): Key,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> ApiResult<Response> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    if !headers
+        .get("accept")
+        .is_some_and(|v| v.to_str().unwrap_or("").contains("text/event-stream"))
+    {
+        return Ok(ask(u, State(s), Path(key), Json(req)).await?.into_response());
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let last = match respond(u, s, key, req, Some(&tx)).await {
+            Ok(Json(turn)) => json!({"type":"done","turn":turn}),
+            Err(e) => json!({"type":"error","code":e.code,"message":e.message}),
+        };
+        let _ = tx.send(last);
+    });
+    let events = futures::stream::unfold(rx, |mut rx| async move {
+        let v = rx.recv().await?;
+        let event = Event::default().data(v.to_string());
+        Some((Ok::<_, std::convert::Infallible>(event), rx))
+    });
+    Ok(Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
 async fn ask(
     u: AuthUser,
     State(s): State<AppState>,
-    Path((p, tid)): Key,
+    Path(key): Key,
     Json(req): Json<Value>,
+) -> Out {
+    respond(u, s, key, req, None).await
+}
+
+/// Validate a proposal the way applying it would, while the model can still fix it.
+fn check_intent(
+    desk: &lookup::Desk,
+    req: &Value,
+    prev: &Value,
+    call: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let words = |e: CoreError| match e {
+        CoreError::Validation(m) | CoreError::Conflict(m) | CoreError::NotFound(m) => m,
+        _ => "That change could not be checked.".into(),
+    };
+    let mut intent = changes::intent(desk, call, args).map_err(words)?;
+    intent["checked"] = json!(true);
+    if intent["kind"] == "clarify" {
+        return Ok(intent);
+    }
+    if desk.past {
+        return Err("The person is looking at the past, where nothing can be changed. Tell them to return to now first.".into());
+    }
+    let draft = settle(desk, req, prev, &intent).map_err(words)?;
+    if draft["patch"].is_null() {
+        return Err(txt(&draft, "text").to_owned());
+    }
+    desk.s
+        .db
+        .read(|c| {
+            history::preview_edit(
+                c,
+                desk.pid,
+                txt(desk.g, "branch"),
+                txt(desk.g, "head"),
+                &draft["patch"],
+                &desk.s.apps,
+            )
+        })
+        .map_err(words)?;
+    Ok(intent)
+}
+fn settle(desk: &lookup::Desk, req: &Value, prev: &Value, intent: &Value) -> CoreResult<Value> {
+    if intent["kind"] == "changes" {
+        return changes::build(desk, intent);
+    }
+    let mut req = req.clone();
+    if intent["box_id"].is_string() {
+        req["selection"] = json!({"box_id":intent["box_id"]});
+    }
+    compose::answer(
+        desk.s, desk.pid, desk.actor, desk.g, &req, prev, intent, desk.past,
+    )
+}
+
+async fn respond(
+    u: AuthUser,
+    s: AppState,
+    (p, tid): (String, String),
+    req: Value,
+    live: Option<&tokio::sync::mpsc::UnboundedSender<Value>>,
 ) -> Out {
     let pid = project(&s, &u, &p)?;
     let actor = u.user_id;
@@ -475,14 +562,16 @@ async fn ask(
         return Err(ApiError::bad_request("Use a short question up to 24 KiB"));
     }
     let id = new_ulid();
-    let (thread_doc,g,prev)=s.db.read(|c|{
+    let (thread_doc,g,prev,turns)=s.db.read(|c|{
  let doc=thread(c,&pid,&actor,&tid)?;
  let at=req["at"].as_str().filter(|s|*s!="live").unwrap_or(txt(&doc,"branch"));
  let g=auto_core::moment::graph(c,&pid,Some(at),req["time"].as_str())?;
  let prior=rows(c,"SELECT json_set(payload,'$.context',json_extract(response,'$.context'),'$.answer',json_extract(response,'$.text')) FROM assistant_turns WHERE thread=? ORDER BY rowid DESC LIMIT 1",[&tid])?.pop().unwrap_or_default();
- Ok((doc,g,prior))
+ let mut turns=rows(c,&format!("{TURN} AND t.thread=?4 ORDER BY t.rowid DESC LIMIT 20"),params![now_ms(),pid,actor,tid])?;
+ turns.reverse();
+ Ok((doc,g,prior,turns))
  })?;
-    let route = provider::Request::new(&s, &pid, &actor, &req, &prev, &g)?;
+    let route = provider::Request::new(&s, &pid, &actor, &req, &prev, &g, &turns)?;
     let model = txt(&route.profile, "key").to_owned();
     let manual = req["kind"] == "human";
     if route.remote && !manual {
@@ -575,6 +664,19 @@ async fn ask(
         }
         _ => result?,
     };
+    if let Some(tx) = live {
+        let _ = tx.send(json!({"type":"turn","id":id,"thread":tid}));
+    }
+    let past = req["at"]
+        .as_str()
+        .is_some_and(|v| v != "live" && v != thread_doc["branch"]);
+    let desk = lookup::Desk {
+        s: &s,
+        pid: &pid,
+        actor: &actor,
+        g: &g,
+        past,
+    };
     let (intent, usage, outcome) = if manual {
         (
             json!({"kind":"human","text":"Message recorded."}),
@@ -585,7 +687,7 @@ async fn ask(
         (Value::Null, Value::Null, "local")
     } else {
         // Stop awaiting the provider when a separate client closes this turn.
-        let generate = route.generate(&s, &pid);
+        let generate = route.generate(&desk, &req, &prev, live);
         tokio::pin!(generate);
         loop {
             tokio::select! {
@@ -600,16 +702,13 @@ async fn ask(
             }
         }
     };
-    let past = req["at"]
-        .as_str()
-        .is_some_and(|v| v != "live" && v != thread_doc["branch"]);
     let computed = if matches!(
         txt(&intent, "kind"),
         "human" | "answer" | "clarify" | "unsupported"
     ) {
         Ok(intent.clone())
     } else {
-        compose::answer(&s, &pid, &actor, &g, &req, &prev, &intent, past)
+        settle(&desk, &req, &prev, &intent)
     };
     let mut status = if matches!(outcome, "failed" | "outcome_uncertain") {
         "failed"
@@ -619,7 +718,11 @@ async fn ask(
     let mut response=computed.unwrap_or_else(|e|{
  status="failed";json!({"kind":"unsupported","text":match e{ CoreError::Validation(msg)=>msg,_=>"Recorded evidence unavailable.".into() }})
  });
+    if intent["looked_at"].is_array() {
+        response["looked_at"] = intent["looked_at"].clone();
+    }
     if txt(&intent, "kind") == "brief"
+        && intent["checked"] != true
         && !txt(&req, "message").to_ascii_lowercase().contains("brief")
     {
         response = json!({"kind":"answer","text":intent["text"]});
@@ -658,6 +761,8 @@ async fn ask(
  c.execute("INSERT INTO assistant_proposals VALUES(?,?,?,'ready',?)",params![key,id,prop.to_string(),expires])?;
  }
  c.execute("UPDATE assistant_turns SET response=?,status=? WHERE id=?",params![response.to_string(),status,id])?;
+ // Swap the admission estimate for what the provider counted.
+ if let (Some(a),Some(b))=(usage["input_tokens"].as_i64(),usage["output_tokens"].as_i64()){c.execute("UPDATE assistant_usage SET reserved=max(1,?) WHERE turn=?",params![a+b,id])?;}
  c.execute("UPDATE assistant_usage SET receipt=json_set(receipt,'$.outcome',?,'$.usage',json(?),'$.duration_ms',?,'$.validation',?,'$.output_digest',?) WHERE turn=?",params![outcome,usage.to_string(),(now_ms()-start).max(0),status,hash,id])?;
  turn(c,&pid,&actor,&id)
  }).await?))
@@ -798,8 +903,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let routes=Router::new().route("/v1/chat/completions",post(|Json(v):Json<Value>|async move{
         assert_eq!(v["model"], "accepted");
-        assert_eq!(v["stream"],false);
-        assert!(v["messages"][1]["content"].as_str().unwrap().contains("help"));
+        assert_eq!(v["stream"],true);
+        assert_eq!(v["messages"].as_array().unwrap().last().unwrap()["content"],"help");
         Json(json!({"model":"accepted","choices":[{"finish_reason":"stop","message":{"content":r#"{"kind":"brief","text":"Proposed decision."}"#}}],"usage":{"completion_tokens":123}}))
         }));
         let mock = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
@@ -1574,5 +1679,167 @@ mod tests {
 
         mock.abort();
         db.shutdown();
+    }
+
+    async fn sample_state(tmp: &std::path::Path, kind: &'static str) -> (State<AppState>, String) {
+        let cfg = auto_core::CoreConfig {
+            data_dir: tmp.to_path_buf(),
+            http_allowlist: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let db = crate::open_db(&cfg).unwrap();
+        let fs = crate::open_fs(&cfg).unwrap();
+        let store = fs.clone();
+        let p = db
+            .write(move |c| super::super::samples::create(c, &store, "Sample", kind))
+            .await
+            .unwrap();
+        let vault = crate::open_vault(&cfg).unwrap();
+        let apps = auto_apps::build_app_registry();
+        let engine = auto_core::engine::Engine::new(cfg.clone(), db.clone(), fs.clone(), vault.clone(), apps.clone());
+        let s = State(AppState {
+            config: cfg,
+            db,
+            fs_store: fs,
+            vault,
+            apps,
+            engine,
+            ws_hub: crate::ws::WsHub::new(),
+            no_auth_local: false,
+            headless: true,
+            loopback: true,
+            started_at: std::time::Instant::now(),
+        });
+        (s, p.id)
+    }
+
+    /// The model looks, gets a proposal wrong, fixes it, and remembers the thread.
+    #[tokio::test]
+    async fn assistant_looks_things_up_streams_and_corrects_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, pid) = sample_state(tmp.path(), "river-levels").await;
+        let db = s.db.clone();
+        for name in ["Stations", "Gauge readings"] {
+            let id = db.read(|c| queries::list_boxes(c, &pid)).unwrap().into_iter().find(|b| b.name == name).unwrap().id;
+            wait_run(&s.engine, &db, &id).await;
+            wait_settled(&db, &pid).await;
+        }
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let routes = Router::new().route("/v1/chat/completions", post(move |Json(v): Json<Value>| {
+            let log = log.clone();
+            async move {
+                let n = { let mut l = log.lock(); l.push(v); l.len() };
+                let call = |id: &str, name: &str, args: Value| {
+                    let a = args.to_string();
+                    let (x, y) = a.split_at(a.len() / 2);
+                    vec![
+                        json!({"model":"stub-1","choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":x}}]}}]}),
+                        json!({"model":"stub-1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":y}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+                    ]
+                };
+                let steps = |rule: &str| json!({"title":"Add feet","summary":"Adds a feet reading.","steps":[
+                    {"op":"add","name":"Feet","type":"transform","settings":{"expression":rule,"output_filename":"feet.json"}},
+                    {"op":"connect","from":"Convert","to":"Feet","file":"levels.json"}]});
+                let chunks = match n {
+                    1 => call("a", "read_file", json!({"tool":"Convert","query":"map(.m) | max"})),
+                    2 => vec![
+                        json!({"model":"stub-1","choices":[{"delta":{"content":"The highest is "}}]}),
+                        json!({"model":"stub-1","choices":[{"delta":{"content":"**0.92 m**."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5}}),
+                    ],
+                    3 => call("b", "propose_changes", steps("[.[] | {ft: (.name / 0.3048)}]")),
+                    _ => call("c", "propose_changes", steps("[.[] | {name, ft: (.m / 0.3048)}]")),
+                };
+                let text = chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+                ([("content-type", "text/event-stream")], text)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let owner = user("test");
+        let policy = json!({"routes":["custom"],"endpoint":format!("http://{addr}/v1"),"custom_model":"stub-1"});
+        let _ = provider::configure(owner.clone(), s.clone(), Path(pid.clone()), Json(policy)).await.unwrap();
+        let t = create_thread(owner.clone(), s.clone(), Path(pid.clone()), Json(json!({}))).await.unwrap().0;
+        let key = (pid.clone(), txt(&t, "id").to_owned());
+        let q = "What is the highest level?";
+        let gate = ask(owner.clone(), s.clone(), Path(key.clone()), Json(json!({"model":"custom","message":q}))).await.unwrap().0;
+        assert!(seen.lock().is_empty(), "nothing is sent before permission");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", "text/event-stream".parse().unwrap());
+        let r = converse(owner.clone(), s.clone(), Path(key.clone()), headers, Json(json!({"model":"custom","message":q,
+            "confirm_egress":true,"egress_digest":gate["egress_digest"],"allow_for_project":true}))).await.unwrap();
+        let raw = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let events: Vec<Value> = String::from_utf8_lossy(&raw).lines().filter_map(|l| l.strip_prefix("data: ")).map(|l| serde_json::from_str(l).unwrap()).collect();
+        let kinds: Vec<&str> = events.iter().map(|e| txt(e, "type")).collect();
+        assert_eq!(kinds, ["turn", "reset", "step", "delta", "delta", "done"]);
+        assert_eq!(events[2]["label"], "Read Convert");
+        let done = &events[5]["turn"];
+        assert_eq!(done["response"]["text"], "The highest is **0.92 m**.");
+        assert_eq!(done["response"]["looked_at"][0]["label"], "Read Convert");
+        assert_eq!(done["receipt"]["usage"]["input_tokens"], 30);
+        let evidence = seen.lock()[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(evidence.contains("0.92"), "{evidence}");
+
+        // Permission covers the follow-up, and the thread is remembered.
+        let next = ask(owner.clone(), s.clone(), Path(key.clone()), Json(json!({"model":"custom","message":"Add that in feet"}))).await.unwrap().0;
+        assert_eq!(next["status"], "completed", "{next}");
+        let sent = seen.lock().clone();
+        assert_eq!(sent.len(), 4);
+        let said = sent[2]["messages"].to_string();
+        assert!(said.contains(q) && said.contains("The highest is **0.92 m**."));
+        let fix = sent[3]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(fix.contains("rule failed"), "{fix}");
+        let prop = &next["response"]["proposal"];
+        assert_eq!(prop["status"], "ready", "{next}");
+        assert_eq!(prop["preview"]["verified"], true);
+        assert_eq!(prop["preview"]["lines"], json!(["Add Feet", "Connect Convert to Feet"]));
+        let applied = apply(owner, s.clone(), Path((pid.clone(), txt(prop, "id").to_owned())),
+            Json(json!({"expected_head":prop["expected_head"],"digest":prop["digest"],"mode":"apply"}))).await.unwrap().0;
+        assert_eq!(applied["ok"], true);
+        assert!(db.read(|c| queries::list_boxes(c, &pid)).unwrap().iter().any(|b| b.name == "Feet"));
+        mock.abort();
+        db.shutdown();
+    }
+
+    #[tokio::test]
+    async fn proposed_changes_stay_inside_their_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, pid) = sample_state(tmp.path(), "lease-offers").await;
+        let g = s.db.read(|c| auto_core::moment::graph(c, &pid, None, None)).unwrap();
+        let desk = lookup::Desk { s: &s, pid: &pid, actor: "test", g: &g, past: false };
+        let run = |steps: Value| {
+            let a = json!({"title":"T","summary":"S","steps":steps});
+            check_intent(&desk, &json!({"message":"x"}), &Value::Null, "propose_changes", &a)
+                .and_then(|i| changes::build(&desk, &i).map_err(|e| format!("{e:?}")))
+        };
+        let name = |app: &str| g["boxes"].as_array().unwrap().iter().find(|b| b["app_id"] == app).map(|b| txt(b, "name").to_owned()).unwrap();
+        let (publish, files) = (name("publish_files"), name("asset_table"));
+        for bad in [
+            json!([{"op":"update","tool":publish,"settings":{"require_review":false}}]),
+            json!([{"op":"connect","from":files,"to":publish}]),
+            json!([{"op":"add","name":"Get","type":"fetch","settings":{"url":"https://example.org/a?key=1"}}]),
+            json!([{"op":"add","name":"Get","type":"fetch","settings":{"url":"https://example.org/a","headers":[]}}]),
+            json!([{"op":"add","name":"Leak","type":"transform","settings":{"expression":"env"}}]),
+            json!([{"op":"remove","tool":"Not here"}]),
+            json!([]),
+        ] {
+            assert!(run(bad.clone()).is_err(), "{bad}");
+        }
+        let ok = run(json!([
+            {"op":"add","name":"Each morning","type":"timer","settings":{"calendar":{"zone":"America/New_York","time":"08:00:00","weekdays":[1,2,3,4,5]}}},
+            {"op":"add","name":"Read page","type":"fetch","settings":{"url":"https://example.org/data"}},
+            {"op":"add","name":"Tidy","type":"transform","settings":{"expression":"."}},
+            {"op":"connect","from":"Each morning","to":"Read page"},
+            {"op":"connect","from":"Read page","to":"Tidy"}])).unwrap();
+        let boxes = ok["patch"]["boxes"].as_object().unwrap();
+        for b in boxes.values() {
+            assert_eq!(b["enabled"], b["app_id"] == "transform_data", "{b}");
+        }
+        let x = |n: &str| boxes.values().find(|b| b["name"] == n).unwrap()["pos_x"].as_f64().unwrap();
+        assert!(x("Each morning") < x("Read page") && x("Read page") < x("Tidy"));
+        assert!(ok["patch"]["edges"].as_object().unwrap().values().any(|e| e["kind"] == "trigger"));
+        s.db.shutdown();
     }
 }

@@ -272,6 +272,19 @@ pub async fn delete_project(
     Ok(Json(json!({ "ok": true })))
 }
 
+pub async fn restore_project(
+    user: AuthUser,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Value>> {
+    user.require_scope("projects:write")?;
+    state
+        .db
+        .write(move |conn| queries::restore_project(conn, &id))
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 pub async fn patch_graph(
     user: AuthUser,
     Path(id): Path<String>,

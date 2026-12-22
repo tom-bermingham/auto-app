@@ -71,7 +71,7 @@
 }
 .v-ui textarea {
   width: 100%;
-  font: 13px/1.55 var(--mono);
+  line-height: 1.55;
 }
 .v-ui pre {
   white-space: pre-wrap;

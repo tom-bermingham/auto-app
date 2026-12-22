@@ -1,16 +1,22 @@
 import { useEffect, useState } from "react";
-import { GitBranch, History, ChevronRight, ChevronLeft, X } from "lucide-react";
+import { X } from "lucide-react";
 import { api, useResource, warn } from "./hud/client";
-import { formatProjectTime, projectZone } from "./Clock";
+import {
+  eventLabel,
+  formatProjectTime,
+  localZone,
+  noise,
+} from "./Clock";
 const pretty = (v: any) => JSON.stringify(v, null, 2);
 export function Logbook({ chosen, pid, timeline, at, go, lock, earlier }: any) {
   const path = "v2/projects/" + pid;
   const [data, show] = useState<any>(),
-    [cursor, move] = useState(at || "main");
+    [naming, name] = useState("");
   const preview = useResource(
     path + "/snapshot?at=" + encodeURIComponent(at || "main"),
   );
-  const zone = projectZone(preview || chosen);
+  const zone = localZone();
+  const day = { includeDate: true, includeZone: false, browserZone: zone };
   const live = timeline?.branches?.find((b: any) => b.name === "main");
   const branch = preview?.branch || "main";
   function post(op: string, v: any) {
@@ -30,38 +36,60 @@ export function Logbook({ chosen, pid, timeline, at, go, lock, earlier }: any) {
       })
       .catch(warn);
   }
-  function name(op: string) {
-    const s = prompt(
-      op === "branches" ? "Name this alternative" : "Name this moment",
-    );
-    if (s)
-      post(op, {
-        name: s,
-        at: chosen?.cursor || at || "main",
-        time: chosen?.time,
-        message: s,
-      });
-  }
   return (
     <>
       {preview && (
         <>
           <p>
             {at ? (branch !== "main" && at === branch ? "Draft" : "Looking back") : "Latest change"} ·{" "}
-            {formatProjectTime(preview.recorded_at_ms, zone, {
-              includeDate: true,
-              seconds: true,
-            })}
+            {formatProjectTime(preview.recorded_at_ms, zone, day)}
           </p>
           <div className="line">
-            {!lock && (
-              <>
-                <button onClick={() => name("branches")}>
-                  Try another version
-                </button>
-                <button onClick={() => name("commits")}>Save moment</button>
-              </>
-            )}
+            {!lock &&
+              (naming ? (
+                <form
+                  className="inline-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const s = String(
+                      new FormData(e.currentTarget).get("name"),
+                    ).trim();
+                    if (!s) return;
+                    post(naming, {
+                      name: s,
+                      at: chosen?.cursor || at || "main",
+                      time: chosen?.time,
+                      message: s,
+                    });
+                    name("");
+                  }}
+                >
+                  <input
+                    name="name"
+                    autoFocus
+                    required
+                    aria-label="Name"
+                    placeholder={
+                      naming === "branches"
+                        ? "Name this draft"
+                        : "Name this moment"
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key !== "Escape") return;
+                      e.stopPropagation();
+                      name("");
+                    }}
+                  />
+                  <button className="primary">Save</button>
+                </form>
+              ) : (
+                <>
+                  <button onClick={() => name("commits")}>
+                    Save this moment
+                  </button>
+                  <button onClick={() => name("branches")}>Start a draft</button>
+                </>
+              ))}
             {at && (
               <button
                 onClick={() =>
@@ -141,19 +169,12 @@ export function Logbook({ chosen, pid, timeline, at, go, lock, earlier }: any) {
         ))}
       </div>
       <h3>Recorded changes</h3>
-      {timeline?.history?.map((e: any) => (
+      {timeline?.history?.filter((e: any) => !noise.test(e.kind)).map((e: any) => (
         <button className="row" key={e.seq} onClick={() => go(e.cursor)}>
           <small>
-            {formatProjectTime(e.recorded_at_ms, zone, {
-              includeDate: true,
-              seconds: true,
-            })}
+            {formatProjectTime(e.recorded_at_ms, zone, day)}
           </small>
-          <span>
-            {(e.message || e.kind || "Project changed")
-              .replace(/[._]/g, " ")
-              .replace(/\bmain\b/g, "current version")}
-          </span>
+          <span>{eventLabel(e)}</span>
         </button>
       ))}
       {timeline?.history?.at(-1)?.seq > 1 && (
@@ -387,7 +408,7 @@ export function Past({ box, graph, close, viewer, go }: any) {
           .map((r: any) => (
             <details key={r.id}>
               <summary>
-                {r.state} · {formatProjectTime(r.queued_at, projectZone(graph))}
+                {r.state} · {formatProjectTime(r.queued_at, localZone())}
               </summary>
               <p>{r.error_detail || "Saved input"}</p>
               {canEdit && (

@@ -392,23 +392,17 @@ export class Renderer {
       const policy = space.boxes.get(e.dest_box_id)?.config?.inputs?.[e.alias];
       if (
         z > 0.55 &&
-        (ui.edge === id ||
-          ui.hover.id === id ||
-          policy?.resolution === "matching" ||
-          e.kind === "trigger")
+        (ui.edge === id || ui.hover.id === id)
       ) {
         const c = path(id);
         const x = (c[0] + c[6] + 3 * (c[2] + c[4])) / 8;
         const y = (c[1] + c[7] + 3 * (c[3] + c[5])) / 8;
-        const label =
-          e.kind === "trigger"
-            ? "tick"
-            : policy?.resolution === "matching"
-              ? "= " + e.alias
-              : e.alias;
+        const label = e.kind === "trigger" ? "Starts this" : e.alias;
+        // Sit on the side the wire is bending away from.
+        const rising = c[7] < c[1];
         const mid = camera.screen({ x, y });
         names.push({
-          p: { x: mid.x - 18, y: mid.y - 24 },
+          p: { x: mid.x + 13, y: mid.y + (rising ? 8 : -20) },
           text: label,
           color: "#465866",
         });

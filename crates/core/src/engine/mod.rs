@@ -518,14 +518,14 @@ impl Engine {
                     };
                     let Some(src_gen_id) = src_box.current_generation_id else {
                         if fan_in::required(&b.config, edge) {
-                            missing_sources.push(edge.alias.clone());
+                            missing_sources.push(src_box.name.clone());
                         }
                         continue;
                     };
                     let gen_rec = queries::get_generation(conn, &src_gen_id)?;
                     if gen_rec.as_ref().map(|g| g.lifecycle.as_str()) != Some("committed") {
                         if fan_in::required(&b.config, edge) {
-                            missing_sources.push(edge.alias.clone());
+                            missing_sources.push(src_box.name.clone());
                         }
                         continue;
                     }
@@ -555,8 +555,8 @@ impl Engine {
 
                 if !missing_sources.is_empty() {
                     return Err(CoreError::Validation(format!(
-                        "missing committed upstream output from: {}",
-                        missing_sources.join(", ")
+                        "Run {} first. This needs what comes out of it.",
+                        missing_sources.join(" and ")
                     )));
                 }
 

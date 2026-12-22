@@ -1,26 +1,40 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowUpRight,
   Check,
   FileText,
-  FolderOpen,
   CloudDownload,
   ListFilter,
   Sparkles,
   MessageCircle,
   TriangleAlert,
   PanelsTopLeft,
-  History,
   Play,
-  Pencil,
-  Hourglass,
-  ArrowRight,
+  Ellipsis,
+  Power,
+  Table2,
+  Trash2,
 } from "lucide-react";
-import { api, warn, states } from "./hud/client";
+import { api, offer, warn } from "./hud/client";
+import { Popover } from "./hud/Popover";
 export const hasEffects = (b: any) =>
   ["fetch_data", "ai_prompt", "ai_search", "publish_files", "timer"].includes(
     b.app_id,
   ) && !String(b.config.url || "").startsWith("fixture:");
+/** What a tool will do outside this project once it is on. */
+export const effect = (b: any) => {
+  const c = b.config || {};
+  if (b.app_id === "fetch_data") return c.url ? "Will read " + c.url : "";
+  if (b.app_id === "publish_files")
+    return c.slots?.length
+      ? "Will publish " + c.slots.map((s: any) => s.slot_name).join(", ")
+      : "";
+  if (b.app_id === "timer") return "Will start work on its schedule";
+  return "Will send its prompt to a model";
+};
+export function removeBox(engine: any, b: any) {
+  engine.command({ op: "delete_box", box_id: b.id });
+  offer("Deleted " + b.name, "Undo", () => engine.command({ op: "undo" }));
+}
 const labels: Record<string, string> = {
   fetch_data: "Read source",
   asset_table: "Use files",
@@ -136,6 +150,7 @@ function Face({
   lock,
   edit,
   enable,
+  expanded,
 }: any) {
   const [data, read] = useState<any>(),
     [fail, error] = useState("");
@@ -256,7 +271,7 @@ function Face({
       engine.canvas.removeEventListener("worldchange", locate);
       observer.disconnect();
     };
-  }, [engine, selected, b.id, requestKey]);
+  }, [engine, selected, b.id, requestKey, expanded]);
   const values = projection?.rows || [];
   const row = display
     ? values.find(
@@ -351,7 +366,8 @@ function Face({
                       : pub
                         ? "No publication yet"
                         : "";
-  const incoming = graph.edges.filter((e: any) => e.dest_box_id === b.id);
+  // One quiet line under the name. A state only takes it over when it matters.
+  const loud = !!status && (failed || (st > 0 && st < 5) || !b.enabled);
   const runLabel =
     st === 3 ? "Review" : sample ? "Read next sample" : labels[app] || "Run";
   return (
@@ -422,83 +438,33 @@ function Face({
               )}
             </div>
           ) : null}
-          <div className="origin">{origin}</div>
-          {status && (
+          {loud ? (
             <div className={"object-state s" + st}>
-              {failed ? (
-                <TriangleAlert size={12} />
-              ) : st === 5 ? (
-                <Check size={13} />
-              ) : null}
+              {failed && <TriangleAlert size={12} />}
               {status}
+            </div>
+          ) : (
+            <div className="origin">
+              {origin}
+              {st === 5 && (
+                <Check size={12} aria-label={status} className="fine" />
+              )}
             </div>
           )}
         </div>
       </div>
-      {selected && (
+      {selected && !expanded && (
         <div
           className="object-tools"
           onPointerDown={(e) => e.stopPropagation()}
         >
           {failed && (
-            <p role="alert">
-              {reason || "Open the input to check what happened."}
-            </p>
+            <p role="alert">{reason || "Open it to see what happened."}</p>
           )}
-          {files && (
-            <div className="sources">
-              <span>
-                {file ? "Source · " + file : "Choose Edit to add a file"}
-              </span>
-            </div>
-          )}
-          {sample && (
-            <div className="sources">
-              <span>Sample · stored on this computer</span>
-            </div>
-          )}
-          {incoming.length > 0 && (
-            <div className="sources">
-              <span>From</span>
-              {incoming.map((e: any) => (
-                <button
-                  key={e.id}
-                  onClick={() => ask("auto-lens", { edge: e.id })}
-                >
-                  {graph.boxes.find((x: any) => x.id === e.source_box_id)?.name}{" "}
-                  <ArrowUpRight size={12} />
-                </button>
-              ))}
-            </div>
+          {!b.enabled && !failed && hasEffects(b) && effect(b) && (
+            <p>{effect(b)}</p>
           )}
           <div className="obj-buttons">
-            {draft && app === "transform_data" && (
-              <button onClick={() => edit("Draft")}>Edit and test</button>
-            )}
-            {!lock && (
-              <button title="Edit tool" onClick={() => edit("Configure")}>
-                <Pencil size={14} />
-                Edit
-              </button>
-            )}
-            <button onClick={() => ask("auto-lens", { box: b.id })}>
-              <PanelsTopLeft size={14} />
-              View
-            </button>
-            <button
-              title="Ask about this tool"
-              onClick={() => ask("auto-ask", { box_id: b.id })}
-            >
-              <MessageCircle size={15} />
-            </button>
-            {!lock && (
-              <button
-                title="Files and past results"
-                onClick={() => edit("Files")}
-              >
-                <FolderOpen size={15} />
-              </button>
-            )}
             {!lock &&
               (!b.enabled ? (
                 <button
@@ -524,6 +490,72 @@ function Face({
                   {runLabel}
                 </button>
               ))}
+            {draft && app === "transform_data" ? (
+              <button onClick={() => edit("Draft")}>Edit and test</button>
+            ) : lock ? (
+              <button onClick={() => ask("auto-lens", { box: b.id })}>
+                View
+              </button>
+            ) : (
+              <button title="Edit tool" onClick={() => edit("Configure")}>
+                Open
+              </button>
+            )}
+            {!lock && (
+              <Popover
+                title="More"
+                align="right"
+                label={<Ellipsis size={16} />}
+                panel="menu"
+              >
+                {(close) => (
+                  <>
+                    <button
+                      className="row"
+                      onClick={() => {
+                        close();
+                        ask("auto-ask", { box_id: b.id });
+                      }}
+                    >
+                      <MessageCircle size={15} />
+                      Ask about this
+                    </button>
+                    <button
+                      className="row"
+                      onClick={() => {
+                        close();
+                        ask("auto-lens", { box: b.id });
+                      }}
+                    >
+                      <Table2 size={15} />
+                      View data
+                    </button>
+                    {b.enabled && hasEffects(b) && (
+                      <button
+                        className="row"
+                        onClick={() => {
+                          close();
+                          enable(b).catch(warn);
+                        }}
+                      >
+                        <Power size={15} />
+                        Turn off
+                      </button>
+                    )}
+                    <button
+                      className="row danger"
+                      onClick={() => {
+                        close();
+                        removeBox(engine, b);
+                      }}
+                    >
+                      <Trash2 size={15} />
+                      Delete
+                    </button>
+                  </>
+                )}
+              </Popover>
+            )}
           </div>
         </div>
       )}

@@ -1,8 +1,20 @@
 import { useState, useEffect } from "react";
-import { Play, X, Trash2, Plus, RotateCw, Link, Square } from "lucide-react";
-import { api, states, useResource, warn } from "./client";
+import {
+  Ellipsis,
+  Link,
+  Play,
+  Plus,
+  Power,
+  RotateCw,
+  Square,
+  Table2,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api, useResource, warn } from "./client";
+import { Popover, Twice } from "./Popover";
 import { Assets, FileList } from "./Files";
-import { Dial, hasEffects } from "../Instruments";
+import { Dial, hasEffects, removeBox } from "../Instruments";
 
 function Editor({ value, save }: { value: any; save: (v: any) => void }) {
   const [text, set] = useState(JSON.stringify(value, null, 2));
@@ -10,6 +22,7 @@ function Editor({ value, save }: { value: any; save: (v: any) => void }) {
   return (
     <>
       <textarea
+        className="code"
         rows={8}
         spellCheck={false}
         value={text}
@@ -30,6 +43,8 @@ function Editor({ value, save }: { value: any; save: (v: any) => void }) {
   );
 }
 function Links({ detail, reload }: any) {
+  const current = detail.capabilities.filter((c: any) => !c.revoked_at);
+  if (!current.length && detail.box.app_id !== "input_form") return null;
   const update = (path: string, data?: any) =>
     api(path, "POST", data).then(reload).catch(warn);
   return (
@@ -48,9 +63,7 @@ function Links({ detail, reload }: any) {
           </button>
         )}
       </div>
-      {detail.capabilities
-        .filter((c: any) => !c.revoked_at)
-        .map((c: any) => (
+      {current.map((c: any) => (
           <div className="line" key={c.id}>
             <a href={c.url} target="_blank" rel="noreferrer">
               <Link size={13} />
@@ -67,33 +80,94 @@ function Links({ detail, reload }: any) {
             >
               Copy
             </button>
-            <button
+            <Twice
               title="Rotate link"
-              onClick={() =>
-                confirm("Replace this link?") &&
-                update(`capabilities/${c.id}/rotate`)
-              }
-            >
-              <RotateCw size={14} />
-            </button>
-            <button
+              label={<RotateCw size={14} />}
+              sure="Replace link?"
+              act={() => update(`capabilities/${c.id}/rotate`)}
+            />
+            <Twice
               title="Revoke link"
-              onClick={() =>
-                confirm("Revoke this link?") &&
-                update(`capabilities/${c.id}/revoke`)
-              }
-            >
-              <Trash2 size={14} />
-            </button>
+              label={<Trash2 size={14} />}
+              sure="Stop sharing?"
+              act={() => update(`capabilities/${c.id}/revoke`)}
+            />
           </div>
         ))}
     </>
   );
 }
 
+/** The tool's latest output, small enough to read at a glance. */
+function Result({ b, state, files, view }: any) {
+  const [data, set] = useState<any>();
+  const slot = b.app_id === "publish_files" && b.config.slots?.[0]?.slot_name;
+  useEffect(() => {
+    let alive = true;
+    const items = [{ kind: "table" }];
+    api("v2/projects/" + b.project_id + "/inspect", "POST", {
+      definition: slot
+        ? { source: "slot:" + slot, items }
+        : { box: b.id, items },
+      limit: 5,
+    })
+      .then((v) => alive && set(v))
+      .catch(() => alive && set(null));
+    return () => {
+      alive = false;
+    };
+  }, [b.id, state?.gen_seq, state?.state, slot]);
+  const rows = (data?.rows || []).filter((r: any) => r && typeof r === "object");
+  const names = [
+    ...new Set<string>(rows.flatMap((r: any) => Object.keys(r))),
+  ].slice(0, 5);
+  const shown = files.filter((f: any) => f.display_name !== "table.json");
+  if (!rows.length && !shown.length) return null;
+  return (
+    <section className="result" aria-label="Latest result">
+      {rows.length > 0 && (
+        <div className="rich-table">
+          <table>
+            <thead>
+              <tr>
+                {names.map((n) => (
+                  <th key={n}>{n}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(0, 5).map((r: any, i: number) => (
+                <tr key={i}>
+                  {names.map((n) => (
+                    <td key={n}>
+                      {r[n] == null
+                        ? "–"
+                        : typeof r[n] === "object"
+                          ? JSON.stringify(r[n])
+                          : String(r[n])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {shown.length > 0 && (
+        <div className="result-files">
+          {shown.slice(0, 4).map((f: any) => (
+            <button key={f.id} onClick={() => view(f)}>
+              {f.display_name}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 const unsaved = new Map<string, any>();
 export function Inspector({
-  initial,
   enable,
   userId,
   box: b,
@@ -105,7 +179,7 @@ export function Inspector({
   engine,
   view,
 }: any) {
-  const [tab, show] = useState(initial || "Configure"),
+  const [past, showPast] = useState(false),
     [tick, refresh] = useState(0),
     [pending, busy] = useState(false);
   const draftKey = JSON.stringify([userId, b.project_id, b.id]);
@@ -116,9 +190,7 @@ export function Inspector({
   const path = `boxes/${b.id}`,
     detail = useResource(path, tick),
     history = useResource(
-      tab === "Files" || tab === "History"
-        ? `${path}/generations?limit=${tab === "Files" ? 1 : 12}${cursor}`
-        : "",
+      `${path}/generations?limit=${past ? 12 : 1}${cursor}`,
       tick,
     );
   const atomicPath =
@@ -266,7 +338,9 @@ export function Inspector({
           />
         ) : /expression|prompt|template|description/.test(key) ? (
           <textarea
-            rows={4}
+            rows={5}
+            className={key === "expression" ? "code" : ""}
+            spellCheck={key !== "expression"}
             value={v ?? ""}
             onChange={(e) => assign(e.target.value)}
           />
@@ -298,28 +372,64 @@ export function Inspector({
       aria-label={b.name}
     >
       <header>
-        <h2>{b.name}</h2>
+        <input
+          className="title-input"
+          aria-label="Name"
+          value={snapshot.name}
+          onChange={(e) => update({ name: e.target.value })}
+        />
+        <Popover
+          title="More"
+          align="right"
+          panel="menu"
+          label={<Ellipsis size={17} />}
+        >
+          {(shut) => (
+            <>
+              <button
+                className="row"
+                onClick={() => {
+                  shut();
+                  window.dispatchEvent(
+                    new CustomEvent("auto-lens", { detail: { box: b.id } }),
+                  );
+                }}
+              >
+                <Table2 size={15} />
+                View data
+              </button>
+              {b.enabled && hasEffects(b) && (
+                <button
+                  className="row"
+                  disabled={!!draft}
+                  onClick={() => {
+                    shut();
+                    enable(b).catch(warn);
+                  }}
+                >
+                  <Power size={15} />
+                  Turn off
+                </button>
+              )}
+              <button
+                className="row danger"
+                onClick={() => {
+                  close();
+                  removeBox(engine, b);
+                }}
+              >
+                <Trash2 size={15} />
+                Delete
+              </button>
+            </>
+          )}
+        </Popover>
         <button title="Close editor" onClick={close}>
           <X size={17} />
         </button>
       </header>
-      <nav>
-        {["Configure", "Files", "History"].map((t, i) => (
-          <button
-            key={t}
-            className={tab === t ? "active" : ""}
-            onClick={() => {
-              show(t);
-              page("");
-            }}
-          >
-            {["Edit", "Files", "Past results"][i]}
-          </button>
-        ))}
-      </nav>
       <section
         className="scroll"
-        key={tab}
         ref={(el) => {
           el?.toggleAttribute("inert", pending);
         }}
@@ -344,15 +454,16 @@ export function Inspector({
         {state?.state === 6 && detail?.summary.last_error && (
           <p role="alert">{detail.summary.last_error}</p>
         )}
-        {tab === "Configure" && (
+        {b.app_id !== "asset_table" && (
+          <Result
+            b={b}
+            state={state}
+            files={current?.files || []}
+            view={view}
+          />
+        )}
+        <>
           <>
-            <label>
-              Name
-              <input
-                value={snapshot.name}
-                onChange={(e) => update({ name: e.target.value })}
-              />
-            </label>
             {detail && b.app_id === "asset_table" && (
               <Assets
                 detail={detail}
@@ -438,7 +549,7 @@ export function Inspector({
             {b.app_id === "transform_data" && (
               <>
                 <button disabled={pending} onClick={previewTransform}>
-                  Preview transform
+                  Preview result
                 </button>
                 {preview && <pre>{preview}</pre>}
               </>
@@ -464,27 +575,33 @@ export function Inspector({
               <Links detail={detail} reload={reload} />
             )}
           </>
-        )}
-        {tab === "Files" && (
-          <FileList
-            key={current?.generation.id}
-            files={current?.files || []}
-            view={view}
-          />
-        )}
-        {tab === "History" && (
+        </>
+        <details
+          onToggle={(e) => {
+            if (e.target === e.currentTarget) showPast(e.currentTarget.open);
+          }}
+        >
+          <summary>Past results</summary>
           <>
             {!cursor &&
               detail?.recent_runs.map(([r, a]: any) => (
                 <details key={r.id}>
                   <summary>
-                    {r.state} · {new Date(r.queued_at).toLocaleString()}
+                    {{
+                      succeeded: "Worked",
+                      failed: "Failed",
+                      cancelled: "Stopped",
+                      running: "Running",
+                      queued: "Queued",
+                    }[r.state as string] || r.state.replaceAll("_", " ")}{" "}
+                    · {new Date(r.queued_at).toLocaleString()}
                   </summary>
-                  <p>{r.error_detail || r.trace_id}</p>
+                  {r.error_detail && <p>{r.error_detail}</p>}
                   {a && (
                     <small>
-                      {a.duration_us} µs · {a.tokens_in + a.tokens_out} tokens ·
-                      ${(a.cost_microusd / 1e6).toFixed(5)}
+                      {(a.duration_us / 1e6).toFixed(2)} s
+                      {a.tokens_in + a.tokens_out > 0 &&
+                        ` · ${a.tokens_in + a.tokens_out} tokens · $${(a.cost_microusd / 1e6).toFixed(4)}`}
                     </small>
                   )}
                   <button
@@ -494,7 +611,7 @@ export function Inspector({
                         .catch(warn)
                     }
                   >
-                    Retry exact inputs
+                    Run again with the same inputs
                   </button>
                 </details>
               ))}
@@ -523,29 +640,22 @@ export function Inspector({
               </button>
             )}
           </>
-        )}
+        </details>
       </section>
       <footer>
-        <button
-          title="Delete box"
-          onClick={() => {
-            if (confirm(`Delete ${b.name}?`))
-              engine.command({ op: "delete_box", box_id: b.id });
-          }}
-        >
-          <Trash2 size={15} />
-        </button>
-        {(hasEffects(b) || !b.enabled) && (
+        {!b.enabled && (
           <button
             disabled={!!draft || pending}
             onClick={() => enable(b).catch(warn)}
           >
-            {b.enabled ? "Turn off" : "Turn on"}
+            Turn on
           </button>
         )}
-        <button disabled={!draft || pending} onClick={() => commit()}>
-          Save
-        </button>
+        {draft && (
+          <button disabled={pending} onClick={() => commit()}>
+            Save
+          </button>
+        )}
         {run && (
           <button
             onClick={() =>

@@ -34,6 +34,7 @@ type Gesture = {
   origins: Map<string, Point>;
   moved: boolean;
   previous: Set<string>;
+  again?: boolean;
 };
 
 export class Controller {
@@ -80,14 +81,6 @@ export class Controller {
           d.ui.hover = { id: "", part: "" };
           d.dirty();
         }
-      },
-      options,
-    );
-    c.addEventListener(
-      "dblclick",
-      (e) => {
-        const hit = d.space.hit(d.camera.world(this.point(e)), this.radius());
-        if (hit.part === "box") d.emit("open", hit.id);
       },
       options,
     );
@@ -201,6 +194,7 @@ export class Controller {
       this.d.run(id);
       return;
     } else if (id) {
+      g.again = !e.shiftKey && ui.selected.size === 1 && ui.selected.has(id);
       if (!ui.selected.has(id) || e.shiftKey) this.select(id, e.shiftKey);
       if (!ui.selected.has(id)) return;
       g.kind = "box";
@@ -381,7 +375,9 @@ export class Controller {
   private up = (e: PointerEvent) => {
     if (this.gesture?.pointer === e.pointerId) {
       this.move(e);
+      const g = this.gesture;
       this.finish(true);
+      if (g?.again && !g.moved) this.d.emit("expand", g.id);
     }
     this.pointers.delete(e.pointerId);
   };

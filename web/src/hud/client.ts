@@ -4,9 +4,57 @@ let csrf = "";
 export function warn(error: unknown) {
   window.dispatchEvent(
     new CustomEvent("notice", {
-      detail: error instanceof Error ? error.message : String(error),
+      detail: (error instanceof Error ? error.message : String(error))
+        .replace(/^(validation error|conflict|internal error): /, "")
+        .replace(/^./, (c) => c.toUpperCase()),
     }),
   );
+}
+/** A message with one thing to do about it, such as undo. */
+export function offer(message: string, label: string, act: () => void) {
+  window.dispatchEvent(
+    new CustomEvent("notice", { detail: { message, label, act } }),
+  );
+}
+/** Post a question and hear each step of the answer. Resolves with the saved turn. */
+export async function stream(
+  path: string,
+  body: unknown,
+  each: (event: any) => void,
+  signal?: AbortSignal,
+) {
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  });
+  if (csrf) headers.set("X-CSRF-Token", csrf);
+  const res = await fetch("/api/" + path, {
+    method: "POST",
+    headers,
+    signal,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.headers.get("content-type")?.includes("event-stream")) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Error(data.message || data.error || res.statusText);
+    return data;
+  }
+  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const lines = (rest + value).split("\n");
+    rest = lines.pop()!;
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const event = JSON.parse(line.slice(5));
+      if (event.type === "done") return event.turn;
+      if (event.type === "error") throw Error(event.message);
+      each(event);
+    }
+  }
+  throw Error("The connection dropped before the answer finished.");
 }
 export async function api(
   path: string,

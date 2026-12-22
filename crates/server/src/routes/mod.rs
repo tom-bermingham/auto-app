@@ -193,6 +193,10 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(api::delete_project),
         )
         .route(
+            "/api/projects/:id/restore",
+            axum::routing::post(api::restore_project),
+        )
+        .route(
             "/api/projects/:id/graph",
             get(api::get_project_graph).patch(api::patch_graph),
         )

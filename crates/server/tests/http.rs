@@ -703,6 +703,24 @@ async fn cookies_csrf_token_scope_and_revocation() {
 }
 
 #[tokio::test]
+async fn archived_project_is_hidden_until_restored() {
+    let h = Host::new().await;
+    let project = h.post("projects", json!({"name":"Kept"})).await;
+    let path = format!("projects/{}", project["project"]["id"].as_str().unwrap());
+    let status = |method: Method, path: String| {
+        let r = h.request(method, &path).json(&json!({}));
+        async move { r.send().await.unwrap().status() }
+    };
+    // Only an archived project can be restored, and nothing else can reach it.
+    let restore = format!("{path}/restore");
+    assert_eq!(status(Method::POST, restore.clone()).await, 404);
+    assert_eq!(status(Method::DELETE, path.clone()).await, 200);
+    assert_eq!(status(Method::GET, format!("{path}/graph")).await, 404);
+    assert_eq!(status(Method::POST, restore).await, 200);
+    assert_eq!(status(Method::GET, format!("{path}/graph")).await, 200);
+}
+
+#[tokio::test]
 async fn public_form_upload_range_and_idempotent_run() {
     let h = Host::new().await;
     let project = h.post("projects", json!({"name":"Forms"})).await;

@@ -628,7 +628,7 @@ Changing the schedule and skipping tomorrow are two decisions. Resolve the skip 
 
 ## 21 First launch and the OpenRouter key
 
-Open Home with OpenRouter as the default. Use one key for chat, project setup, AI Prompt and AI Search. Start each with Muse Ember 1.1 and minimal reasoning. Sending data and searching still require permission.
+Open Home with OpenRouter as the default. Use one key for chat, project setup, AI Prompt and AI Search. Start each with Muse Ember 1.1. Chat uses medium reasoning; new AI tools use minimal. Sending data and searching still require permission.
 
 | Source in priority order | Host behaviour |
 |---|---|
@@ -658,7 +658,7 @@ A single host service resolves the provider, model, settings, credential referen
 
 | Profile | Model identifier | Initial setting |
 |---|---|---|
-| Muse Ember 1.1 | `meta/muse-ember-1.1` | Minimal reasoning |
+| Muse Ember 1.1 | `meta/muse-ember-1.1` | Medium reasoning in chat, minimal in new AI tools |
 | Optional local install | `Qwen3.5-4B-Q4_K_M` | Local, short answers |
 | Qwen 3.5 Flash | `qwen/qwen3.5-flash-02-23` | Reasoning disabled |
 | Grok 4.3 | `x-ai/grok-4.3` | None requested |
@@ -1477,7 +1477,7 @@ Record the effective settings and observable request shape with sanitised test d
 | ID | Exercise and required result |
 |---|---|
 | A01 | Test both flags, environment, vault, prompt, Skip and headless ([§21](#21-first-launch-and-the-openrouter-key)). Verify priority, persistence, `--save-key` and redaction. Bad keys and absent local files leave manual work usable. No silent switch. |
-| A02 | With OpenRouter configured, inspect chat, project creation, a new prompt, a new search and sample templates. All request Muse Ember 1.1 with minimal reasoning. No separate xAI or OpenAI credential is requested. |
+| A02 | With OpenRouter configured, inspect chat, project creation, a new prompt, a new search and sample templates. All request Muse Ember 1.1, with medium reasoning in chat and minimal reasoning in tools. No separate xAI or OpenAI credential is requested. |
 | A03 | Change the chat model during a turn. Its receipt keeps the original route. The next question uses the saved choice. Existing AI boxes keep their own model after restart. |
 | A04 | Ask the exact question in [§23](#23-what-the-assistant-knows) with nothing selected. Verify the actual model request contains the named project, purpose, data origin and tools. The answer identifies the project without asking which one. |
 | A05 | Ask “Where did those come from?” after the first answer. Select row 5, then ask “Why?” Check prior assistant text, actual row and rule. Reopen an earlier moment and verify time-specific evidence. |

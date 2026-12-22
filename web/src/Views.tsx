@@ -17,7 +17,9 @@ import {
   ChevronRight,
   ChevronLeft,
 } from "lucide-react";
-import { api, useResource, warn } from "./hud/client";
+import { api, stream, useResource, warn } from "./hud/client";
+import { LiveTurn, Turn, type Live } from "./Chat";
+import { localZone } from "./Clock";
 import { Review } from "./History";
 import "./views.css";
 import { Dial } from "./Instruments";
@@ -145,19 +147,11 @@ function Action({ pid, item, locked, onReview }: any) {
       );
       if (!box) throw new Error("This box was removed");
       if (item.action === "run") {
-        if (
-          confirm(
-            "Run " +
-              box.name +
-              " with its saved inputs and trigger its connected destinations?",
-          )
-        ) {
-          await api(root(pid) + "/boxes/" + item.box + "/runs", "POST", {});
-          warn("Accepted");
-        }
+        await api(root(pid) + "/boxes/" + item.box + "/runs", "POST", {});
+        warn("Running " + box.name);
       } else if (!waiting) warn("Nothing is waiting for you here.");
       else if (item.action === "review") onReview(waiting);
-      else if (confirm("Submit answers to " + box.name + "?")) {
+      else {
         await api(root(pid) + "/executions/" + waiting.id + "/submit", "POST", {
           values: JSON.parse(fields),
         });
@@ -200,6 +194,7 @@ function Readout({
   scope = ask,
   inspect,
   edit,
+  tune = false,
   onReview,
   mini = false,
 }: any) {
@@ -467,7 +462,7 @@ function Readout({
   }
   return (
     <div className={"v-body" + (d.layout === "grid" ? " multi-layout" : "")}>
-      {edit && (
+      {edit && tune && (
         <div className="v-options">
           {data.files?.length > 0 && (
             <select
@@ -594,11 +589,17 @@ function Readout({
           )}
         </div>
       )}
-      {edit && d.items?.some((i: any) => i.kind === "table") && (
+      {edit &&
+        !data.unavailable &&
+        d.items?.some((i: any) => i.kind === "table") && (
         <FilterRows d={d} edit={edit} data={data} pid={pid} at={at} />
       )}
       {data.unavailable && !data.parts && (
-        <p className="v-error">Unavailable · {data.unavailable}</p>
+        <p className="v-none">
+          {data.unavailable === "No current output"
+            ? "Nothing here yet. Run this tool to see its data."
+            : data.unavailable}
+        </p>
       )}
       {!mini && data.total != null && (
         <div className="v-meta">
@@ -741,6 +742,7 @@ export function Views({
     [name, rename] = useState(""),
     [base, record] = useState<any>(),
     [raw, code] = useState(""),
+    [tune, adjust] = useState(false),
     [left, place] = useState(() => ({
       x: Math.max(24, innerWidth / 2 - 210),
       y: Math.max(104, innerHeight * 0.23),
@@ -870,7 +872,7 @@ export function Views({
                 <ChevronRight size={14} />
               </button>
             ))}
-            <button onClick={() => lens()}>+ Compose a view</button>
+            <button onClick={() => lens()}>New view</button>
           </section>
         )}
       </div>
@@ -966,8 +968,12 @@ export function Views({
               ))}
             </select>
             <button
-              aria-label="Edit declarative definition"
-              onClick={() => code(raw ? "" : JSON.stringify(d, null, 2))}
+              title="Adjust"
+              aria-expanded={tune}
+              onClick={() => {
+                adjust(!tune);
+                code("");
+              }}
             >
               <SlidersHorizontal size={16} />
             </button>
@@ -1008,14 +1014,17 @@ export function Views({
             </>
           ) : (
             <>
-              <ExtraSource
-                pid={pid}
-                d={d}
-                change={change}
-                at={at}
-                boxes={boxes}
-              />
+              {tune && (
+                <ExtraSource
+                  pid={pid}
+                  d={d}
+                  change={change}
+                  at={at}
+                  boxes={boxes}
+                />
+              )}
               <Readout
+                tune={tune}
                 d={d}
                 pid={pid}
                 locked={locked}
@@ -1027,11 +1036,6 @@ export function Views({
                     ["id", "row_key", "key", "station", "name"].find((k) =>
                       fieldExists(source, k),
                     );
-                  if (
-                    !key &&
-                    !confirm("No row key. Follow the first row by position?")
-                  )
-                    return;
                   change({
                     row_key: key,
                     row_id: key ? row_id || str(source[key]) : undefined,
@@ -1051,7 +1055,7 @@ export function Views({
           )}
           {!locked && !raw && (
             <>
-              <div className="v-options">
+              {tune && <div className="v-options">
                 <select
                   aria-label="Attach action"
                   value=""
@@ -1138,11 +1142,14 @@ export function Views({
                   />{" "}
                   Viewer default
                 </label>
-              </div>
-              <div className="v-line">
+                <button onClick={() => code(JSON.stringify(d, null, 2))}>
+                  Edit definition
+                </button>
+              </div>}
+              <div className="v-line v-save">
                 <input
                   aria-label="View name"
-                  placeholder="View name"
+                  placeholder="Name this view to keep it"
                   style={{ minWidth: "48px", flex: 1 }}
                   value={name}
                   onChange={(e) => rename(e.target.value)}
@@ -1197,9 +1204,10 @@ export function Mobile({ session }: any) {
     [pending, review] = useState<any>();
   const [selection, scope] = useState<any>({}),
     [question, type] = useState(""),
-    [answer, read] = useState(""),
-    [thread, setThread] = useState(""),
-    [busy, setBusy] = useState(false);
+    [turns, record] = useState<any[]>([]),
+    [live, show] = useState<Live | null>(null),
+    [thread, setThread] = useState("");
+  const halt = useRef<AbortController | null>(null);
   const graph = useResource(
     pid
       ? root(pid) +
@@ -1241,11 +1249,12 @@ export function Mobile({ session }: any) {
   const threadEpoch = useRef(0);
   useEffect(() => {
     threadEpoch.current++;
+    halt.current?.abort();
     setThread("");
-    read("");
+    record([]);
+    show(null);
     scope({});
     type("");
-    setBusy(false);
     review(null);
   }, [pid, at]);
   const fromLink = useRef(false);
@@ -1279,59 +1288,98 @@ export function Mobile({ session }: any) {
   function askAbout(context: any) {
     scope(context);
     setThread("");
-    read("");
+    record([]);
+    show(null);
     type("Why was row " + context.row_key + " excluded?");
     page(1);
   }
   const setup = useResource("v2/assistant");
-  async function send() {
+  const model = setup?.default_model || "offline";
+  async function send(message: string) {
+    const asked = message.trim();
+    if (!asked || (live && !live.error)) return;
     const epoch = threadEpoch.current;
-    setBusy(true);
+    const abort = (halt.current = new AbortController());
+    const patch = (v: Partial<Live>) => show((l) => (l ? { ...l, ...v } : l));
+    show({ message: asked, steps: [], text: "" });
+    type("");
     try {
       const tid =
         thread ||
         (
           await api(root(pid) + "/threads", "POST", {
-            subject: "Operator notes",
+            subject: asked.slice(0, 60),
           })
         ).id;
       if (epoch !== threadEpoch.current) return;
       setThread(tid);
       const req = {
-        message: question,
-        model: setup?.default_model || "offline",
+        message: asked,
+        model,
         selection,
+        zone: localZone(),
         at: at ? graph?.cursor : undefined,
         time: at ? graph?.time : undefined,
       };
       const route = root(pid) + "/threads/" + tid + "/messages";
-      let result = await api(route, "POST", req);
-      if (result.status === "confirmation_required") {
-        if (
-          !confirm(
-            "Send once to " +
-              result.route.label +
-              " through OpenRouter?\n" +
-              JSON.stringify(result.scope, null, 2),
-          )
-        )
-          return;
-        result = await api(route, "POST", {
-          ...req,
-          confirm_egress: true,
-          egress_digest: result.egress_digest,
+      const hear = (e: any) => {
+        if (abort.signal.aborted) return;
+        show((l) => {
+          if (!l) return l;
+          if (e.type === "turn") return { ...l, turn: e.id };
+          if (e.type === "step") return { ...l, steps: [...l.steps, e] };
+          if (e.type === "delta") return { ...l, text: l.text + e.text };
+          return e.type === "reset" ? { ...l, text: "" } : l;
         });
+      };
+      let result = await stream(route, req, hear, abort.signal);
+      if (result.status === "confirmation_required") {
+        const answer = await new Promise<string>((resolve) =>
+          patch({ permit: { ...result, resolve } }),
+        );
+        if (epoch !== threadEpoch.current) return;
+        if (answer === "cancel") {
+          show(null);
+          type(asked);
+          return;
+        }
+        patch({ permit: undefined });
+        result = await stream(
+          route,
+          {
+            ...req,
+            confirm_egress: true,
+            egress_digest: result.egress_digest,
+            allow_for_project: answer === "project",
+          },
+          hear,
+          abort.signal,
+        );
         if (result.status === "confirmation_required")
-          throw Error("Check the latest changes and ask again.");
+          throw Error("The project changed while you were deciding. Try again.");
       }
-      if (epoch === threadEpoch.current)
-        read(result.response?.text || result.message);
+      if (epoch !== threadEpoch.current || abort.signal.aborted) return;
+      record((t) => [...t, result]);
+      show(null);
     } catch (e) {
-      warn(e);
-    } finally {
-      if (epoch === threadEpoch.current) setBusy(false);
+      if (abort.signal.aborted) return;
+      patch({
+        permit: undefined,
+        error: e instanceof Error ? e.message : String(e),
+      });
     }
   }
+  function stop() {
+    const id = live?.turn;
+    halt.current?.abort();
+    show(null);
+    if (id)
+      api(root(pid) + "/turns/" + id + "/cancel", "POST", {}).catch(() => {});
+  }
+  const visit = (id: string) => {
+    focus("box:" + id);
+    page(0);
+  };
   if (!projects) return <div className="v-mobile v-ui">Opening…</div>;
   return (
     <main className="v-mobile v-ui">
@@ -1445,29 +1493,53 @@ export function Mobile({ session }: any) {
           )}
           {tab === 1 && (
             <form
+              className="v-chat"
               onSubmit={(e) => {
                 e.preventDefault();
-                send();
+                send(question);
               }}
             >
-              <p>
-                {selection.box_id
-                  ? title(selection.box_id) + " · Row " + selection.row_key
-                  : "Project"}{" "}
-                · On this machine
-              </p>
+              {turns.map((t, i) => (
+                <Turn
+                  key={t.id}
+                  turn={t}
+                  mine
+                  boxes={graph?.boxes || []}
+                  jump={visit}
+                  ask={send}
+                  busy={!!live}
+                  last={!live && i === turns.length - 1}
+                />
+              ))}
+              {live && (
+                <LiveTurn
+                  live={live}
+                  boxes={graph?.boxes || []}
+                  jump={visit}
+                  stop={stop}
+                  retry={() => send(live.message)}
+                />
+              )}
+              {selection.box_id && (
+                <p className="quiet">
+                  About {title(selection.box_id)}
+                  {selection.row_key ? ", row " + selection.row_key : ""}
+                </p>
+              )}
               <textarea
                 aria-label="Question"
-                rows={4}
+                rows={2}
                 required
                 value={question}
                 onChange={(e) => type(e.target.value)}
-                placeholder="What changed?"
+                placeholder="Ask anything"
               />
-              <button className="v-primary" disabled={!question.trim() || busy}>
-                {busy ? "Reading…" : "Ask AUTO"}
+              <button
+                className="v-primary"
+                disabled={!question.trim() || (!!live && !live.error)}
+              >
+                Ask AUTO
               </button>
-              {answer && <p aria-live="polite">{answer}</p>}
               {selection.file_id && (
                 <a
                   href={

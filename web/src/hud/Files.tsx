@@ -254,7 +254,7 @@ export function Assets({ detail, config, update, reload }: any) {
         }}
       >
         <UploadCloud />
-        {pending ? "Uploading…" : "Drop assets or browse"}
+        {pending ? "Uploading…" : "Drop files here, or browse"}
         <input
           type="file"
           multiple
@@ -281,7 +281,7 @@ export function Assets({ detail, config, update, reload }: any) {
           </button>
         </div>
       ))}
-      <small>{detail.drafts.length} staged changes · Run to commit</small>
+      <small>Run sends these files to the next tool</small>
       <div className="scroll">
         <table>
           <thead>
@@ -351,18 +351,21 @@ export function Assets({ detail, config, update, reload }: any) {
         <button onClick={() => update({ ...config, rows: [...rows, {}] })}>
           + Row
         </button>
-        <button
-          onClick={() => {
-            const name = prompt("Column name")?.trim();
+        <input
+          className="add-column"
+          aria-label="New column"
+          placeholder="+ Column"
+          onKeyDown={(e) => {
+            if (e.key !== "Enter") return;
+            const name = e.currentTarget.value.trim();
+            e.currentTarget.value = "";
             if (name && !columns.some((c: any) => c.name === name))
               update({
                 ...config,
                 columns: [...columns, { name, type: "string" }],
               });
           }}
-        >
-          + Column
-        </button>
+        />
       </div>
     </>
   );

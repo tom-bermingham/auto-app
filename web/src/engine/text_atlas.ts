@@ -85,7 +85,7 @@ export class Atlas {
         gl = this.gl;
       const font = sans
         ? `${size > 14 ? 580 : 470} ${size}px Inter, system-ui, sans-serif`
-        : `${icon < 0 ? 500 : 600} ${size}px "JetBrains Mono", "SF Mono", Menlo, monospace`;
+        : `${icon < 0 ? 500 : 600} ${size}px Inter, system-ui, sans-serif`;
       const pad = icon < 0 ? 0 : 39;
       c.font = font;
       let value = text;

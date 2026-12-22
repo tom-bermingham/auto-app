@@ -430,6 +430,7 @@ pub fn router() -> Router<AppState> {
 fn lookup(c: &Connection, kind: &str, id: &str) -> CoreResult<(String, Option<String>)> {
     let query=match kind {
         "projects"=>return queries::get_project(c,id)?.map(|p|(p.id,None)).ok_or_else(||CoreError::NotFound("project".into())),
+        "archived"=>"SELECT id,NULL FROM projects WHERE id=? AND archived_at IS NOT NULL",
         "boxes"=>"SELECT project_id,id FROM boxes WHERE id=?",
         "generations"=>"SELECT project_id,box_id FROM generations WHERE id=?",
         "executions"|"runs"=>"SELECT project_id,box_id FROM executions WHERE id=?",
@@ -538,7 +539,13 @@ pub async fn authorize(s: &AppState, parts: &mut Parts, pattern: &str) -> ApiRes
             {
                 continue;
             }
-            let (pid, b) = s.db.read(|c| lookup(c, pair[0], id))?;
+            // An archived project is hidden from every route except its own restore.
+            let kind = if matches!(seg.as_slice(), ["projects", _, "restore"]) {
+                "archived"
+            } else {
+                pair[0]
+            };
+            let (pid, b) = s.db.read(|c| lookup(c, kind, id))?;
             if target.as_ref().is_some_and(|x| x != &pid)
                 || (b.is_some() && target_box.is_some() && b != target_box)
             {

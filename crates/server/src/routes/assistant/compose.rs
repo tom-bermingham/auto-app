@@ -135,7 +135,9 @@ pub(super) fn answer(
             json!({"boxes":{(txt(target,"id")):{"name":name}}}),
         ));
     }
-    if !past
+    // Keyword rules only stand in when no model read the question.
+    if intent.is_null()
+        && !past
         && (q.contains("weekday") || q.contains("skip tomorrow") || q.contains("move it to"))
         && (!q.contains("lease") || q.contains("08:00") || q.contains("at eight"))
     {
@@ -170,7 +172,7 @@ pub(super) fn answer(
         }
         return Ok(draft);
     }
-    if q.contains("why") && !q.contains("row") && sel["row_key"].is_null() {
+    if intent.is_null() && q.contains("why") && !q.contains("row") && sel["row_key"].is_null() {
         if let Some(x) = elems(&g["executions"])
             .filter(|x| x["state"] == "failed" && selected.is_none_or(|b| x["box_id"] == b["id"]))
             .max_by_key(|x| x["finished_at"].as_i64().unwrap_or_default())
@@ -212,12 +214,22 @@ pub(super) fn answer(
         .map(str::to_owned)
         .or_else(|| sel["row_key"].as_i64().map(|v| v.to_string()))
         .or_else(|| {
-            q.split_once("row ").and_then(|(_, s)| {
+            let at = if q.starts_with("row ") {
+                Some(4)
+            } else {
+                q.find(" row ").map(|i| i + 5)
+            };
+            at.map(|i| &q[i..]).and_then(|s| {
                 s.split_whitespace()
                     .next()
                     .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_owned())
             })
         });
+    // Words such as "state" only mean leases when the project has lease rows.
+    let leases = q.contains("lease")
+        || elems(&g["boxes"]).any(|b| txt(b, "name").to_lowercase().contains("lease"))
+        || matches!(csv(s, pid, actor, g, sel, past), Ok(Some((_, rows))) if rows.first()
+            .is_some_and(|r| ["id", "market", "status", "model"].iter().all(|k| r.get(k).is_some())));
     let geocontext = prior["context"] == "lease";
     let model = ["qx60", "qx65", "qx80"]
         .iter()
@@ -245,9 +257,7 @@ pub(super) fn answer(
     let lease = kind == "lease_filter"
         || geocontext
         || model.is_some()
-        || q.contains("nyc")
-        || q.contains("state")
-        || q.contains("lease")
+        || leases && (q.contains("nyc") || q.contains("state") || q.contains("lease"))
         || rowkey.is_some();
     if !lease && !regional {
         if q.contains("brief") {
@@ -287,7 +297,7 @@ pub(super) fn answer(
         if past {
             return Ok(tell("Select a row or failed tool to inspect its evidence."));
         }
-        return Ok(tell("I can look up the project, a file or a selected row here. Connect an assistant for a wider question."));
+        return Ok(tell("Basic lookup only handles set questions, such as “Project status”, “What changed?” or “Group by market”. Choose a model to ask anything about this project."));
     }
     let Some((source, data)) = csv(s, pid, actor, g, sel, past)? else {
         return Ok(
@@ -337,6 +347,15 @@ pub(super) fn answer(
     }
     if let Some(ref key) = rowkey {
         if let Some(r) = data.iter().find(|r| r["id"] == *key) {
+            if ["market", "status"].iter().any(|k| r.get(k).is_none()) {
+                let fields = r
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| format!("- {k}: {}", v.as_str().map_or(v.to_string(), str::to_owned)))
+                    .collect::<Vec<_>>();
+                return Ok(json!({"kind":"answer","text":format!("Row {key} in {}\n\n{}",txt(&source,"name"),fields.join("\n")),"source":source,"row_key":key,"at":g["cursor"]}));
+            }
             let status = txt(r, "status");
             let market = txt(r, "market");
             let result = if status != "active" {
@@ -741,53 +760,61 @@ fn fmt_num(n: f64) -> String {
 
 fn what_changed(s: &AppState, pid: &str, g: &Value) -> CoreResult<Value> {
     let branch = txt(g, "branch");
-    let seq = g["seq"].as_i64().unwrap_or(0);
-    let hist = s.db.read(|c| history::history(c, pid, 0, 20))?;
+    let seq = g["seq"].as_i64().unwrap_or(i64::MAX - 1);
+    let hist = s.db.read(|c| history::history(c, pid, seq + 1, 40))?;
     let events: Vec<&Value> = elems(&hist["history"])
-        .filter(|e| e["branch"] == branch && e["seq"].as_i64().unwrap_or(0) <= seq)
+        .filter(|e| e["branch"] == branch)
         .collect();
-    if events.len() < 2 {
-        return Ok(tell("No earlier revision exists on this branch to compare against."));
-    }
-    let to_cursor = txt(events[0], "cursor");
-    let from_cursor = txt(events[1], "cursor");
-    let diff = s.db.read(|c| history::diff(c, pid, from_cursor, to_cursor))?;
-    let changes = diff["changes"].as_array().cloned().unwrap_or_default();
-    if changes.is_empty() {
-        return Ok(tell(&format!(
-            "No definition changes between {} and {} (latest event: {}).",
-            from_cursor,
-            to_cursor,
-            txt(events[0], "kind")
-        )));
-    }
-    let mut notes = Vec::new();
-    for ch in changes.iter().take(12) {
-        let path = txt(ch, "path");
-        let op = txt(ch, "op");
-        if path.starts_with("/boxes/") && path.matches('/').count() == 2 {
-            let name = ch["after"]["name"]
+    // Runs are recorded too, so step back to the last edit that changed something.
+    for pair in events.windows(2) {
+        let (to, from) = (pair[0], pair[1]);
+        if to["head"] == from["head"] {
+            continue;
+        }
+        let diff = s
+            .db
+            .read(|c| history::diff(c, pid, txt(from, "cursor"), txt(to, "cursor")))?;
+        let name = |id: &str, ch: &Value| {
+            ch["after"]["name"]
                 .as_str()
                 .or_else(|| ch["before"]["name"].as_str())
-                .unwrap_or("tool");
-            notes.push(format!("{op} tool {name}"));
-        } else if path.starts_with("/edges/") && path.matches('/').count() == 2 {
-            notes.push(format!("{op} connection"));
-        } else if path.contains("/display") {
-            notes.push(format!("updated display binding ({path})"));
-        } else if !path.ends_with("/pos_x") && !path.ends_with("/pos_y") {
-            notes.push(format!("{op} {path}"));
+                .or_else(|| {
+                    elems(&g["boxes"])
+                        .find(|b| b["id"] == id)
+                        .and_then(|b| b["name"].as_str())
+                })
+                .unwrap_or("a tool")
+                .to_owned()
+        };
+        let mut notes: Vec<String> = vec![];
+        for ch in elems(&diff["changes"]) {
+            let path: Vec<&str> = txt(ch, "path").trim_start_matches('/').split('/').collect();
+            let verb = match txt(ch, "op") {
+                "add" => "Added",
+                "remove" => "Removed",
+                _ => "Changed",
+            };
+            let note = match path.as_slice() {
+                [.., "pos_x" | "pos_y"] => continue,
+                ["boxes", id] => format!("{verb} **{}**", name(id, ch)),
+                ["boxes", id, ..] => format!("Changed **{}**", name(id, ch)),
+                ["edges", ..] => format!("{verb} a connection"),
+                ["views", ..] => format!("{verb} a view"),
+                ["brief", ..] => "Edited the brief".to_owned(),
+                _ => continue,
+            };
+            if !notes.contains(&note) && notes.len() < 12 {
+                notes.push(note);
+            }
+        }
+        if !notes.is_empty() {
+            return Ok(tell(&format!(
+                "The last edit:\n\n{}",
+                notes.iter().map(|n| format!("- {n}")).collect::<Vec<_>>().join("\n")
+            )));
         }
     }
-    if notes.is_empty() {
-        notes.push("layout adjusted".into());
-    }
-    Ok(tell(&format!(
-        "Between {} and {}: {}.",
-        from_cursor,
-        to_cursor,
-        notes.join("; ")
-    )))
+    Ok(tell("Nothing in this project has been edited recently."))
 }
 
 fn collect_object_keys(v: &Value) -> std::collections::BTreeSet<String> {
@@ -912,6 +939,7 @@ fn insert_transform(
     }
 
     // Validate bounded jaq expression with the production compiler.
+    super::lookup::guard_rule(expr)?;
     if expr.is_empty() || expr.len() > 2048 {
         return Err(invalid("Provide a jaq expression up to 2048 characters."));
     }

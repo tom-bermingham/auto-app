@@ -1,22 +1,18 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity,
+  Archive,
   ArrowRight,
+  Check,
+  Table2,
   Box,
   ChevronDown,
-  Command,
   Download,
-  Folder,
-  KeyRound,
-  LogOut,
   Maximize,
   Minus,
   Plus,
   Search,
-  Terminal,
   X,
-  Play,
   Undo2,
   Redo2,
   Trash2,
@@ -32,13 +28,14 @@ import {
 } from "lucide-react";
 import { SpatialEngine } from "./engine";
 import { Submission, PublicPage } from "./public_form/Submission";
-import { api, useResource, warn } from "./hud/client";
+import { api, offer, useResource, warn } from "./hud/client";
+import { Anchored, Floating, Popover } from "./hud/Popover";
 import { Inspector } from "./hud/Inspector";
 import { Viewer } from "./hud/Files";
 
-import { BookOpen, GitBranch, ListTree, Pause, CircleDot } from "lucide-react";
+import { BookOpen } from "lucide-react";
 import { Logbook, Brief, Past, Review } from "./History";
-import { Composer, examples } from "./Composer";
+import { Composer } from "./Composer";
 import { Views, Mobile } from "./Views";
 import { Cameras } from "./Cameras";
 import { Readings } from "./Readings";
@@ -82,11 +79,11 @@ function address() {
 }
 function copyLink() {
   const url = location.href;
-  if (!navigator.clipboard) return void prompt("Copy this link", url);
+  if (!navigator.clipboard) return warn("Copy this link: " + url);
   navigator.clipboard
     .writeText(url)
     .then(() => warn("Link copied. Access stays the same."))
-    .catch(() => prompt("Copy this link", url));
+    .catch(() => warn("Copy this link: " + url));
 }
 export default function Studio({ session }: { session: any }) {
   const canvas = useRef<HTMLCanvasElement>(null),
@@ -95,8 +92,7 @@ export default function Studio({ session }: { session: any }) {
   const [pid, project] = useState(""),
     [graph, setGraph] = useState<any>(),
     [selected, select] = useState(""),
-    [modal, dialog] = useState<any>(),
-    [search, query] = useState("");
+    [modal, dialog] = useState<any>();
   const [stream, append] = useState(""),
     [peers, roster] = useState<any[]>([]),
     [metrics, measure] = useState<any>({}),
@@ -112,6 +108,8 @@ export default function Studio({ session }: { session: any }) {
     [time, setTime] = useState(""),
     [viewId, view] = useState(""),
     [problem, issue] = useState("");
+  const pointer = useRef({ x: innerWidth / 2, y: 200 });
+  const [wire, tap] = useState("");
   const [editing, edit] = useState(""),
     [ready, loaded] = useState("");
   const addressFor = (id: string, key: string) =>
@@ -171,6 +169,12 @@ export default function Studio({ session }: { session: any }) {
     }
     refresh();
   };
+  const members = useRef<Set<string> | null>(null);
+  const reread = useRef(syncLive);
+  reread.current = syncLive;
+  useEffect(() => {
+    members.current = null;
+  }, [pid, at]);
   function go(next: string) {
     issue("");
     setTime("");
@@ -188,12 +192,19 @@ export default function Studio({ session }: { session: any }) {
   }
   const box = graph?.boxes.find((b: any) => b.id === selected);
   function open(title: string, data?: any) {
-    query("");
     dialog({ title, data });
   }
   function close() {
     dialog(null);
+    tap("");
   }
+  useEffect(() => {
+    const track = (e: PointerEvent) => {
+      pointer.current = { x: e.clientX, y: e.clientY };
+    };
+    window.addEventListener("pointerdown", track, true);
+    return () => window.removeEventListener("pointerdown", track, true);
+  }, []);
   function choose(id: string) {
     seek("");
     setTime("");
@@ -241,9 +252,15 @@ export default function Studio({ session }: { session: any }) {
     function event(type: string, v: any) {
       if (!alive && !at) return;
       switch (type) {
-        case "graph":
+        case "graph": {
+          // A box that comes back brings files and results the edit leaves out.
+          const known = members.current;
+          members.current = new Set(v.boxes.map((b: any) => b.id));
           setGraph(v);
+          if (known && v.boxes.some((b: any) => !known.has(b.id)))
+            reread.current();
           break;
+        }
         case "connected":
           connect(v);
           break;
@@ -257,7 +274,14 @@ export default function Studio({ session }: { session: any }) {
           warn(v);
           break;
         case "edge":
-          open("Connection", v);
+          tap(v);
+          break;
+        case "expand":
+          if (lock)
+            window.dispatchEvent(
+              new CustomEvent("auto-lens", { detail: { box: v } }),
+            );
+          else edit("Configure");
           break;
         case "select":
           select(v || "");
@@ -377,9 +401,10 @@ export default function Studio({ session }: { session: any }) {
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        if (document.querySelector(".pop > .pop-panel")) return;
         e.preventDefault();
         if (editing) edit("");
-        else if (modal) close();
+        else if (modal || wire) close();
         else engine.current?.select(null);
       }
       if (modal && !(e.target as HTMLElement)?.closest("[role=dialog]"))
@@ -387,7 +412,7 @@ export default function Studio({ session }: { session: any }) {
     }
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [modal, editing]);
+  }, [modal, editing, wire]);
   const add = (a: any) => {
     const e = engine.current;
     if (!e || lock) return;
@@ -404,12 +429,8 @@ export default function Studio({ session }: { session: any }) {
     close();
   };
   const mode = modal?.title;
-  const edge =
-    mode === "Connection" && graph?.edges.find((e: any) => e.id === modal.data);
+  const edge = wire && graph?.edges.find((e: any) => e.id === wire);
   const selectedApp = apps.find((a: any) => a.id === box?.app_id);
-  const projectList = (projects || []).filter((p: any) =>
-    p.name.toLowerCase().includes(search.toLowerCase()),
-  );
   const historyMode =
     !!at && (graph?.branch === "main" || graph?.branch !== at);
   const waiting = ready !== at;
@@ -425,21 +446,34 @@ export default function Studio({ session }: { session: any }) {
     }
     close();
   }
-  const enable = async (b: any) => {
-    if (
-      !confirm(
-        (b.enabled ? "Turn off " : "Allow ") +
-          b.name +
-          "? " +
-          (b.enabled
-            ? "New work will stop."
-            : b.config.url ||
-              b.config.prompt ||
-              b.config.slots?.map((s: any) => s.slot_name).join(", ") ||
-              "This tool can now act when it receives work."),
-      )
-    )
-      return;
+  const archiveProject = () => {
+    const { id, name } = graph.project;
+    api("projects/" + id, "DELETE")
+      .then(() => {
+        reload((n) => n + 1);
+        choose("");
+        offer("Archived " + name, "Undo", () =>
+          api("projects/" + id + "/restore", "POST", {})
+            .then(() => {
+              reload((n) => n + 1);
+              choose(id);
+            })
+            .catch(warn),
+        );
+      })
+      .catch(warn);
+  };
+  const rename = (name: string) => {
+    const next = name.trim();
+    if (!next || next === graph.project.name) return;
+    api("projects/" + pid, "PATCH", { name: next })
+      .then((d) => {
+        setGraph((g: any) => ({ ...g, project: { ...g.project, ...d.project } }));
+        reload((n) => n + 1);
+      })
+      .catch(warn);
+  };
+  const enable = async (b: any): Promise<void> => {
     const v = await api("v2/projects/" + pid + "/activations", "POST", {
       box_id: b.id,
       revision: b.config_rev,
@@ -450,6 +484,10 @@ export default function Studio({ session }: { session: any }) {
       boxes: g.boxes.map((x: any) => (x.id === b.id ? { ...x, ...v.box } : x)),
     }));
     refresh();
+    const after = { ...b, ...v.box };
+    offer(b.name + (after.enabled ? " is on" : " is off"), "Undo", () =>
+      enable(after).catch(warn),
+    );
   };
   return (
     <div
@@ -479,22 +517,88 @@ export default function Studio({ session }: { session: any }) {
         ) : (
           <Brand />
         )}
-        <button className="project-name" onClick={() => open("Projects")}>
-          {pid ? graph?.project.name || "Opening…" : "Projects"}{" "}
-          <ChevronDown size={14} />
-        </button>
+        <Popover
+          title="Projects"
+          className="project-name"
+          label={
+            <>
+              {pid ? graph?.project.name || "Opening…" : "Projects"}
+              <ChevronDown size={14} />
+            </>
+          }
+        >
+          {(shut) => (
+            <Projects
+              list={projects || []}
+              pid={pid}
+              viewer={viewer}
+              choose={(id: string) => {
+                shut();
+                choose(id);
+              }}
+              create={create}
+              bring={() => importer.current?.click()}
+            />
+          )}
+        </Popover>
         {pid && graph && (
           <>
-            <button title="Project brief" onClick={() => open("Brief")}>
-              <BookOpen size={15} />
-              Brief
-            </button>
-            <button
-              title="Project options"
-              onClick={() => open("Project options")}
+            <Popover
+              title="Project brief"
+              panel="brief-panel"
+              label={
+                <>
+                  <BookOpen size={15} />
+                  Brief
+                </>
+              }
             >
-              <Ellipsis size={18} />
-            </button>
+              {(shut) => <Brief pid={pid} at={at} lock={lock} close={shut} />}
+            </Popover>
+            <Popover title="Project options" label={<Ellipsis size={18} />}>
+              {(shut) => (
+                <>
+                  {!lock && (
+                    <input
+                      className="title-input"
+                      aria-label="Project name"
+                      defaultValue={graph.project.name}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        rename(e.currentTarget.value);
+                        shut();
+                      }}
+                      onBlur={(e) => rename(e.target.value)}
+                    />
+                  )}
+                  <a
+                    className="row"
+                    onClick={shut}
+                    href={
+                      "/api/v2/projects/" +
+                      pid +
+                      "/exports?bundle=true" +
+                      (at ? "&at=" + encodeURIComponent(graph.cursor) : "")
+                    }
+                  >
+                    <Download size={15} />
+                    Export
+                  </a>
+                  {!lock && (
+                    <button
+                      className="row danger"
+                      onClick={() => {
+                        shut();
+                        archiveProject();
+                      }}
+                    >
+                      <Archive size={15} />
+                      Archive
+                    </button>
+                  )}
+                </>
+              )}
+            </Popover>
           </>
         )}
       </div>
@@ -513,19 +617,67 @@ export default function Studio({ session }: { session: any }) {
           </button>
         )}
         {pid && graph && (
-          <button title="Find a tool" onClick={() => open("Find a tool")}>
-            <Search size={17} />
-          </button>
+          <Popover title="Find a tool" align="right" label={<Search size={17} />}>
+            {(shut) => (
+              <Find
+                graph={graph}
+                pick={(b: any) => {
+                  shut();
+                  jump(b);
+                }}
+              />
+            )}
+          </Popover>
         )}
-        {!lock && (
-          <button
-            className="new-btn"
-            onClick={() => open(pid ? "Add a tool" : "New project")}
-          >
-            <Plus size={17} />
-            {pid ? "Add" : "New project"}
-          </button>
-        )}
+        {!lock &&
+          (pid ? (
+            <Popover
+              title="Add a tool"
+              align="right"
+              className="new-btn"
+              panel="tools-panel"
+              label={
+                <>
+                  <Plus size={17} />
+                  Add
+                </>
+              }
+            >
+              {(shut) => (
+                <div className="tools-grid">
+                  {apps.map((a: any) => {
+                    const Icon = icons[a.id] || Box;
+                    return (
+                      <button
+                        key={a.id}
+                        onClick={() => {
+                          shut();
+                          add(a);
+                        }}
+                      >
+                        <Icon size={18} />
+                        {a.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </Popover>
+          ) : (
+            <Popover
+              title="New project"
+              align="right"
+              className="new-btn"
+              label={
+                <>
+                  <Plus size={17} />
+                  New project
+                </>
+              }
+            >
+              {() => <NewProject create={create} />}
+            </Popover>
+          ))}
       </div>
       {session.restored_paused && (
         <div className="paused">
@@ -551,7 +703,7 @@ export default function Studio({ session }: { session: any }) {
             lock={lock}
             edit={edit}
             enable={enable}
-            open={open}
+            expanded={!!editing}
           />
           {proposalOverlay && engine.current && (
             <ProposalOverlay
@@ -611,28 +763,31 @@ export default function Studio({ session }: { session: any }) {
               />
             </div>
           )}
-          {editing && box && !lock && (
-            <div
-              className="shade edit-scrim"
-              onMouseDown={(e) => {
-                if (e.target === e.currentTarget) edit("");
-              }}
-            >
+          {editing && box && !lock && engine.current && (
+            <Anchored engine={engine.current} id={box.id} key={box.id}>
               <Inspector
-                key={selected}
                 box={box}
                 userId={session.user.id}
                 state={graph.box_states?.[selected]}
-                stream={stream}
                 engine={engine.current}
                 close={() => edit("")}
                 app={selectedApp}
                 open={submit}
                 view={(f: any) => open("File preview", f)}
-                initial={editing}
                 enable={enable}
               />
-            </div>
+            </Anchored>
+          )}
+          {edge && (
+            <Floating at={pointer.current} title="Connection" close={close}>
+              <Wire
+                edge={edge}
+                graph={graph}
+                lock={lock}
+                close={close}
+                command={(c: any) => engine.current?.command(c)}
+              />
+            </Floating>
           )}
         </>
       )}
@@ -649,6 +804,7 @@ export default function Studio({ session }: { session: any }) {
                 actor={session.user.id}
                 open={() => open("History")}
                 earlier={earlier}
+                waiting={waiting}
               />
             ) : null
           }
@@ -664,6 +820,10 @@ export default function Studio({ session }: { session: any }) {
           refresh={syncLive}
           engine={engine.current}
           onProposalChange={setProposalOverlay}
+          jump={(id: string) => {
+            const b = graph?.boxes.find((x: any) => x.id === id);
+            if (b) jump(b);
+          }}
         />
       )}
       <input
@@ -687,7 +847,7 @@ export default function Studio({ session }: { session: any }) {
           <section
             className={
               "panel dialog " +
-              (["File preview", "Review changes", "History"].includes(mode)
+              (["File preview", "Review changes"].includes(mode)
                 ? "wide"
                 : "")
             }
@@ -715,179 +875,8 @@ export default function Studio({ session }: { session: any }) {
                 go={go}
               />
             )}
-            {mode === "Brief" && (
-              <Brief pid={pid} at={at} lock={lock} close={close} />
-            )}
             {mode === "Review changes" && !lock && (
               <Review pid={pid} run={modal.data.r} close={close} />
-            )}
-            {mode === "Projects" && (
-              <>
-                {projects?.length > 5 && (
-                  <input
-                    placeholder="Find a project"
-                    value={search}
-                    onChange={(e) => query(e.target.value)}
-                  />
-                )}
-                {projectList.map((p: any) => (
-                  <button
-                    key={p.id}
-                    className="row"
-                    onClick={() => choose(p.id)}
-                  >
-                    <Folder size={17} />
-                    {p.name}
-                    {p.id === pid && <small>Open</small>}
-                  </button>
-                ))}
-                {!projectList.length && (
-                  <p>
-                    {search ? "No matches." : "Your projects will appear here."}
-                  </p>
-                )}
-                {!viewer && (
-                  <footer className="project-actions">
-                    <button onClick={() => importer.current?.click()}>
-                      <Upload size={15} />
-                      Import
-                    </button>
-                    <button
-                      className="primary"
-                      onClick={() => open("New project")}
-                    >
-                      <Plus size={16} />
-                      New project
-                    </button>
-                  </footer>
-                )}
-              </>
-            )}
-            {mode === "Project options" && (
-              <>
-                <button className="row" onClick={() => open("History")}>
-                  History
-                </button>
-                {!lock && (
-                  <button
-                    className="row"
-                    onClick={() => open("Rename project")}
-                  >
-                    Rename project
-                  </button>
-                )}
-                <button
-                  className="row"
-                  onClick={() =>
-                    location.assign(
-                      "/api/v2/projects/" +
-                        pid +
-                        "/exports?bundle=true" +
-                        (at ? "&at=" + encodeURIComponent(graph.cursor) : ""),
-                    )
-                  }
-                >
-                  Export project
-                </button>
-                {!lock && (
-                  <button
-                    className="row danger"
-                    onClick={() => {
-                      if (confirm("Archive " + graph.project.name + "?"))
-                        api("projects/" + pid, "DELETE")
-                          .then(() => {
-                            reload((n) => n + 1);
-                            choose("");
-                          })
-                          .catch(warn);
-                    }}
-                  >
-                    Archive project
-                  </button>
-                )}
-              </>
-            )}
-            {mode === "Add a tool" && (
-              <div className="tools-grid">
-                {apps.map((a: any) => {
-                  const Icon = icons[a.id] || Box;
-                  return (
-                    <button key={a.id} onClick={() => add(a)}>
-                      <Icon size={20} />
-                      {a.name}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            {mode === "Find a tool" && (
-              <>
-                <input
-                  autoFocus
-                  placeholder="Search by name"
-                  value={search}
-                  onChange={(e) => query(e.target.value)}
-                />
-                {graph.boxes
-                  .filter((b: any) =>
-                    b.name.toLowerCase().includes(search.toLowerCase()),
-                  )
-                  .map((b: any) => (
-                    <button className="row" key={b.id} onClick={() => jump(b)}>
-                      {b.name}
-                      <small>
-                        {graph.edges
-                          .filter((e: any) => e.source_box_id === b.id)
-                          .map(
-                            (e: any) =>
-                              " → " +
-                              graph.boxes.find(
-                                (d: any) => d.id === e.dest_box_id,
-                              )?.name,
-                          )}
-                      </small>
-                    </button>
-                  ))}
-              </>
-            )}
-            {(mode === "New project" || mode === "Rename project") && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const rename = mode === "Rename project";
-                  if (!rename) {
-                    create(
-                      String(new FormData(e.currentTarget).get("name")),
-                    ).catch(warn);
-                    return;
-                  }
-                  api(
-                    rename ? `projects/${pid}` : "projects",
-                    rename ? "PATCH" : "POST",
-                    Object.fromEntries(new FormData(e.currentTarget)),
-                  )
-                    .then((d) => {
-                      if (rename) setGraph({ ...graph, project: d.project });
-                      created(d);
-                    })
-                    .catch(warn);
-                }}
-              >
-                <label>
-                  Project name
-                  <input
-                    name="name"
-                    defaultValue={
-                      mode === "Rename project" ? graph?.project.name : ""
-                    }
-                    autoFocus
-                    required
-                  />
-                </label>
-                <button className="primary">
-                  Save <ArrowRight size={15} />
-                </button>
-              </form>
             )}
             {mode === "Quick run" && (
               <Submission
@@ -907,77 +896,186 @@ export default function Studio({ session }: { session: any }) {
               />
             )}
             {mode === "File preview" && <Viewer file={modal.data} />}
-            {edge && (
-              <>
-                <button
-                  onClick={() => {
-                    close();
-                    window.dispatchEvent(
-                      new CustomEvent("auto-lens", {
-                        detail: { box: edge.source_box_id, edge: edge.id },
-                      }),
-                    );
-                  }}
-                >
-                  View what passed here
-                </button>
-                <p>
-                  {
-                    graph.boxes.find((b: any) => b.id === edge.source_box_id)
-                      ?.name
-                  }{" "}
-                  →{" "}
-                  {
-                    graph.boxes.find((b: any) => b.id === edge.dest_box_id)
-                      ?.name
-                  }
-                </p>
-              </>
-            )}
-            {edge && !lock && edge.kind === "data" && (
-              <Policy
-                edge={edge}
-                box={graph.boxes.find((b: any) => b.id === edge.dest_box_id)}
-                close={close}
-              />
-            )}
-            {edge && !lock && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  engine.current?.command({
-                    op: "update_edge",
-                    edge_id: edge.id,
-                    ...Object.fromEntries(new FormData(e.currentTarget)),
-                  });
-                  close();
-                }}
-              >
-                {["alias", "filename_filter", "media_type_filter"].map((k) => (
-                  <label key={k}>
-                    {k.replaceAll("_", " ")}
-                    <input name={k} defaultValue={edge[k] || ""} />
-                  </label>
-                ))}
-                <button className="primary">Save</button>{" "}
-                <button
-                  type="button"
-                  onClick={() => {
-                    engine.current?.command({
-                      op: "delete_edge",
-                      edge_id: edge.id,
-                    });
-                    close();
-                  }}
-                >
-                  Remove connection
-                </button>
-              </form>
-            )}
           </section>
         </div>
       )}
     </div>
+  );
+}
+function NewProject({ create }: any) {
+  return (
+    <form
+      className="inline-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        create(
+          String(new FormData(e.currentTarget).get("name")).trim() ||
+            "Untitled",
+        ).catch(warn);
+      }}
+    >
+      <input
+        name="name"
+        aria-label="Project name"
+        placeholder="Name your project"
+        autoFocus
+        required
+      />
+      <button className="primary">Create</button>
+    </form>
+  );
+}
+function Projects({ list, pid, viewer, choose, create, bring }: any) {
+  const [search, query] = useState(""),
+    [naming, name] = useState(false);
+  const shown = list.filter((p: any) =>
+    p.name.toLowerCase().includes(search.toLowerCase()),
+  );
+  return (
+    <>
+      {list.length > 7 && (
+        <input
+          autoFocus
+          aria-label="Find a project"
+          placeholder="Find a project"
+          value={search}
+          onChange={(e) => query(e.target.value)}
+        />
+      )}
+      <div className="pop-list">
+        {shown.map((p: any) => (
+          <button
+            key={p.id}
+            className={"row" + (p.id === pid ? " active" : "")}
+            onClick={() => choose(p.id)}
+          >
+            <span>{p.name}</span>
+            {p.id === pid && <Check size={14} />}
+          </button>
+        ))}
+        {!shown.length && (
+          <p className="quiet">
+            {search ? "No matches" : "Your projects will appear here"}
+          </p>
+        )}
+      </div>
+      {!viewer &&
+        (naming ? (
+          <NewProject create={create} />
+        ) : (
+          <div className="pop-foot">
+            <button onClick={() => name(true)}>
+              <Plus size={15} />
+              New project
+            </button>
+            <button onClick={bring}>
+              <Upload size={14} />
+              Import
+            </button>
+          </div>
+        ))}
+    </>
+  );
+}
+function Find({ graph, pick }: any) {
+  const [search, query] = useState("");
+  const shown = graph.boxes.filter((b: any) =>
+    b.name.toLowerCase().includes(search.toLowerCase()),
+  );
+  return (
+    <>
+      <input
+        autoFocus
+        aria-label="Search by name"
+        placeholder="Search by name"
+        value={search}
+        onChange={(e) => query(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && shown[0]) pick(shown[0]);
+        }}
+      />
+      <div className="pop-list">
+        {shown.map((b: any) => {
+          const Icon = icons[b.app_id] || Box;
+          return (
+            <button className="row" key={b.id} onClick={() => pick(b)}>
+              <Icon size={15} />
+              <span>{b.name}</span>
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+function Wire({ edge, graph, lock, close, command }: any) {
+  const box = (id: string) => graph.boxes.find((b: any) => b.id === id);
+  return (
+    <>
+      <p className="wire-ends">
+        {box(edge.source_box_id)?.name}
+        <ArrowRight size={14} />
+        {box(edge.dest_box_id)?.name}
+      </p>
+      <button
+        className="row"
+        onClick={() => {
+          close();
+          window.dispatchEvent(
+            new CustomEvent("auto-lens", {
+              detail: { box: edge.source_box_id, edge: edge.id },
+            }),
+          );
+        }}
+      >
+        <Table2 size={15} />
+        See what passed through
+      </button>
+      {!lock && (
+        <button
+          className="row danger"
+          onClick={() => {
+            command({ op: "delete_edge", edge_id: edge.id });
+            close();
+            offer("Connection removed", "Undo", () => command({ op: "undo" }));
+          }}
+        >
+          <Trash2 size={15} />
+          Remove connection
+        </button>
+      )}
+      {!lock && (
+        <details>
+          <summary>Settings</summary>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              command({
+                op: "update_edge",
+                edge_id: edge.id,
+                ...Object.fromEntries(new FormData(e.currentTarget)),
+              });
+              close();
+            }}
+          >
+            {[
+              ["alias", "Name in rules and prompts"],
+              ["filename_filter", "Only this file"],
+              ["media_type_filter", "Only this file type"],
+            ].map(([k, label]) => (
+              <label key={k}>
+                {label}
+                <input name={k} defaultValue={edge[k] || ""} />
+              </label>
+            ))}
+            <button className="primary">Save</button>
+          </form>
+          {edge.kind === "data" && (
+            <Policy edge={edge} box={box(edge.dest_box_id)} close={close} />
+          )}
+        </details>
+      )}
+    </>
   );
 }
 function Policy({ edge, box, close }: any) {

@@ -3,21 +3,21 @@ import {
   ArrowUp,
   MessageCircle,
   Paperclip,
-  ChevronDown,
   Plus,
   X,
-  LoaderCircle,
-  Play,
-  Ellipsis,
-  RefreshCw,
   Waves,
   Car,
   Boxes,
+  List,
+  Lock,
+  Users,
+  KeyRound,
 } from "lucide-react";
 import Papa from "papaparse";
-import { api, useResource, warn } from "./hud/client";
+import { api, stream, useResource, warn } from "./hud/client";
 import { Presence } from "./Presence";
-import { formatProjectTime, projectZone } from "./Clock";
+import { formatProjectTime, localZone } from "./Clock";
+import { LiveTurn, Turn, type Live } from "./Chat";
 
 export const examples = [
   ["river-levels", "River levels"],
@@ -26,19 +26,10 @@ export const examples = [
 ];
 const glyphs = [Waves, Car, Boxes];
 
-const categoryLabels: Record<string, string> = {
-  project_structure: "Project tools and connections",
-  brief: "Project brief",
-  file_schemas: "File shapes and field names",
-  sample_rows: "Sample rows from selected table",
-  excerpt: "Selected excerpt",
-  question: "Your question",
-};
-
 function shortTitle(raw: string): string {
   const s = (raw || "New conversation").trim().replace(/\s+/g, " ");
-  if (s.length <= 38) return s;
-  const cut = s.slice(0, 38);
+  if (s.length <= 46) return s;
+  const cut = s.slice(0, 46);
   const space = cut.lastIndexOf(" ");
   return (space > 18 ? cut.slice(0, space) : cut).trim() + "…";
 }
@@ -57,18 +48,23 @@ export function Composer({
   activeView,
   actor,
   onProposalChange,
+  jump,
 }: any) {
   const prompt = useRef<HTMLTextAreaElement>(null),
     picker = useRef<HTMLInputElement>(null),
-    scrollRef = useRef<HTMLDivElement>(null),
-    composing = useRef(false);
+    scroller = useRef<HTMLDivElement>(null),
+    pinned = useRef(true),
+    composing = useRef(false),
+    halt = useRef<AbortController | null>(null);
 
   const threadKey = pid ? `auto.thread.${actor}.${pid}` : "";
   const draftKey = pid ? `auto.draft.${actor}.${pid}` : "";
 
   const [thread, setThread] = useState(""),
     [localTurn, setLocalTurn] = useState<any>(null),
-    [busy, setBusy] = useState(""),
+    [live, setLive] = useState<Live | null>(null),
+    [deciding, decideBusy] = useState(false),
+    [reading, readFile] = useState(""),
     [panelOpen, setPanelOpen] = useState(true),
     [showList, setShowList] = useState(false),
     [selection, scope] = useState<any>({}),
@@ -77,48 +73,36 @@ export function Composer({
     [text, change] = useState(""),
     [model, choose] = useState("offline"),
     [tick, update] = useState(0),
-    [effort, reason] = useState(""),
     [conversation, shared] = useState(false),
-    [postNotice, setPostNotice] = useState<{
-      turnId: string;
-      notice: string;
-      runBox?: { id: string; name: string };
-    } | null>(null),
+    [postNotice, setPostNotice] = useState<any>(null),
     [staleId, setStaleId] = useState("");
 
-  const currentMessage = useRef("");
-  const active = useRef(at);
-  active.current = at;
   const pathId = useRef(pid);
   const chosen = useRef(false);
-  const hosted = model !== "local" && model !== "offline";
   const base = "v2/projects/" + pid;
-  const zone = projectZone(graph);
-  const isHistorical = !!at && (graph?.branch === "main" || graph?.branch !== at);
+  const isHistorical =
+    !!at && (graph?.branch === "main" || graph?.branch !== at);
+  const working = !!live && !live.error;
+  const boxes = graph?.boxes || [];
 
   const setup = useResource("v2/assistant", tick);
-  const models = useResource("v2/models", tick)?.models || [];
-  const [permit, grant] = useState<any>();
+  const models = useResource("v2/models")?.models || [];
   const [connecting, connect] = useState(false);
-  const [elapsed, wait] = useState(0);
+  const available = models.filter(
+    (m: any) =>
+      m.available &&
+      m.key !== "offline" &&
+      (setup?.mode === "openrouter"
+        ? m.key !== "local" && m.key !== "custom"
+        : m.key === "local" && setup?.mode === "local"),
+  );
+  const remote = available.find((m: any) => m.key === model);
 
-  useEffect(() => {
-    wait(0);
-    if (!busy) return;
-    const t = Date.now();
-    const it = setInterval(
-      () => wait(Math.round((Date.now() - t) / 1000)),
-      1000,
-    );
-    return () => clearInterval(it);
-  }, [busy]);
-
-  // Auto-grow multiline textarea cleanly.
   useEffect(() => {
     const el = prompt.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = Math.min(el.scrollHeight, 140) + "px";
+    el.style.height = Math.min(el.scrollHeight, 160) + "px";
   }, [text]);
 
   async function link() {
@@ -139,39 +123,28 @@ export function Composer({
     }
   }
 
-  const available = models.filter(
-    (m: any) =>
-      m.available &&
-      m.key !== "offline" &&
-      (setup?.mode === "openrouter"
-        ? m.key !== "local" && m.key !== "custom"
-        : m.key === "local" && setup?.mode === "local"),
-  );
-
-  // Load persisted thread & unsent text per user and project (survives reload & time scrubbing).
+  // Each project keeps its own conversation and unsent text.
   useEffect(() => {
     chosen.current = false;
     if (pid !== pathId.current) {
-      const savedThread = threadKey ? localStorage.getItem(threadKey) || "" : "";
-      const savedDraft = draftKey ? sessionStorage.getItem(draftKey) || "" : "";
-      setThread(savedThread);
-      change(savedDraft);
+      const saved = threadKey ? localStorage.getItem(threadKey) || "" : "";
+      setThread(saved);
+      change(draftKey ? sessionStorage.getItem(draftKey) || "" : "");
       setLocalTurn(null);
+      setLive(null);
       setPostNotice(null);
       setStaleId("");
       preview(null);
       scope({});
       setShowList(false);
-      setPanelOpen(!!savedThread);
+      setPanelOpen(!!saved);
     }
     pathId.current = pid;
   }, [pid, threadKey, draftKey]);
-
   useEffect(() => {
-    if (threadKey) {
-      if (thread) localStorage.setItem(threadKey, thread);
-      else localStorage.removeItem(threadKey);
-    }
+    if (!threadKey) return;
+    if (thread) localStorage.setItem(threadKey, thread);
+    else localStorage.removeItem(threadKey);
   }, [thread, threadKey]);
 
   const log = useResource(
@@ -182,13 +155,12 @@ export function Composer({
   const threads = useResource(
     showList && pid ? base + "/threads" : "",
     tick,
-  );
+  )?.threads;
 
   useEffect(() => {
     if (log) shared(log.visibility === "project");
     else if (!thread) shared(false);
   }, [log?.visibility, thread]);
-
   useEffect(() => {
     if (!setup || !models.length || chosen.current) return;
     const last = localStorage.getItem("auto.model." + actor + "." + pid);
@@ -198,61 +170,66 @@ export function Composer({
         : setup.default_model,
     );
   }, [setup, models.length, pid]);
-
   useEffect(() => {
     if (box) {
       scope({ box_id: box.id });
       preview(null);
     } else scope(asset ? { box_id: asset.id } : {});
   }, [box?.id]);
-
   useEffect(() => {
-    const askEvt = (e: Event) => {
+    const focus = (e: Event) => {
       scope((e as CustomEvent).detail || {});
       prompt.current?.focus();
     };
-    window.addEventListener("auto-ask", askEvt);
-    return () => window.removeEventListener("auto-ask", askEvt);
+    window.addEventListener("auto-ask", focus);
+    return () => window.removeEventListener("auto-ask", focus);
   }, []);
 
-  // Build ordered turns from server thread + any optimistic local turn.
-  const turns: any[] = (() => {
-    const list: any[] = log?.turns ? [...log.turns] : [];
-    if (localTurn && !list.some((t) => t.id === localTurn.id)) {
-      list.push(localTurn);
-    }
-    return list;
-  })();
+  const turns: any[] = [...(log?.turns || [])].filter(
+    // The live turn is drawn from its own stream until it is saved.
+    (t) => t.status !== "running" || t.id !== live?.turn,
+  );
+  if (localTurn && !turns.some((t) => t.id === localTurn.id))
+    turns.push(localTurn);
 
-  // Keep canvas proposal overlay synced with the latest ready proposal in the active conversation.
+  // The open file shows what the latest answer decided about each row.
+  const verdicts = new Map<string, string>();
+  for (const [key, label] of [
+    ["included", "Included"],
+    ["excluded", "Excluded"],
+    ["held", "Held"],
+  ])
+    for (const id of turns.at(-1)?.response?.[key] || [])
+      verdicts.set(String(id), label);
+
+  // The canvas shows the newest change that is still waiting for an answer.
   useEffect(() => {
     if (!onProposalChange) return;
-    if (!panelOpen || showList || isHistorical) {
-      onProposalChange(null);
-      return;
-    }
-    const latestReady = [...turns]
-      .reverse()
-      .find(
-        (t) =>
-          t.response?.proposal?.overlay &&
-          (!t.response.proposal.status ||
-            t.response.proposal.status === "ready"),
-      );
-    onProposalChange(latestReady ? latestReady.response.proposal.overlay : null);
-  }, [turns.length, log, localTurn, panelOpen, showList, isHistorical]);
+    const latest =
+      panelOpen && !showList && !isHistorical
+        ? [...turns]
+            .reverse()
+            .find(
+              (t) =>
+                t.response?.proposal?.overlay &&
+                (t.response.proposal.status || "ready") === "ready",
+            )
+        : null;
+    onProposalChange(latest?.response.proposal.overlay || null);
+  }, [log, localTurn, panelOpen, showList, isHistorical]);
 
-  // Auto-scroll transcript to bottom when turns or busy state change.
+  // Follow the answer unless the reader has scrolled up.
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [turns.length, busy, postNotice]);
+    const el = scroller.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [turns.length, live, postNotice, panelOpen, showList]);
 
   const blank =
     !pid ||
     (!at &&
       graph?.boxes?.length === 0 &&
-      !busy &&
+      !live &&
+      !reading &&
       turns.length === 0 &&
       !thread &&
       !asset);
@@ -263,40 +240,21 @@ export function Composer({
     return id;
   }
 
-  async function cancel() {
-    try {
-      const data = await api(base + "/threads/" + thread);
-      const waiting = data.turns.filter(
-        (t: any) =>
-          t.actor === actor &&
-          t.message === currentMessage.current &&
-          t.status === "running",
-      );
-      if (waiting.length !== 1)
-        return warn("Wait for this turn to be admitted or finish.");
-      await api(base + "/turns/" + waiting[0].id + "/cancel", "POST", {});
-      warn("Cancelled. Any dispatched provider request remains on record.");
-    } catch (e) {
-      warn(e);
-    }
-  }
-
   async function upload(f?: File) {
-    if (!f || busy || at || viewer) return;
-    setBusy("Reading " + f.name + "…");
+    if (!f || reading || at || viewer) return;
+    readFile(f.name);
     try {
       const id = await ensure(f.name.replace(/\.[^.]+$/, "") || "Untitled");
-      const target = "projects/" + id;
       const c = engine?.center() || { x: 0, y: 0 };
       let y = c.y - 54;
       while (
-        graph?.boxes?.some(
+        boxes.some(
           (b: any) =>
             Math.abs(b.pos_x - c.x + 111) < 250 && Math.abs(b.pos_y - y) < 145,
         )
       )
         y += 164;
-      const b = await api(target + "/boxes", "POST", {
+      const b = await api("projects/" + id + "/boxes", "POST", {
         app_id: "asset_table",
         name: f.name,
         pos_x: c.x - 111,
@@ -321,25 +279,26 @@ export function Composer({
     } catch (err) {
       warn(err);
     } finally {
-      setBusy("");
+      readFile("");
     }
   }
 
   useEffect(() => {
-    function over(e: DragEvent) {
-      if (e.defaultPrevented || !e.dataTransfer?.types.includes("Files")) return;
+    const over = (e: DragEvent) => {
+      if (e.defaultPrevented || !e.dataTransfer?.types.includes("Files"))
+        return;
       e.preventDefault();
       if (!at && !viewer) drop(true);
-    }
-    function leave(e: DragEvent) {
+    };
+    const leave = (e: DragEvent) => {
       if (!e.relatedTarget) drop(false);
-    }
-    function accept(e: DragEvent) {
+    };
+    const accept = (e: DragEvent) => {
       drop(false);
       if (e.defaultPrevented) return;
       e.preventDefault();
       upload(e.dataTransfer?.files[0]);
-    }
+    };
     window.addEventListener("dragover", over);
     window.addEventListener("dragleave", leave);
     window.addEventListener("drop", accept);
@@ -351,199 +310,177 @@ export function Composer({
   });
 
   async function ask(message: string, human = false) {
-    const trimmed = message.trim();
-    if (!trimmed || busy) return;
-    const remote = available.find((m: any) => m.key === model);
-    const context = { ...selection, view: activeView || undefined };
+    const asked = message.trim();
+    if (!asked || working) return;
+    const show = (patch: Partial<Live>) =>
+      setLive((v) => (v ? { ...v, ...patch } : v));
+    const abort = (halt.current = new AbortController());
+    pinned.current = true;
     setPanelOpen(true);
     setShowList(false);
-    setBusy(
-      "Reading " + (box?.name || graph?.project.name || "project") + "…",
-    );
-    currentMessage.current = trimmed;
+    setLive({ message: asked, steps: [], text: "" });
+    change((v) => (v.trim() === asked ? "" : v));
+    if (draftKey) sessionStorage.removeItem(draftKey);
+    const hear = (e: any) => {
+      if (abort.signal.aborted) return;
+      setLive(
+        (v) =>
+          v &&
+          (e.type === "turn"
+            ? { ...v, turn: e.id }
+            : e.type === "step"
+              ? { ...v, steps: [...v.steps, e] }
+              : e.type === "delta"
+                ? { ...v, text: v.text + e.text }
+                : e.type === "reset"
+                  ? { ...v, text: "" }
+                  : v),
+      );
+    };
     try {
-      const id = await ensure(trimmed.slice(0, 46));
+      const id = await ensure(asked.slice(0, 46));
       const p = "v2/projects/" + id;
       const tid =
         thread ||
         (
           await api(p + "/threads", "POST", {
-            subject: shortTitle(trimmed),
+            subject: shortTitle(asked),
             branch: graph?.branch || "main",
           })
         ).id;
       if (pathId.current !== id) return;
       setThread(tid);
-      setBusy(
-        remote
-          ? "Waiting for " + remote.label + "…"
-          : "Checking the project…",
-      );
+      const moment = at && /[:@]|^b1\./.test(at);
       const request: any = {
-        message: trimmed,
-        at:
-          at && graph?.cursor && /[:@]|^b1\./.test(at)
-            ? graph.cursor
-            : at || "main",
-        time: at && /[:@]|^b1\./.test(at) ? graph?.time : undefined,
-        selection: context,
+        message: asked,
+        at: moment && graph?.cursor ? graph.cursor : at || "main",
+        time: moment ? graph?.time : undefined,
+        selection: { ...selection, view: activeView || undefined },
         model: human ? "offline" : model,
         kind: human ? "human" : undefined,
-        reasoning: !human && hosted && effort ? effort : undefined,
+        zone: localZone(),
       };
       const route = p + "/threads/" + tid + "/messages";
-      let result = await api(route, "POST", request);
+      let result = await stream(route, request, hear, abort.signal);
       if (result.status === "confirmation_required") {
-        const decision = await new Promise<"cancel" | "once" | "project">(
-          (resolve) => grant({ ...result, resolve }),
+        const answer = await new Promise<string>((resolve) =>
+          show({ permit: { ...result, resolve } }),
         );
-        grant(null);
-        if (decision === "cancel" || pathId.current !== id) return;
-        setBusy("Waiting for " + (remote?.label || "OpenRouter") + "…");
-        result = await api(route, "POST", {
-          ...request,
-          confirm_egress: true,
-          egress_digest: result.egress_digest,
-          allow_for_project: decision === "project",
-        });
-      }
-      if (pathId.current === id) {
+        if (answer === "cancel" || pathId.current !== id) {
+          setLive(null);
+          change((v) => v || asked);
+          return;
+        }
+        show({ permit: undefined });
+        result = await stream(
+          route,
+          {
+            ...request,
+            confirm_egress: true,
+            egress_digest: result.egress_digest,
+            allow_for_project: answer === "project",
+          },
+          hear,
+          abort.signal,
+        );
         if (result.status === "confirmation_required")
-          throw Error(
-            "The project changed. Ask again to check the updated information.",
-          );
-        if (draftKey) sessionStorage.removeItem(draftKey);
-        setLocalTurn(result);
-        setStaleId("");
-        change((v) => (v.trim() === trimmed ? "" : v));
-        update((t) => t + 1);
+          throw Error("The project changed while you were deciding. Try again.");
       }
+      if (pathId.current !== id || abort.signal.aborted) return;
+      setLocalTurn(result);
+      setStaleId("");
+      setLive(null);
+      update((t) => t + 1);
     } catch (err) {
-      warn(err);
-    } finally {
-      setBusy("");
+      if (abort.signal.aborted) return;
+      show({
+        permit: undefined,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      update((t) => t + 1);
     }
   }
 
-  async function decide(
-    proposal: any,
-    turnId: string,
-    op: "apply" | "draft" | "dismiss",
-  ) {
-    setBusy(
-      op === "apply"
-        ? "Applying changes…"
-        : op === "draft"
-          ? "Saving draft…"
-          : "Discarding…",
-    );
+  function stop() {
+    const id = live?.turn;
+    halt.current?.abort();
+    setLive(null);
+    if (id)
+      api(base + "/turns/" + id + "/cancel", "POST", {})
+        .catch(() => {})
+        .finally(() => update((t) => t + 1));
+  }
+
+  async function decide(proposal: any, turnId: string, op: string) {
+    decideBusy(true);
     try {
-      const endpoint =
+      const d = await api(
         base +
-        "/proposals/" +
-        proposal.id +
-        "/" +
-        (op === "dismiss" ? "dismiss" : "apply");
-      const body =
+          "/proposals/" +
+          proposal.id +
+          (op === "dismiss" ? "/dismiss" : "/apply"),
+        "POST",
         op === "dismiss"
           ? {}
           : {
               digest: proposal.digest,
               expected_head: proposal.expected_head,
-              mode: op === "apply" ? "apply" : "draft",
-            };
-      const d = await api(endpoint, "POST", body);
+              mode: op,
+            },
+      );
       setStaleId("");
       setLocalTurn(null);
+      onProposalChange?.(null);
       update((t) => t + 1);
       if (op === "apply") {
-        onProposalChange?.(null);
         setPostNotice({
           turnId,
-          notice: d.notice || "Change saved.",
+          notice: d.notice,
           runBox: d.run_box || proposal.run_box,
         });
         await refresh();
       } else if (op === "draft" && d.cursor) {
-        onProposalChange?.(null);
         go(d.branch);
         warn("Draft saved. Use Review draft to compare your changes.");
-      } else if (op === "dismiss") {
-        onProposalChange?.(null);
       }
     } catch (err: any) {
-      if (
-        String(err?.message || "").includes("base or evidence changed") ||
-        err?.code === "proposal_stale"
-      ) {
+      if (String(err?.message || "").includes("base or evidence changed"))
         setStaleId(proposal.id);
-      }
-      warn(err);
+      else warn(err);
     } finally {
-      setBusy("");
+      decideBusy(false);
     }
   }
 
-  async function refreshProposal(proposal: any, originalMessage: string) {
-    setStaleId("");
-    await ask(originalMessage);
-  }
-
-  const activeModelObj = available.find((m: any) => m.key === model);
+  const fresh = () => {
+    setThread("");
+    setLocalTurn(null);
+    setLive(null);
+    setPostNotice(null);
+    setShowList(false);
+    setPanelOpen(false);
+    prompt.current?.focus();
+  };
+  const submit = () => ask(text, conversation && !/^@auto\b/i.test(text));
   const showConversation =
-    !blank && panelOpen && (showList || turns.length > 0 || !!busy);
+    !blank && panelOpen && (showList || turns.length > 0 || !!live);
+  const chip = selection.row_key
+    ? "Row " + selection.row_key
+    : boxes.find((b: any) => b.id === selection.box_id)?.name || "";
+  const moment = graph?.time_ms || graph?.recorded_at_ms;
 
   return (
     <>
-      {permit && (
-        <div className="shade">
-          <section
-            className="panel dialog"
-            role="dialog"
-            aria-label="Send to external assistant"
-          >
-            <h2>Send to {permit.route?.label || "OpenRouter"}?</h2>
-            <p>
-              <strong>{permit.route?.location || "OpenRouter"}</strong> will
-              receive the following categories from this project:
-            </p>
-            <ul className="consent-list">
-              {(permit.categories || ["project_structure", "question"]).map(
-                (c: string) => (
-                  <li key={c}>{categoryLabels[c] || c.replaceAll("_", " ")}</li>
-                ),
-              )}
-            </ul>
-            <details className="consent-details">
-              <summary>Inspect exact details</summary>
-              <div className="consent">
-                <Context value={permit.scope} />
-              </div>
-            </details>
-            <footer className="project-actions">
-              <button onClick={() => permit.resolve("cancel")}>Cancel</button>
-              <button onClick={() => permit.resolve("once")}>Just once</button>
-              <button
-                className="primary"
-                onClick={() => permit.resolve("project")}
-              >
-                Allow for this project
-              </button>
-            </footer>
-          </section>
-        </div>
-      )}
       {drag && (
         <div className="dragShade">
           <Presence />
-          Drop a file to inspect
+          Drop a file to use it here
         </div>
       )}
       {asset && (
         <section
           className={
-            "sampleSheet panel" +
-            (graph?.boxes?.length === 1 ? " isolated" : "")
+            "sampleSheet panel" + (boxes.length === 1 ? " isolated" : "")
           }
         >
           <header>
@@ -566,15 +503,15 @@ export function Composer({
                     {asset.rows.data[0].map((h: string, i: number) => (
                       <th key={i}>{h}</th>
                     ))}
+                    {verdicts.size > 0 && <th>Result</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {asset.rows.data.slice(1).map((row: string[], i: number) => (
                     <tr
                       key={i}
-                      className={
-                        selection.row_key === row[0] ? "selected" : ""
-                      }
+                      data-disposition={verdicts.get(row[0])}
+                      className={selection.row_key === row[0] ? "chosen" : ""}
                       onClick={() => {
                         scope({ box_id: asset.id, row_key: row[0] });
                         prompt.current?.focus();
@@ -583,39 +520,34 @@ export function Composer({
                       {row.map((cell, j) => (
                         <td key={j}>{cell}</td>
                       ))}
+                      {verdicts.size > 0 && <td>{verdicts.get(row[0])}</td>}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           ) : (
-            <p className="note">
-              Saved in this project. Describe what should happen next.
-            </p>
+            <p className="note">Saved. Say what should happen next.</p>
           )}
-          <small>
-            Click a row to ask about it, or describe the rule you need.
-            {asset.rows?.data?.length > 1 && (
+          {asset.rows?.data?.length > 1 && (
+            <small>
+              Pick a row to ask about it.
               <button
-                onClick={() => {
+                onClick={() =>
                   window.dispatchEvent(
                     new CustomEvent("auto-lens", {
                       detail: { box: asset.id, file: asset.name, filter: true },
                     }),
-                  );
-                }}
+                  )
+                }
               >
                 Filter rows
               </button>
-            )}
-          </small>
+            </small>
+          )}
         </section>
       )}
-      <div
-        className={
-          "ask " + (blank ? "start" : "working") + (box ? " narrowed" : "")
-        }
-      >
+      <div className={"ask " + (blank ? "start" : "working")}>
         {blank && (
           <>
             <Presence />
@@ -624,84 +556,50 @@ export function Composer({
         )}
         {showConversation && (
           <section
-            className="answer panel conversation"
+            className="chat"
             aria-live="polite"
             aria-label="Conversation"
           >
-            <header className="conv-head">
-              {showList ? (
-                <>
-                  <h2>Conversations</h2>
-                  <button
-                    className="conv-new"
-                    onClick={() => {
-                      setThread("");
-                      setLocalTurn(null);
-                      setPostNotice(null);
-                      setShowList(false);
-                      setPanelOpen(false);
-                      prompt.current?.focus();
-                    }}
-                  >
-                    <Plus size={14} />
-                    New conversation
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    className="conv-title"
-                    onClick={() => setShowList(true)}
-                    title="Switch conversation"
-                  >
-                    <MessageCircle size={14} />
-                    <span>
-                      {shortTitle(
-                        log?.subject || turns[0]?.message || "Conversation",
-                      )}
-                    </span>
-                    <ChevronDown size={13} />
-                  </button>
-                  {log && log.owner === actor && (
-                    <details className="conv-menu">
-                      <summary title="Conversation options">
-                        <Ellipsis size={15} />
-                      </summary>
-                      <div className="conv-menu-pop">
-                        <button
-                          onClick={() => {
-                            if (
-                              confirm(
-                                log.visibility === "project"
-                                  ? "Make this conversation private?"
-                                  : "Share this conversation with everyone in the project?",
-                              )
-                            )
-                              api(
-                                base + "/threads/" + thread + "/visibility",
-                                "PUT",
-                                {
-                                  visibility:
-                                    log.visibility === "project"
-                                      ? "private"
-                                      : "project",
-                                },
-                              )
-                                .then(() => update((t) => t + 1))
-                                .catch(warn);
-                          }}
-                        >
-                          {log.visibility === "project"
-                            ? "Make private"
-                            : "Share with project"}
-                        </button>
-                      </div>
-                    </details>
-                  )}
-                </>
+            <header>
+              <span>
+                {showList ? "Conversations" : shortTitle(log?.subject || "")}
+              </span>
+              {!showList && log?.owner === actor && (
+                <button
+                  title={
+                    conversation
+                      ? "Shared with the project. Make it private"
+                      : "Only you can see this. Share it with the project"
+                  }
+                  onClick={() =>
+                    api(base + "/threads/" + thread + "/visibility", "PUT", {
+                      visibility: conversation ? "private" : "project",
+                    })
+                      .then(() => {
+                        update((t) => t + 1);
+                        warn(
+                          conversation
+                            ? "Only you can see this conversation"
+                            : "Everyone in this project can see this conversation",
+                        );
+                      })
+                      .catch(warn)
+                  }
+                >
+                  {conversation ? <Users size={14} /> : <Lock size={14} />}
+                </button>
               )}
+              <button title="New conversation" onClick={fresh}>
+                <Plus size={15} />
+              </button>
               <button
-                className="conv-close"
+                title="Conversations"
+                className={showList ? "active" : ""}
+                onClick={() => setShowList(!showList)}
+              >
+                <List size={15} />
+              </button>
+              <button
                 title="Close conversation"
                 onClick={() => {
                   setShowList(false);
@@ -711,182 +609,64 @@ export function Composer({
                 <X size={15} />
               </button>
             </header>
-
             {showList ? (
               <div className="thread-list">
-                {threads?.threads?.length ? (
-                  threads.threads.map((t: any) => (
-                    <button
-                      key={t.id}
-                      className={
-                        "thread-item" + (thread === t.id ? " active" : "")
-                      }
-                      onClick={() => {
-                        setThread(t.id);
-                        setLocalTurn(null);
-                        setShowList(false);
-                        setPanelOpen(true);
-                      }}
-                    >
-                      <span>{shortTitle(t.subject)}</span>
-                      <small>
-                        {t.visibility === "project" ? "Shared" : "Private"}
-                      </small>
-                    </button>
-                  ))
-                ) : (
-                  <p className="note">No conversations yet.</p>
+                {threads?.map((t: any) => (
+                  <button
+                    key={t.id}
+                    className={
+                      "thread-item" + (thread === t.id ? " active" : "")
+                    }
+                    onClick={() => {
+                      setThread(t.id);
+                      setLocalTurn(null);
+                      setLive(null);
+                      setShowList(false);
+                    }}
+                  >
+                    <span>{shortTitle(t.subject)}</span>
+                    {t.visibility === "project" && <Users size={13} />}
+                  </button>
+                ))}
+                {threads && !threads.length && (
+                  <p className="quiet">No conversations yet.</p>
                 )}
               </div>
             ) : (
-              <div className="conv-body" ref={scrollRef}>
-                {turns.map((t: any) => {
-                  const r = t.response;
-                  const prop = r?.proposal;
-                  const prev = prop?.preview;
-                  const isReady =
-                    prop && (!prop.status || prop.status === "ready");
-                  const isStale =
-                    prop && (staleId === prop.id || prop.status === "expired");
-                  const notice =
-                    postNotice?.turnId === t.id ? postNotice : null;
-                  return (
-                    <article className="turn" key={t.id}>
-                      <div className="msg-user">
-                        <span className="msg-who">
-                          {t.actor === actor ? "You" : t.actor}
-                        </span>
-                        <p className="msg-text">{t.message}</p>
-                      </div>
-                      {r && (
-                        <div className="msg-reply">
-                          <p className="reply">{r.text}</p>
-                          {prev?.example && (
-                            <div className="verified-example">
-                              <strong>{prev.example}</strong>
-                              {prev.affected_files?.length > 0 && (
-                                <small>
-                                  Updates {prev.affected_files.join(", ")} on
-                                  next publication
-                                </small>
-                              )}
-                            </div>
-                          )}
-                          {prev?.missing_evidence && prev.note && (
-                            <p className="note">{prev.note}</p>
-                          )}
-                          {prev?.breaking_changes?.length > 0 && (
-                            <div className="breaking-note">
-                              {prev.breaking_changes.map(
-                                (b: string, i: number) => (
-                                  <p key={i}>{b}</p>
-                                ),
-                              )}
-                            </div>
-                          )}
-                          {r.choices?.length > 0 && (
-                            <div className="line">
-                              {r.choices.map((c: string) => (
-                                <button key={c} onClick={() => ask(c)}>
-                                  {c}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          {prop && (
-                            <div className="proposal-card">
-                              <details>
-                                <summary>
-                                  {prop.title || "Proposed change"} · Inspect
-                                  details
-                                </summary>
-                                <Context value={prop.patch} />
-                              </details>
-                              {isReady && !viewer && !isHistorical && (
-                                <div className="line proposal-actions">
-                                  <button
-                                    className="primary"
-                                    disabled={!!busy}
-                                    onClick={() => decide(prop, t.id, "apply")}
-                                  >
-                                    Apply changes
-                                  </button>
-                                  <button
-                                    disabled={!!busy}
-                                    onClick={() =>
-                                      decide(prop, t.id, "dismiss")
-                                    }
-                                  >
-                                    Discard
-                                  </button>
-                                  <button
-                                    className="subtle"
-                                    disabled={!!busy}
-                                    onClick={() => decide(prop, t.id, "draft")}
-                                  >
-                                    Save as draft
-                                  </button>
-                                </div>
-                              )}
-                              {isStale && (
-                                <div className="line">
-                                  <span className="note">
-                                    Project changed since this preview.
-                                  </span>
-                                  <button
-                                    onClick={() =>
-                                      refreshProposal(prop, t.message)
-                                    }
-                                  >
-                                    <RefreshCw size={13} />
-                                    Refresh preview
-                                  </button>
-                                </div>
-                              )}
-                              {prop.status === "applied" && (
-                                <div className="applied-bar">
-                                  <span className="status-tag applied">
-                                    Applied
-                                  </span>
-                                  {notice && (
-                                    <>
-                                      <span>{notice.notice}</span>
-                                      {notice.runBox && !viewer && !at && (
-                                        <button
-                                          className="primary"
-                                          onClick={() =>
-                                            engine?.run(notice.runBox!.id)
-                                          }
-                                        >
-                                          <Play size={12} />
-                                          Run {notice.runBox.name}
-                                        </button>
-                                      )}
-                                    </>
-                                  )}
-                                </div>
-                              )}
-                              {prop.status === "dismissed" && (
-                                <span className="status-tag">Discarded</span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </article>
-                  );
-                })}
-                {busy && (
-                  <div className="progress-row">
-                    <LoaderCircle className="busy" size={15} />
-                    <span>{busy}</span>
-                    {elapsed > 0 && <small>{elapsed}s</small>}
-                    {thread &&
-                      !busy.startsWith("Applying") &&
-                      !busy.startsWith("Discarding") && (
-                        <button onClick={cancel}>Cancel</button>
-                      )}
-                  </div>
+              <div
+                className="chat-body"
+                ref={scroller}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  pinned.current =
+                    el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+                }}
+              >
+                {turns.map((t: any, i: number) => (
+                  <Turn
+                    key={t.id}
+                    turn={t}
+                    mine={t.actor === actor}
+                    boxes={boxes}
+                    jump={jump}
+                    ask={ask}
+                    decide={decide}
+                    busy={deciding || working}
+                    canEdit={!viewer && !isHistorical}
+                    stale={staleId === t.response?.proposal?.id && !!staleId}
+                    notice={postNotice?.turnId === t.id ? postNotice : null}
+                    run={(id: string) => engine?.run(id)}
+                    last={!live && i === turns.length - 1}
+                  />
+                ))}
+                {live && (
+                  <LiveTurn
+                    live={live}
+                    boxes={boxes}
+                    jump={jump}
+                    stop={stop}
+                    retry={() => ask(live.message)}
+                  />
                 )}
               </div>
             )}
@@ -896,7 +676,7 @@ export function Composer({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            ask(text, conversation && !/^@auto\b/i.test(text));
+            submit();
           }}
         >
           <input
@@ -908,129 +688,109 @@ export function Composer({
               e.target.value = "";
             }}
           />
-          {!blank && <Presence small />}
-          <textarea
-            className="question"
-            ref={prompt}
-            rows={1}
-            autoFocus={blank}
-            aria-label="Ask AUTO"
-            value={text}
-            onCompositionStart={() => {
-              composing.current = true;
-            }}
-            onCompositionEnd={() => {
-              composing.current = false;
-            }}
-            onChange={(e) => {
-              change(e.target.value);
-              if (draftKey) sessionStorage.setItem(draftKey, e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !composing.current &&
-                !e.nativeEvent.isComposing
-              ) {
-                e.preventDefault();
-                ask(text, conversation && !/^@auto\b/i.test(text));
-              }
-            }}
-            placeholder={
-              conversation
-                ? "Message the team or @AUTO…"
-                : blank
-                  ? "Describe what you want to automate…"
-                  : at && (graph?.time_ms || graph?.recorded_at_ms)
-                    ? "Ask about " +
-                      (box?.name || "this project") +
-                      " at " +
-                      formatProjectTime(
-                        graph.time_ms || graph.recorded_at_ms,
-                        zone,
-                        { seconds: false },
-                      ) +
-                      "…"
-                    : "Ask about this " +
-                      (selection.row_key ? "row" : box ? "tool" : "project") +
-                      "…"
-            }
-          />
-          {conversation && (
-            <button type="button" onClick={() => ask(text)}>
-              Ask AUTO
-            </button>
+          {chip && !blank && (
+            <div className="chip">
+              {chip}
+              <button
+                type="button"
+                title={"Ask about the whole project instead of " + chip}
+                onClick={() => {
+                  scope({});
+                  prompt.current?.focus();
+                }}
+              >
+                <X size={12} />
+              </button>
+            </div>
           )}
-          <button
-            className="send"
-            title="Send"
-            disabled={!!busy || !text.trim()}
-          >
-            <ArrowUp size={18} />
-          </button>
-          <div className="context">
+          <div className="ask-row">
             {!viewer && !at && (
               <button
                 type="button"
+                className="icon"
                 title="Attach file"
+                disabled={!!reading}
                 onClick={() => picker.current?.click()}
               >
-                <Paperclip size={16} />
-                {blank ? "Attach file" : ""}
+                <Paperclip size={17} />
               </button>
             )}
-            {pid && (
+            <textarea
+              className="question"
+              ref={prompt}
+              rows={1}
+              autoFocus={blank}
+              aria-label="Ask AUTO"
+              value={text}
+              onCompositionStart={() => (composing.current = true)}
+              onCompositionEnd={() => (composing.current = false)}
+              onChange={(e) => {
+                change(e.target.value);
+                if (draftKey) sessionStorage.setItem(draftKey, e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !composing.current &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  e.preventDefault();
+                  submit();
+                }
+              }}
+              placeholder={
+                reading
+                  ? "Reading " + reading + "…"
+                  : conversation
+                    ? "Message the team, or start with @AUTO"
+                    : blank
+                      ? "Describe what you want to automate"
+                      : isHistorical && moment
+                        ? "Ask about " +
+                          formatProjectTime(moment, localZone(), {
+                            seconds: false,
+                            includeZone: false,
+                          })
+                        : chip
+                          ? "Ask or change something"
+                          : "Ask anything, or describe a change"
+              }
+            />
+            {pid && !blank && !showConversation && (
               <button
                 type="button"
+                className="icon"
                 title="Conversations"
                 onClick={() => {
-                  if (!panelOpen) {
-                    setPanelOpen(true);
-                    setShowList(!thread);
-                  } else {
-                    setShowList((v) => !v);
-                  }
+                  setPanelOpen(true);
+                  setShowList(!turns.length);
                 }}
               >
-                <MessageCircle size={15} />
+                <MessageCircle size={17} />
               </button>
             )}
-            <span>
-              {!blank &&
-                [
-                  selection.row_key
-                    ? "Row " + selection.row_key
-                    : box?.name || asset?.name || "Project",
-                  at && (graph?.time_ms || graph?.recorded_at_ms)
-                    ? formatProjectTime(
-                        graph.time_ms || graph.recorded_at_ms,
-                        zone,
-                        { includeDate: true, seconds: true },
-                      )
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-            </span>
             {setup?.can_connect && !setup.connected && (
-              <button type="button" onClick={link} disabled={connecting}>
-                {connecting
-                  ? "Enter the key in Terminal…"
-                  : "Connect OpenRouter"}
+              <button
+                type="button"
+                className="connect"
+                onClick={link}
+                disabled={connecting}
+              >
+                <KeyRound size={14} />
+                {connecting ? "Enter the key in Terminal" : "Connect AI"}
               </button>
             )}
             <select
               aria-label="Assistant route"
               title={
-                activeModelObj
-                  ? `${activeModelObj.label} (${activeModelObj.location})`
-                  : "Local tools (On this machine)"
+                remote
+                  ? `${remote.label} · ${remote.location}`
+                  : "Fixed lookups on this computer. No AI."
               }
               value={model}
               onChange={(e) => {
                 chosen.current = true;
-                reason("");
                 localStorage.setItem(
                   "auto.model." + actor + "." + pid,
                   e.target.value,
@@ -1038,18 +798,30 @@ export function Composer({
                 choose(e.target.value);
               }}
             >
-              <option value="offline">Local tools</option>
               {available.map((m: any) => (
                 <option key={m.key} value={m.key}>
                   {m.label}
                 </option>
               ))}
+              <option value="offline">Basic lookup (no AI)</option>
             </select>
+            {conversation && (
+              <button type="button" onClick={() => ask(text)}>
+                Ask AUTO
+              </button>
+            )}
+            <button
+              className="send"
+              title="Send"
+              disabled={working || !text.trim()}
+            >
+              <ArrowUp size={18} />
+            </button>
           </div>
         </form>
         {blank && !viewer && (
           <div className="samples">
-            <small>Samples</small>
+            <small>Try a sample</small>
             {examples.map(([slug, name], i) => {
               const Icon = glyphs[i];
               return (
@@ -1066,22 +838,5 @@ export function Composer({
         )}
       </div>
     </>
-  );
-}
-
-function Context({ value }: any) {
-  if (!value || typeof value !== "object")
-    return <span>{String(value ?? "")}</span>;
-  return (
-    <dl>
-      {Object.entries(value).map(([k, v]) => (
-        <div key={k}>
-          <dt>{/^\d+$/.test(k) ? Number(k) + 1 : k.replaceAll("_", " ")}</dt>
-          <dd>
-            <Context value={v} />
-          </dd>
-        </div>
-      ))}
-    </dl>
   );
 }
