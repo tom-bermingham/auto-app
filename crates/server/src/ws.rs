@@ -34,6 +34,7 @@ pub struct GraphSnapshot {
     pub box_states: HashMap<String, BoxRuntimeSummary>,
     pub box_slots: HashMap<String, u32>,
     pub edge_slots: HashMap<String, u32>,
+    pub zone: String,
 }
 
 struct PeerConn {
@@ -172,6 +173,11 @@ impl ProjectRoom {
             for b in &boxes {
                 box_states.insert(b.id.clone(), queries::box_runtime_summary(&txn, b)?);
             }
+            let zone = boxes
+                .iter()
+                .find_map(|b| b.config["calendar"]["zone"].as_str())
+                .unwrap_or("UTC")
+                .to_owned();
             Ok(GraphSnapshot {
                 project,
                 boxes,
@@ -179,6 +185,7 @@ impl ProjectRoom {
                 box_states,
                 box_slots: Default::default(),
                 edge_slots: Default::default(),
+                zone,
             })
         })?;
         // Do not renumber existing clients when a peer joins after a deletion.

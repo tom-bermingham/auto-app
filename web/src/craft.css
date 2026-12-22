@@ -600,12 +600,34 @@ html.spatial body {
   border-radius: 2px;
   pointer-events: none;
 }
-.scale b {
-  width: 4px;
-  height: 4px;
+.scale b,
+.scale .dot {
+  position: absolute;
   top: 79%;
-  background: #286485;
+  transform: translate(-50%, -50%);
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: none;
+  background: transparent;
   pointer-events: auto;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+}
+.scale .dot:after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #286485;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+.scale .dot:hover:after,
+.scale .dot:focus-visible:after {
+  transform: scale(1.45);
+  background: #ee5125;
 }
 .scale em {
   height: 21px;

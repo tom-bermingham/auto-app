@@ -99,8 +99,14 @@ pub(super) fn answer(
     let kind = txt(intent, "kind");
     let text = txt(intent, "text").trim();
     let selected = elems(&g["boxes"]).find(|b| b["id"] == sel["box_id"]);
+    if kind == "insert_transform" {
+        return insert_transform(s, pid, g, intent, past);
+    }
     if kind == "tools" {
         return plan(&s.apps, g, intent);
+    }
+    if intent.is_null() && (q == "what changed?" || q == "what changed" || q.starts_with("what changed ")) {
+        return what_changed(s, pid, g);
     }
     if kind == "brief" || q.starts_with("brief:") {
         return Ok(brief(
@@ -723,6 +729,680 @@ fn plan(apps: &auto_core::app_contract::AppRegistry, g: &Value, v: &Value) -> Co
         ),
         patch,
     ))
+}
+
+fn fmt_num(n: f64) -> String {
+    if n.fract().abs() < 1e-9 && n.abs() < 1e15 {
+        format!("{}", n.round() as i64)
+    } else {
+        format!("{:.2}", n)
+    }
+}
+
+fn what_changed(s: &AppState, pid: &str, g: &Value) -> CoreResult<Value> {
+    let branch = txt(g, "branch");
+    let seq = g["seq"].as_i64().unwrap_or(0);
+    let hist = s.db.read(|c| history::history(c, pid, 0, 20))?;
+    let events: Vec<&Value> = elems(&hist["history"])
+        .filter(|e| e["branch"] == branch && e["seq"].as_i64().unwrap_or(0) <= seq)
+        .collect();
+    if events.len() < 2 {
+        return Ok(tell("No earlier revision exists on this branch to compare against."));
+    }
+    let to_cursor = txt(events[0], "cursor");
+    let from_cursor = txt(events[1], "cursor");
+    let diff = s.db.read(|c| history::diff(c, pid, from_cursor, to_cursor))?;
+    let changes = diff["changes"].as_array().cloned().unwrap_or_default();
+    if changes.is_empty() {
+        return Ok(tell(&format!(
+            "No definition changes between {} and {} (latest event: {}).",
+            from_cursor,
+            to_cursor,
+            txt(events[0], "kind")
+        )));
+    }
+    let mut notes = Vec::new();
+    for ch in changes.iter().take(12) {
+        let path = txt(ch, "path");
+        let op = txt(ch, "op");
+        if path.starts_with("/boxes/") && path.matches('/').count() == 2 {
+            let name = ch["after"]["name"]
+                .as_str()
+                .or_else(|| ch["before"]["name"].as_str())
+                .unwrap_or("tool");
+            notes.push(format!("{op} tool {name}"));
+        } else if path.starts_with("/edges/") && path.matches('/').count() == 2 {
+            notes.push(format!("{op} connection"));
+        } else if path.contains("/display") {
+            notes.push(format!("updated display binding ({path})"));
+        } else if !path.ends_with("/pos_x") && !path.ends_with("/pos_y") {
+            notes.push(format!("{op} {path}"));
+        }
+    }
+    if notes.is_empty() {
+        notes.push("layout adjusted".into());
+    }
+    Ok(tell(&format!(
+        "Between {} and {}: {}.",
+        from_cursor,
+        to_cursor,
+        notes.join("; ")
+    )))
+}
+
+fn collect_object_keys(v: &Value) -> std::collections::BTreeSet<String> {
+    let mut set = std::collections::BTreeSet::new();
+    match v {
+        Value::Array(arr) => {
+            for item in arr.iter().take(32) {
+                if let Some(obj) = item.as_object() {
+                    for k in obj.keys() {
+                        set.insert(k.clone());
+                    }
+                }
+            }
+        }
+        Value::Object(obj) => {
+            for k in obj.keys() {
+                set.insert(k.clone());
+            }
+        }
+        _ => {}
+    }
+    set
+}
+
+fn insert_transform(
+    s: &AppState,
+    _pid: &str,
+    g: &Value,
+    intent: &Value,
+    past: bool,
+) -> CoreResult<Value> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    if past {
+        return Ok(json!({
+            "kind": "open_action",
+            "text": "Branch from this historical point to edit it."
+        }));
+    }
+    let handle = txt(intent, "connection").trim();
+    let name = txt(intent, "name").trim();
+    let expr = txt(intent, "expression").trim();
+    let out_override = intent["output_filename"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let disp_field = intent["display_field"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let disp_unit = intent["display_unit"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let handles = super::provider::connection_handles(g);
+    let Some((_, edge)) = handles.into_iter().find(|(h, _)| h == handle) else {
+        return Err(invalid(
+            "That connection is unavailable at this revision. Ask again to inspect the current connections.",
+        ));
+    };
+    if edge["kind"] != "data" {
+        return Err(invalid(
+            "Transforms can only be inserted on data connections, not trigger connections.",
+        ));
+    }
+    if edge["enabled"] == false {
+        return Err(invalid(
+            "Enable the connection before inserting a transform on it.",
+        ));
+    }
+    let boxes: Vec<&Value> = elems(&g["boxes"]).collect();
+    let src_id = txt(&edge, "source_box_id");
+    let dst_id = txt(&edge, "dest_box_id");
+    let old_edge_id = txt(&edge, "id");
+    let alias = txt(&edge, "alias");
+    let src = boxes
+        .iter()
+        .copied()
+        .find(|b| txt(b, "id") == src_id)
+        .ok_or_else(|| invalid("Source tool unavailable at this revision."))?;
+    let dst = boxes
+        .iter()
+        .copied()
+        .find(|b| txt(b, "id") == dst_id)
+        .ok_or_else(|| invalid("Destination tool unavailable at this revision."))?;
+
+    // Reject incompatible matching semantics on the destination connection.
+    if dst["config"]["matching"].is_object()
+        || dst["config"]["inputs"][alias]["resolution"] == "matching"
+    {
+        return Err(invalid(
+            "Cannot insert a transform onto a connection that uses keyed matching semantics.",
+        ));
+    }
+
+    // Reject any insertion that would bypass review.
+    if src["app_id"] == "input_form" && src["config"]["review"] == true {
+        return Err(invalid(
+            "Cannot insert a transform after a review gate because it would bypass review. Insert it before the review step instead.",
+        ));
+    }
+    if dst["app_id"] == "publish_files"
+        && dst["config"]["require_review"] == true
+        && src["app_id"] == "input_form"
+    {
+        return Err(invalid(
+            "Cannot insert a transform between review and publication. Insert it before the review step instead.",
+        ));
+    }
+
+    // Validate tool name.
+    if name.is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
+        return Err(invalid("Give the new transform a short valid name."));
+    }
+    if boxes
+        .iter()
+        .any(|b| txt(b, "name").eq_ignore_ascii_case(name))
+    {
+        return Err(invalid(
+            "A tool with that name already exists. Choose a distinct name.",
+        ));
+    }
+
+    // Validate bounded jaq expression with the production compiler.
+    if expr.is_empty() || expr.len() > 2048 {
+        return Err(invalid("Provide a jaq expression up to 2048 characters."));
+    }
+    let compiled = auto_apps::transform::compile_jaq_filter(expr)
+        .map_err(|e| invalid(&format!("Invalid transform expression: {e}")))?;
+
+    // Resolve output filename and verify downstream publisher slot expectations.
+    let orig_filter = edge["filename_filter"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let output_filename = if let Some(explicit) = out_override {
+        if explicit.len() > 128
+            || explicit.contains('/')
+            || explicit.contains('\\')
+            || explicit.contains("..")
+            || explicit.chars().any(char::is_control)
+        {
+            return Err(invalid("Choose a valid output filename without path separators."));
+        }
+        explicit.to_owned()
+    } else if let Some(f) = orig_filter {
+        f.to_owned()
+    } else if let Some(f) = src["config"]["output_filename"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        f.to_owned()
+    } else {
+        "output.json".to_owned()
+    };
+
+    let mut affected_files: Vec<String> = Vec::new();
+    if dst["app_id"] == "publish_files" {
+        if let Some(slots) = dst["config"]["slots"].as_array() {
+            for slot in slots {
+                let sf = txt(slot, "source_filter");
+                let sn = txt(slot, "slot_name");
+                if !sf.is_empty() && orig_filter.is_some_and(|f| f == sf) && output_filename != sf {
+                    return Err(invalid(&format!(
+                        "Destination {} expects {} for published file {}.",
+                        txt(dst, "name"),
+                        sf,
+                        sn
+                    )));
+                }
+                if !sn.is_empty() && (sf.is_empty() || sf == output_filename) {
+                    affected_files.push(sn.to_owned());
+                }
+            }
+        }
+    }
+
+    let is_csv = orig_filter.is_some_and(|f| f.ends_with(".csv"))
+        || src["config"]["output_filename"]
+            .as_str()
+            .is_some_and(|f| f.ends_with(".csv"));
+
+    // Compute local placement on the affected route, making room only downstream when needed.
+    let sx = src["pos_x"].as_f64().unwrap_or(0.0);
+    let sy = src["pos_y"].as_f64().unwrap_or(0.0);
+    let dx = dst["pos_x"].as_f64().unwrap_or(sx + 360.0);
+    let dy = dst["pos_y"].as_f64().unwrap_or(sy);
+    let hop = 340.0_f64;
+
+    let mut positions: HashMap<String, (f64, f64)> = boxes
+        .iter()
+        .map(|b| {
+            (
+                txt(b, "id").to_owned(),
+                (
+                    b["pos_x"].as_f64().unwrap_or(0.0),
+                    b["pos_y"].as_f64().unwrap_or(0.0),
+                ),
+            )
+        })
+        .collect();
+    let mut moved_boxes: HashMap<String, (f64, f64)> = HashMap::new();
+
+    let (nx, mut ny) = if dx - sx >= 620.0 {
+        ((sx + dx) / 2.0, (sy + dy) / 2.0)
+    } else {
+        let nx = sx + hop;
+        let ny = (sy + dy) / 2.0;
+        let shift = ((nx + hop) - dx).max(0.0);
+        if shift > 1.0 {
+            let mut downstream = HashSet::new();
+            let mut q_ids = VecDeque::new();
+            downstream.insert(dst_id.to_owned());
+            q_ids.push_back(dst_id.to_owned());
+            while let Some(cur) = q_ids.pop_front() {
+                for e in elems(&g["edges"]) {
+                    if txt(e, "source_box_id") == cur {
+                        let next_id = txt(e, "dest_box_id");
+                        if next_id != src_id && downstream.insert(next_id.to_owned()) {
+                            q_ids.push_back(next_id.to_owned());
+                        }
+                    }
+                }
+            }
+            for id in downstream {
+                if let Some(pos) = positions.get_mut(&id) {
+                    pos.0 += shift;
+                    moved_boxes.insert(id, *pos);
+                }
+            }
+        }
+        (nx, ny)
+    };
+    while positions
+        .values()
+        .any(|(bx, by)| (bx - nx).abs() < 245.0 && (by - ny).abs() < 130.0)
+    {
+        ny += 145.0;
+    }
+
+    // Build transform config and display bindings.
+    let mut cfg = s
+        .apps
+        .get("transform_data")
+        .ok_or_else(|| invalid("Transform tool unavailable."))?
+        .default_config();
+    cfg["mode"] = json!("per_file");
+    cfg["expression"] = json!(expr);
+    cfg["output_filename"] = json!(output_filename);
+    if is_csv {
+        cfg["input_format"] = json!("csv");
+    }
+
+    let base_display = dst["config"]["display"]
+        .as_object()
+        .or_else(|| src["config"]["display"].as_object());
+    let mut new_display = base_display.cloned().map(Value::Object);
+    if let Some(Value::Object(ref mut d)) = new_display {
+        if let Some(f) = disp_field {
+            d.insert("field".into(), json!(f));
+        }
+        if let Some(u) = disp_unit {
+            d.insert("unit".into(), json!(u));
+        } else if let Some(f) = disp_field {
+            d.insert("unit".into(), json!(f));
+        }
+    } else if let Some(f) = disp_field {
+        let mut d = serde_json::Map::new();
+        d.insert("field".into(), json!(f));
+        d.insert("unit".into(), json!(disp_unit.unwrap_or(f)));
+        new_display = Some(Value::Object(d));
+    }
+    if let Some(ref d) = new_display {
+        cfg["display"] = d.clone();
+    }
+
+    // Isolated preview against captured input from the source tool at cursor g.
+    let mut source_evidence = Value::Null;
+    let mut preview = json!({
+        "verified": false,
+        "missing_evidence": true,
+        "affected_files": affected_files,
+        "breaking_changes": [],
+        "samples": [],
+        "note": format!("No captured output from {} yet. Run {} first to preview sample output.", txt(src, "name"), txt(src, "name")),
+    });
+
+    if let Some(gen_id) = src["current_generation_id"].as_str() {
+        let files = s
+            .db
+            .read(|c| queries::list_generation_files(c, gen_id))?;
+        let chosen = files
+            .into_iter()
+            .find(|f| {
+                if let Some(ff) = orig_filter {
+                    f.display_name == ff
+                } else {
+                    f.display_name.ends_with(".json") || f.display_name.ends_with(".csv")
+                }
+            });
+        if let Some(f) = chosen {
+            if f.byte_size > 2 * 1024 * 1024 {
+                return Err(invalid("Captured input exceeds the 2 MiB preview limit."));
+            }
+            let path = s.fs_store.resolve_rel(&f.rel_path);
+            let raw_bytes = std::fs::read(&path)?;
+            if sha256_hex(&raw_bytes) != f.sha256 {
+                return Err(invalid("Captured input integrity check failed."));
+            }
+            let input_json: Value = if is_csv && f.display_name.ends_with(".csv") {
+                Value::Array(csv_rows(&raw_bytes)?)
+            } else {
+                serde_json::from_slice(&raw_bytes)
+                    .map_err(|e| invalid(&format!("Captured input is not valid JSON: {e}")))?
+            };
+            let mut eval_bytes = serde_json::to_vec(&input_json)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let vals = auto_apps::transform::TransformParser::default()
+                .evaluate(&compiled, &mut eval_bytes, deadline, 50_000)
+                .map_err(|e| {
+                    invalid(&format!(
+                        "Preview failed on {}: {e}",
+                        f.display_name
+                    ))
+                })?;
+            if vals.is_empty() {
+                return Err(invalid(&format!(
+                    "Preview produced no output for {}.",
+                    f.display_name
+                )));
+            }
+            let output_json = if vals.len() == 1 {
+                vals.into_iter().next().unwrap()
+            } else {
+                Value::Array(vals)
+            };
+
+            let in_keys = collect_object_keys(&input_json);
+            let out_keys = collect_object_keys(&output_json);
+            let removed_fields: Vec<String> = in_keys.difference(&out_keys).cloned().collect();
+            let added_fields: Vec<String> = out_keys.difference(&in_keys).cloned().collect();
+
+            // Check display expectation if a display field was specified.
+            let target_field = disp_field.or_else(|| {
+                new_display
+                    .as_ref()
+                    .and_then(|d| d["field"].as_str())
+            });
+            if let (Some(tf), Value::Array(out_rows)) = (target_field, &output_json) {
+                let any_has = out_rows
+                    .iter()
+                    .any(|r| r.as_object().is_some_and(|o| o.contains_key(tf)));
+                if !out_rows.is_empty() && !any_has {
+                    return Err(invalid(&format!(
+                        "Preview output is missing expected field '{tf}'."
+                    )));
+                }
+            }
+
+            let old_field = base_display
+                .and_then(|d| d.get("field"))
+                .and_then(Value::as_str);
+            let old_unit = base_display
+                .and_then(|d| d.get("unit"))
+                .and_then(Value::as_str)
+                .or(old_field)
+                .unwrap_or("");
+            let new_unit = disp_unit
+                .or(target_field)
+                .unwrap_or("");
+            let row_key = base_display
+                .and_then(|d| d.get("row_key"))
+                .and_then(Value::as_str);
+            let row_id = base_display
+                .and_then(|d| d.get("row_id"))
+                .and_then(Value::as_str);
+
+            let mut samples = Vec::new();
+            let mut headline_example = String::new();
+            if let (Value::Array(in_arr), Value::Array(out_arr)) = (&input_json, &output_json) {
+                let mut indices: Vec<usize> = (0..in_arr.len().min(out_arr.len())).collect();
+                if let (Some(rk), Some(rid)) = (row_key, row_id) {
+                    if let Some(pos) = indices
+                        .iter()
+                        .position(|&i| in_arr[i][rk].as_str() == Some(rid))
+                    {
+                        let idx = indices.remove(pos);
+                        indices.insert(0, idx);
+                    }
+                }
+                for idx in indices.into_iter().take(4) {
+                    let before_row = &in_arr[idx];
+                    let after_row = &out_arr[idx];
+                    let label = row_key
+                        .and_then(|rk| before_row[rk].as_str())
+                        .or_else(|| before_row["name"].as_str())
+                        .or_else(|| before_row["id"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Row {}", idx + 1));
+                    let before_val = old_field.and_then(|kf| before_row.get(kf));
+                    let after_val = target_field.and_then(|kf| after_row.get(kf));
+                    let before_str = before_val
+                        .and_then(Value::as_f64)
+                        .map(|n| format!("{} {}", fmt_num(n), old_unit).trim().to_owned());
+                    let after_str = after_val
+                        .and_then(Value::as_f64)
+                        .map(|n| format!("{} {}", fmt_num(n), new_unit).trim().to_owned());
+                    let summary = match (&before_str, &after_str) {
+                        (Some(b), Some(a)) => format!("{label} · {b} → {a}"),
+                        _ => format!("{label}: {} → {}", before_row, after_row),
+                    };
+                    if headline_example.is_empty() {
+                        headline_example = summary.clone();
+                    }
+                    samples.push(json!({
+                        "label": label,
+                        "before": before_row,
+                        "after": after_row,
+                        "before_display": before_str,
+                        "after_display": after_str,
+                        "summary": summary,
+                    }));
+                }
+            }
+
+            let mut breaking = Vec::new();
+            if !removed_fields.is_empty() {
+                let target_desc = if !affected_files.is_empty() {
+                    affected_files.join(", ")
+                } else {
+                    output_filename.clone()
+                };
+                if !added_fields.is_empty() {
+                    breaking.push(format!(
+                        "Replaces field {} with {} in {}; existing readers expecting {} will need updating.",
+                        removed_fields.join(", "),
+                        added_fields.join(", "),
+                        target_desc,
+                        removed_fields.join(", "),
+                    ));
+                } else {
+                    breaking.push(format!(
+                        "Removes field {} from {}; existing readers may depend on it.",
+                        removed_fields.join(", "),
+                        target_desc,
+                    ));
+                }
+            }
+
+            source_evidence = json!({
+                "file_id": f.id,
+                "sha256": f.sha256,
+                "draft": false,
+                "name": f.display_name,
+                "box_id": src_id,
+            });
+
+            preview = json!({
+                "verified": true,
+                "missing_evidence": false,
+                "input_file": f.display_name,
+                "output_file": output_filename,
+                "affected_files": affected_files,
+                "removed_fields": removed_fields,
+                "added_fields": added_fields,
+                "breaking_changes": breaking,
+                "example": headline_example,
+                "samples": samples,
+                "source_box": txt(src, "name"),
+                "target_box": txt(dst, "name"),
+                "old_publication": if dst["app_id"] == "publish_files" {
+                    samples.first().and_then(|s| s["before_display"].as_str()).map(|b| json!({"box": txt(dst, "name"), "display": b}))
+                } else {
+                    None
+                },
+            });
+        }
+    }
+
+    // Build single atomic RFC 7396 patch.
+    let new_id = new_ulid();
+    let e1_id = new_ulid();
+    let e2_id = new_ulid();
+    let mut patch_boxes = serde_json::Map::new();
+    patch_boxes.insert(
+        new_id.clone(),
+        json!({
+            "name": name,
+            "app_id": "transform_data",
+            "config": cfg,
+            "pos_x": nx,
+            "pos_y": ny,
+            "enabled": true,
+        }),
+    );
+    for (id, (mx, my)) in &moved_boxes {
+        let entry = patch_boxes.entry(id.clone()).or_insert_with(|| json!({}));
+        entry["pos_x"] = json!(mx);
+        entry["pos_y"] = json!(my);
+    }
+    if dst["config"]["display"].is_object() && (disp_field.is_some() || disp_unit.is_some()) {
+        let mut updated_disp = dst["config"]["display"].clone();
+        if let Some(f) = disp_field {
+            updated_disp["field"] = json!(f);
+            if disp_unit.is_none() {
+                updated_disp["unit"] = json!(f);
+            }
+        }
+        if let Some(u) = disp_unit {
+            updated_disp["unit"] = json!(u);
+        }
+        let entry = patch_boxes
+            .entry(dst_id.to_owned())
+            .or_insert_with(|| json!({}));
+        entry["config"] = json!({"display": updated_disp});
+    }
+
+    let mut e1 = json!({
+        "source_box_id": src_id,
+        "source_port": edge["source_port"].as_str().unwrap_or("out"),
+        "dest_box_id": new_id,
+        "dest_port": "in",
+        "kind": "data",
+        "alias": "source",
+        "enabled": true,
+    });
+    if let Some(ff) = edge["filename_filter"].as_str().filter(|s| !s.is_empty()) {
+        e1["filename_filter"] = json!(ff);
+    }
+    if let Some(mf) = edge["media_type_filter"].as_str().filter(|s| !s.is_empty()) {
+        e1["media_type_filter"] = json!(mf);
+    }
+
+    let mut e2 = json!({
+        "source_box_id": new_id,
+        "source_port": "out",
+        "dest_box_id": dst_id,
+        "dest_port": edge["dest_port"].as_str().unwrap_or("in"),
+        "kind": "data",
+        "alias": alias,
+        "enabled": true,
+    });
+    if edge["filename_filter"].as_str().is_some_and(|s| !s.is_empty()) {
+        e2["filename_filter"] = json!(output_filename);
+    }
+    if let Some(mf) = edge["media_type_filter"].as_str().filter(|s| !s.is_empty()) {
+        e2["media_type_filter"] = json!(mf);
+    }
+
+    let mut patch_edges = serde_json::Map::new();
+    patch_edges.insert(old_edge_id.to_owned(), Value::Null);
+    patch_edges.insert(e1_id.clone(), e1.clone());
+    patch_edges.insert(e2_id.clone(), e2.clone());
+
+    let patch = json!({
+        "boxes": Value::Object(patch_boxes),
+        "edges": Value::Object(patch_edges),
+    });
+
+    // Compose concise human-readable summary combining model text, verified example, and breaking change disclosure.
+    let mut parts = Vec::new();
+    let model_text = txt(intent, "text").trim();
+    if !model_text.is_empty() {
+        parts.push(model_text.to_owned());
+    } else {
+        parts.push(format!(
+            "Insert {} between {} and {}.",
+            name,
+            txt(src, "name"),
+            txt(dst, "name")
+        ));
+    }
+    if let Some(ex) = preview["example"].as_str().filter(|s| !s.is_empty()) {
+        if !parts[0].contains(ex) {
+            parts.push(format!("Verified example: {ex}."));
+        }
+    } else if let Some(note) = preview["note"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(note.to_owned());
+    }
+    if let Some(arr) = preview["breaking_changes"].as_array() {
+        for b in arr {
+            if let Some(s) = b.as_str() {
+                parts.push(s.to_owned());
+            }
+        }
+    }
+
+    let overlay = json!({
+        "added_boxes": [{
+            "id": new_id,
+            "name": name,
+            "app_id": "transform_data",
+            "pos_x": nx,
+            "pos_y": ny,
+            "output_filename": output_filename,
+            "display": new_display,
+            "example": preview["example"],
+        }],
+        "moved_boxes": moved_boxes.iter().map(|(k, (mx, my))| (k.clone(), json!({"pos_x": mx, "pos_y": my}))).collect::<serde_json::Map<String, Value>>(),
+        "removed_edges": [old_edge_id],
+        "added_edges": [
+            {"id": e1_id, "source_box_id": src_id, "dest_box_id": new_id, "alias": "source"},
+            {"id": e2_id, "source_box_id": new_id, "dest_box_id": dst_id, "alias": alias},
+        ],
+    });
+
+    let mut out = propose(
+        &format!("Insert {name}"),
+        &parts.join("\n"),
+        patch,
+    );
+    out["source"] = source_evidence;
+    out["preview"] = preview;
+    out["overlay"] = overlay;
+    out["run_box"] = json!({"id": new_id, "name": name});
+    Ok(out)
 }
 #[cfg(test)]
 mod plan_tests {

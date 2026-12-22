@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { GitBranch, History, ChevronRight, ChevronLeft, X } from "lucide-react";
 import { api, useResource, warn } from "./hud/client";
+import { formatProjectTime, projectZone } from "./Clock";
 const pretty = (v: any) => JSON.stringify(v, null, 2);
-const time = (ms: number) =>
-  new Date(ms).toLocaleTimeString([], { hour12: false });
 export function Logbook({ chosen, pid, timeline, at, go, lock, earlier }: any) {
   const path = "v2/projects/" + pid;
   const [data, show] = useState<any>(),
@@ -11,6 +10,7 @@ export function Logbook({ chosen, pid, timeline, at, go, lock, earlier }: any) {
   const preview = useResource(
     path + "/snapshot?at=" + encodeURIComponent(at || "main"),
   );
+  const zone = projectZone(preview || chosen);
   const live = timeline?.branches?.find((b: any) => b.name === "main");
   const branch = preview?.branch || "main";
   function post(op: string, v: any) {
@@ -47,8 +47,11 @@ export function Logbook({ chosen, pid, timeline, at, go, lock, earlier }: any) {
       {preview && (
         <>
           <p>
-            {at ? "Looking back" : "Latest change"} ·{" "}
-            {new Date(preview.recorded_at_ms).toLocaleString()}
+            {at ? (branch !== "main" && at === branch ? "Draft" : "Looking back") : "Latest change"} ·{" "}
+            {formatProjectTime(preview.recorded_at_ms, zone, {
+              includeDate: true,
+              seconds: true,
+            })}
           </p>
           <div className="line">
             {!lock && (
@@ -140,13 +143,17 @@ export function Logbook({ chosen, pid, timeline, at, go, lock, earlier }: any) {
       <h3>Recorded changes</h3>
       {timeline?.history?.map((e: any) => (
         <button className="row" key={e.seq} onClick={() => go(e.cursor)}>
-          <small>{time(e.recorded_at_ms)}</small>
+          <small>
+            {formatProjectTime(e.recorded_at_ms, zone, {
+              includeDate: true,
+              seconds: true,
+            })}
+          </small>
           <span>
             {(e.message || e.kind || "Project changed")
               .replace(/[._]/g, " ")
               .replace(/\bmain\b/g, "current version")}
           </span>
-          <small>{new Date(e.recorded_at_ms).toLocaleDateString()}</small>
         </button>
       ))}
       {timeline?.history?.at(-1)?.seq > 1 && (
@@ -380,7 +387,7 @@ export function Past({ box, graph, close, viewer, go }: any) {
           .map((r: any) => (
             <details key={r.id}>
               <summary>
-                {r.state} · {time(r.queued_at)}
+                {r.state} · {formatProjectTime(r.queued_at, projectZone(graph))}
               </summary>
               <p>{r.error_detail || "Saved input"}</p>
               {canEdit && (

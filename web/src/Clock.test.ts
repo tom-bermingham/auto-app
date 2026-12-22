@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { fitRecent } from "./Clock";
+import {
+  fitRecent,
+  formatProjectTime,
+  fromZoneDateTimeInput,
+  sameCalendarDay,
+  toZoneDateTimeInput,
+} from "./Clock";
 const minute = 60000,
   day = 1440 * minute;
 const now = 200 * day;
@@ -23,5 +29,29 @@ describe("Fit recent", () => {
       15 * minute,
     );
     expect(fitRecent(now, 0, [change(2), change(90 * day)])).toBe(112 * day);
+  });
+});
+describe("Project time formatting across timezones", () => {
+  it("formats a UTC project viewed from a New York browser across midnight with explicit date and zone", () => {
+    // 2026-12-18T00:15:30Z is 2026-12-17 19:15:30 in America/New_York (crosses midnight).
+    const instant = Date.UTC(2026, 11, 18, 0, 15, 30);
+    expect(sameCalendarDay(instant, "UTC", "America/New_York")).toBe(false);
+    const formatted = formatProjectTime(instant, "UTC", {
+      seconds: true,
+      browserZone: "America/New_York",
+    });
+    expect(formatted).toContain("18 Dec");
+    expect(formatted).toContain("00:15:30");
+    expect(formatted).toContain("UTC");
+  });
+  it("round-trips date-time picker values in both UTC and IANA zones", () => {
+    const instant = Date.UTC(2026, 11, 18, 0, 15, 30, 250);
+    const utcInput = toZoneDateTimeInput(instant, "UTC");
+    expect(utcInput).toBe("2026-12-18T00:15:30.250");
+    expect(fromZoneDateTimeInput(utcInput, "UTC")).toBe(instant);
+
+    const nyInput = toZoneDateTimeInput(instant, "America/New_York");
+    expect(nyInput).toBe("2026-12-17T19:15:30.250");
+    expect(fromZoneDateTimeInput(nyInput, "America/New_York")).toBe(instant);
   });
 });

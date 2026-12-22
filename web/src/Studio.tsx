@@ -159,6 +159,18 @@ export default function Studio({ session }: { session: any }) {
   }
   const lock = !!at || viewer;
   const refresh = () => bump((t) => t + 1);
+  const [proposalOverlay, setProposalOverlay] = useState<any>(null);
+  const syncLive = async () => {
+    if (!pid || at) return refresh();
+    try {
+      const g = await api("projects/" + pid + "/graph");
+      setGraph(g);
+      engine.current?.syncLive(g);
+    } catch (e) {
+      warn(e);
+    }
+    refresh();
+  };
   function go(next: string) {
     issue("");
     setTime("");
@@ -541,6 +553,13 @@ export default function Studio({ session }: { session: any }) {
             enable={enable}
             open={open}
           />
+          {proposalOverlay && engine.current && (
+            <ProposalOverlay
+              overlay={proposalOverlay}
+              graph={graph}
+              engine={engine.current}
+            />
+          )}
           <Views
             key={pid}
             pid={pid}
@@ -642,8 +661,9 @@ export default function Studio({ session }: { session: any }) {
           viewer={viewer}
           create={create}
           go={go}
-          refresh={refresh}
+          refresh={syncLive}
           engine={engine.current}
+          onProposalChange={setProposalOverlay}
         />
       )}
       <input
@@ -1048,5 +1068,101 @@ function Policy({ edge, box, close }: any) {
         <button>Save input policy</button>
       </form>
     </details>
+  );
+}
+
+function ProposalOverlay({ overlay, graph, engine }: any) {
+  const [, redraw] = useState(0);
+  useEffect(() => {
+    const bump = () => redraw((n) => n + 1);
+    engine.canvas.addEventListener("worldchange", bump);
+    bump();
+    return () => engine.canvas.removeEventListener("worldchange", bump);
+  }, [engine, overlay]);
+
+  const c = engine.camera;
+  const W = 222,
+    H = 108;
+  const posMap = new Map<string, { x: number; y: number }>();
+  for (const b of graph?.boxes || []) {
+    const moved = overlay.moved_boxes?.[b.id];
+    posMap.set(b.id, {
+      x: moved?.pos_x ?? b.pos_x,
+      y: moved?.pos_y ?? b.pos_y,
+    });
+  }
+  for (const nb of overlay.added_boxes || []) {
+    posMap.set(nb.id, { x: nb.pos_x, y: nb.pos_y });
+  }
+  const curve = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+    const p1 = c.screen({ x: a.x + W, y: a.y + H / 2 });
+    const p2 = c.screen({ x: b.x, y: b.y + H / 2 });
+    const dx = Math.max(40 * c.z, Math.abs(p2.x - p1.x) * 0.45);
+    return `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`;
+  };
+  const removedEdges = (overlay.removed_edges || [])
+    .map((id: string) => graph?.edges?.find((e: any) => e.id === id))
+    .filter(Boolean);
+
+  return (
+    <div className="proposal-overlay" aria-label="Proposed change preview">
+      <svg className="proposal-wires" width="100%" height="100%">
+        <defs>
+          <marker
+            id="prop-arrow"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#eb5629" />
+          </marker>
+        </defs>
+        {removedEdges.map((e: any) => {
+          const src = graph.boxes.find((b: any) => b.id === e.source_box_id);
+          const dst = graph.boxes.find((b: any) => b.id === e.dest_box_id);
+          if (!src || !dst) return null;
+          return (
+            <path
+              key={"rm-" + e.id}
+              d={curve({ x: src.pos_x, y: src.pos_y }, { x: dst.pos_x, y: dst.pos_y })}
+              className="proposal-wire removed"
+            />
+          );
+        })}
+        {(overlay.added_edges || []).map((e: any) => {
+          const src = posMap.get(e.source_box_id);
+          const dst = posMap.get(e.dest_box_id);
+          if (!src || !dst) return null;
+          return (
+            <path
+              key={"add-" + e.id}
+              d={curve(src, dst)}
+              className="proposal-wire added"
+              markerEnd="url(#prop-arrow)"
+            />
+          );
+        })}
+      </svg>
+      {(overlay.added_boxes || []).map((nb: any) => {
+        const p = c.screen({ x: nb.pos_x, y: nb.pos_y });
+        return (
+          <div
+            key={nb.id}
+            className="proposal-node"
+            style={{
+              transform: `translate3d(${p.x}px, ${p.y}px, 0) scale(${c.z})`,
+            }}
+          >
+            <div className="proposal-badge">Proposed</div>
+            <strong>{nb.name}</strong>
+            {nb.example && <div className="proposal-example">{nb.example}</div>}
+            <div className="proposal-file">{nb.output_filename}</div>
+          </div>
+        );
+      })}
+    </div>
   );
 }

@@ -380,6 +380,19 @@ export class SpatialEngine {
     this.replace({ ...g, box_slots: {}, edge_slots: {} });
     this.dirty();
   }
+  syncLive(g: any) {
+    this.controller.cancel();
+    this.readings.clear();
+    this.replace({
+      ...g,
+      box_slots: g.box_slots ?? this.graph.box_slots,
+      edge_slots: g.edge_slots ?? this.graph.edge_slots,
+    });
+    if (g.project?.graph_rev != null) {
+      this.channel.revision = g.project.graph_rev;
+    }
+    this.dirty();
+  }
   run(id: string) {
     if (this.locked) return this.select(id);
 

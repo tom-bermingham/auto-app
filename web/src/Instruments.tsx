@@ -263,8 +263,35 @@ function Face({
         (x: any) => String(x?.[display.row_key]) === String(display.row_id),
       )
     : values[0];
-  const v = display ? row?.[display.field] : undefined,
-    unit = display?.unit || display?.field;
+  let v = display ? row?.[display.field] : undefined;
+  let unit = display?.unit || display?.field;
+  // Preserve the old published file's unit until a new publication replaces it.
+  if (display && v === undefined && row && typeof row === "object") {
+    const numericFields = Object.keys(row).filter(
+      (k) => typeof row[k] === "number",
+    );
+    if (numericFields.length === 1) {
+      v = row[numericFields[0]];
+      unit = numericFields[0];
+    }
+  }
+  const formattedV =
+    typeof v === "number"
+      ? Number.isInteger(v)
+        ? String(v)
+        : v.toFixed(2)
+      : undefined;
+  const dialMax =
+    display?.max ||
+    (typeof v === "number" && v > 2 ? Math.ceil(v / 2) * 2 + 2 : 2);
+  const ruleHint = (() => {
+    const expr = String(cfg.expression || "");
+    if (expr.includes(".cm") && display?.field) return "cm → " + (display.unit || display.field);
+    if (expr.includes(".m") && display?.field && display.field !== "m")
+      return "m → " + (display.unit || display.field);
+    if (display?.field) return "→ " + (display.unit || display.field);
+    return "";
+  })();
   const configured = cfg.calendar?.time?.slice(0, 5);
   const seconds =
     cfg.interval_seconds || Math.round((cfg.interval_ms || 60000) / 1000);
@@ -352,7 +379,7 @@ function Face({
             caption={configured || "sec"}
           />
         ) : pub && display ? (
-          <Dial value={v} unit={unit} max={2} />
+          <Dial value={v} unit={unit} max={dialMax} />
         ) : files ? (
           <div className="paper">
             <FileText size={18} />
@@ -378,7 +405,7 @@ function Face({
             >
               {typeof v === "number" ? (
                 <>
-                  {v} <small>{unit}</small>
+                  {formattedV} <small>{unit}</small>
                 </>
               ) : v === "offline" ? (
                 "Offline"
@@ -389,9 +416,9 @@ function Face({
               ) : st === 5 ? (
                 "No reading"
               ) : sample ? (
-                "Mill Bridge"
+                display.label || "Sample"
               ) : (
-                "cm → m"
+                ruleHint || "Transform"
               )}
             </div>
           ) : null}

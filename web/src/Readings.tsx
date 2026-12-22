@@ -71,10 +71,23 @@ function Reading({ engine, pid, at, box, gen, file, display }: any) {
               " · " +
               data.file;
             if (display?.field) {
-              const value = rows[0]?.[display.field];
-              if (typeof value === "number")
-                text = value + " " + (display.unit ?? display.field);
-              else if (typeof value === "string")
+              let value = rows[0]?.[display.field];
+              let unit = display.unit ?? display.field;
+              if (value === undefined && rows[0] && typeof rows[0] === "object") {
+                const numericFields = Object.keys(rows[0]).filter(
+                  (k) => typeof rows[0][k] === "number",
+                );
+                if (numericFields.length === 1) {
+                  value = rows[0][numericFields[0]];
+                  unit = numericFields[0];
+                }
+              }
+              if (typeof value === "number") {
+                const formatted = Number.isInteger(value)
+                  ? String(value)
+                  : value.toFixed(2);
+                text = formatted + " " + unit;
+              } else if (typeof value === "string")
                 text = "“" + value.slice(0, 64) + "”";
               else return;
             } else if (data.total === rows.length) {

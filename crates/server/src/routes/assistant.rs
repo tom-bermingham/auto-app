@@ -52,6 +52,10 @@ pub fn router() -> Router<AppState> {
             "/projects/:project/ai-policy",
             get(provider::get_policy).put(provider::configure),
         )
+        .route(
+            "/projects/:project/ai-consent",
+            get(get_consent).delete(revoke_consent),
+        )
         .route("/projects/:project/usage", get(provider::usage))
         .route(
             "/projects/:project/preferences/model",
@@ -94,6 +98,10 @@ pub fn init(c: &Connection) -> CoreResult<()> {
    turn TEXT PRIMARY KEY,pid TEXT NOT NULL, actor TEXT NOT NULL,created INTEGER NOT NULL,
    route TEXT NOT NULL, receipt TEXT NOT NULL,reserved INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS assistant_daily ON assistant_usage(pid,created);
+ CREATE TABLE IF NOT EXISTS assistant_consents(
+   pid TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+   actor TEXT NOT NULL, route TEXT NOT NULL, categories TEXT NOT NULL,
+   created INTEGER NOT NULL, PRIMARY KEY(pid,actor,route));
  UPDATE assistant_turns SET status='interrupted' WHERE status='running';
  UPDATE assistant_usage SET receipt=json_set(receipt,'$.outcome','outcome_uncertain')
    WHERE json_extract(receipt,'$.outcome')='dispatched';
@@ -292,6 +300,54 @@ async fn dismiss(u: AuthUser, State(s): State<AppState>, Path((p, id)): Key) -> 
     ))
 }
 
+fn scope_categories(scope: &Value) -> Vec<&'static str> {
+    let mut cats = Vec::new();
+    if scope.get("project").is_some() || scope.get("tools").is_some() || scope.get("connections").is_some() {
+        cats.push("project_structure");
+    }
+    if scope.get("purpose").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        cats.push("brief");
+    }
+    if scope.get("tools").and_then(Value::as_array).is_some_and(|arr| arr.iter().any(|t| t.get("file_schema").is_some())) {
+        cats.push("file_schemas");
+    }
+    if scope.get("sheet").is_some() {
+        cats.push("sample_rows");
+    }
+    if scope.get("excerpt").is_some() {
+        cats.push("excerpt");
+    }
+    if scope.get("message").is_some() {
+        cats.push("question");
+    }
+    cats
+}
+
+async fn get_consent(u: AuthUser, State(s): State<AppState>, Path(p): Path<String>) -> Out {
+    let pid = project(&s, &u, &p)?;
+    let list = s.db.read(|c| {
+        rows(
+            c,
+            "SELECT json_object('route',route,'categories',json(categories),'created_at',created) FROM assistant_consents WHERE pid=?1 AND actor=?2",
+            params![pid, u.user_id],
+        )
+    })?;
+    Ok(Json(json!({"consents": list})))
+}
+
+async fn revoke_consent(u: AuthUser, State(s): State<AppState>, Path(p): Path<String>) -> Out {
+    let pid = project(&s, &u, &p)?;
+    s.db.write(move |c| {
+        c.execute(
+            "DELETE FROM assistant_consents WHERE pid=?1 AND actor=?2",
+            params![pid, u.user_id],
+        )?;
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
 async fn apply(
     u: AuthUser,
     State(s): State<AppState>,
@@ -301,44 +357,83 @@ async fn apply(
     u.require_scope("projects:write")?;
     let pid = project(&s, &u, &p)?;
     let apps = s.apps.clone();
+    let in_place = req["mode"].as_str() == Some("apply");
+    let pid_copy = pid.clone();
     let result =
         s.db.write(move |c| {
-            let v = proposal(c, &pid, &u.user_id, &id)?;
+            let v = proposal(c, &pid_copy, &u.user_id, &id)?;
+            if v["status"] == "applied" {
+                return Err(CoreError::Conflict("Proposal already applied".into()));
+            }
             require_ready(&v)?;
             let branch = txt(&v, "branch");
             let base = txt(&v, "expected_head");
             if req["expected_head"] != base
                 || req["digest"] != v["digest"]
-                || history::graph(c, &pid, Some(branch))?["head"] != base
+                || history::graph(c, &pid_copy, Some(branch))?["head"] != base
             {
                 return Err(stale());
             }
-            compose::check_source(c, &pid, &v["source"])?;
-            let target = txt(&v, "target_branch");
-            if branch == "main" {
-                history::branch(c, &pid, target, Some(branch), &u.user_id)?;
+            compose::check_source(c, &pid_copy, &v["source"])?;
+            let target = if in_place {
+                branch
+            } else {
+                txt(&v, "target_branch")
+            };
+            if !in_place && branch == "main" {
+                history::branch(c, &pid_copy, target, Some(branch), &u.user_id)?;
             }
-            let mut outcome = history::edit(c, &pid, target, base, &v["patch"], &u.user_id, &apps)?;
-            c.execute(
+            let mut outcome = history::edit(c, &pid_copy, target, base, &v["patch"], &u.user_id, &apps)?;
+            let updated = c.execute(
                 "UPDATE assistant_proposals SET status='applied' WHERE id=? AND status='ready'",
                 [&id],
             )?;
-            c.execute(
-                "UPDATE assistant_threads SET branch=? WHERE id=? AND pid=? AND branch=?",
-                params![target, v["thread"].as_str(), pid, branch],
-            )?;
+            if updated != 1 {
+                return Err(CoreError::Conflict("Proposal already applied".into()));
+            }
+            if !in_place {
+                c.execute(
+                    "UPDATE assistant_threads SET branch=? WHERE id=? AND pid=? AND branch=?",
+                    params![target, v["thread"].as_str(), pid_copy, branch],
+                )?;
+            }
             outcome["ok"] = json!(true);
             outcome["branch"] = json!(target);
+            outcome["applied_in_place"] = json!(in_place);
+            outcome["previous_head"] = json!(base);
+            if !v["run_box"].is_null() {
+                outcome["run_box"] = v["run_box"].clone();
+            }
+            if in_place {
+                let notice = if let (Some(bname), Some(disp)) = (
+                    v["preview"]["old_publication"]["box"].as_str(),
+                    v["preview"]["old_publication"]["display"].as_str(),
+                ) {
+                    format!("Change saved. {bname} still shows {disp}.")
+                } else {
+                    "Change saved.".into()
+                };
+                outcome["notice"] = json!(notice);
+            }
             Ok(outcome)
         })
         .await;
     match result {
-        Err(CoreError::Conflict(_)) => Err(ApiError::new(
+        Err(CoreError::Conflict(msg)) => Err(ApiError::new(
             StatusCode::CONFLICT,
-            "proposal_stale",
-            "The base or evidence changed. Keep the draft and refresh the comparison.",
+            if msg == "proposal_stale" {
+                "proposal_stale"
+            } else {
+                "conflict"
+            },
+            if msg == "proposal_stale" {
+                "The base or evidence changed. Refresh the preview before applying."
+            } else {
+                &msg
+            },
         )),
-        v => Ok(Json(v?)),
+        Ok(outcome) => Ok(Json(outcome)),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -391,6 +486,7 @@ async fn ask(
     let model = txt(&route.profile, "key").to_owned();
     let manual = req["kind"] == "human";
     if route.remote && !manual {
+        let categories = scope_categories(&route.scope);
         let token = sha256_hex(
             json!([
                 pid,
@@ -405,10 +501,51 @@ async fn ask(
             .to_string()
             .as_bytes(),
         );
-        if req["confirm_egress"] != true || req["egress_digest"] != token {
-            return Ok(Json(
-                json!({"status":"confirmation_required","route":route.profile,"scope":route.scope,"egress_digest":token,"response":{"kind":"open_action","text":"Review the destination and message, then confirm sending these fields for this turn."}}),
-            ));
+        let route_key = txt(&route.profile, "key").to_owned();
+        let consented = s.db.read(|c| {
+            let row: Option<String> = c
+                .query_row(
+                    "SELECT categories FROM assistant_consents WHERE pid=?1 AND actor=?2 AND route=?3",
+                    params![pid, actor, route_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = row {
+                let approved: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                Ok(categories.iter().all(|cat| approved.iter().any(|a| a == cat)))
+            } else {
+                Ok(false)
+            }
+        })?;
+        let confirmed_once = req["confirm_egress"] == true && req["egress_digest"] == token;
+        if !consented && !confirmed_once {
+            return Ok(Json(json!({
+                "status": "confirmation_required",
+                "route": route.profile,
+                "scope": route.scope,
+                "categories": categories,
+                "egress_digest": token,
+                "response": {
+                    "kind": "open_action",
+                    "text": "Review the destination and data categories before sending."
+                }
+            })));
+        }
+        if confirmed_once && req["allow_for_project"] == true {
+            let (p_c, a_c, r_c, cats_json) = (
+                pid.clone(),
+                actor.clone(),
+                route_key,
+                json!(categories).to_string(),
+            );
+            s.db.write(move |c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO assistant_consents(pid,actor,route,categories,created) VALUES(?1,?2,?3,?4,?5)",
+                    params![p_c, a_c, r_c, cats_json, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await?;
         }
     }
     let start = now_ms();
@@ -516,7 +653,7 @@ async fn ask(
  let branch=txt(&g,"branch");
  let target=if branch=="main"{format!("draft-{}",key[16..].to_lowercase())}else{branch.to_owned()};
  let expires=now_ms()+86_400_000;
- let mut prop=json!({"id":key,"actor":actor,"thread":tid,"turn":id,"title":response["title"],"expected_head":g["head"],"branch":branch,"target_branch":target,"at":g["cursor"],"source":response["source"],"patch":patch,"expires_at":expires,"required_scope":"projects:write"});
+ let mut prop=json!({"id":key,"actor":actor,"thread":tid,"turn":id,"title":response["title"],"expected_head":g["head"],"branch":branch,"target_branch":target,"at":g["cursor"],"source":response["source"],"patch":patch,"preview":response["preview"],"overlay":response["overlay"],"run_box":response["run_box"],"expires_at":expires,"required_scope":"projects:write"});
  prop["digest"]=json!(sha256_hex(prop.to_string().as_bytes()));
  c.execute("INSERT INTO assistant_proposals VALUES(?,?,?,'ready',?)",params![key,id,prop.to_string(),expires])?;
  }
@@ -708,6 +845,734 @@ mod tests {
             .unwrap(),
             0
         );
+        db.shutdown();
+    }
+
+    async fn wait_run(engine: &std::sync::Arc<auto_core::engine::Engine>, db: &auto_core::db::Database, box_id: &str) -> String {
+        let accepted = engine
+            .run_box(auto_core::engine::RunRequest {
+                box_id: box_id.into(),
+                actor_user_id: Some("test".into()),
+                idempotency_key: None,
+                expected_config_rev: None,
+                cause: auto_core::model::TriggerCause::Manual,
+                form_payload: None,
+            })
+            .await
+            .unwrap();
+        let eid = accepted.execution_id;
+        for _ in 0..100 {
+            let st: String = db
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT state FROM executions WHERE id=?",
+                        [&eid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            if matches!(st.as_str(), "succeeded" | "failed" | "cancelled") {
+                return st;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("execution {eid} timed out");
+    }
+
+    async fn wait_settled(db: &auto_core::db::Database, pid: &str) {
+        for _ in 0..120 {
+            let active: i64 = db
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM executions WHERE project_id=? AND state IN ('queued','running','waiting_input')",
+                        [pid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            if active == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                let again: i64 = db
+                    .read(|c| {
+                        Ok(c.query_row(
+                            "SELECT COUNT(*) FROM executions WHERE project_id=? AND state IN ('queued','running','waiting_input')",
+                            [pid],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                if again == 0 {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("project executions did not settle");
+    }
+
+    fn slot_bytes(db: &auto_core::db::Database, fs: &auto_core::fs_store::FileStore, pid: &str, slot: &str) -> Vec<u8> {
+        let rel: String = db
+            .read(|c| {
+                let slots_json: String = c.query_row(
+                    "SELECT slots_json FROM capabilities WHERE project_id=? AND kind LIKE 'publish_%' AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1",
+                    [pid],
+                    |r| r.get(0),
+                )?;
+                let slots: Value = serde_json::from_str(&slots_json)?;
+                let fid = slots[slot]["file_id"].as_str().unwrap().to_owned();
+                Ok(queries::get_file_record(c, &fid)?.unwrap().rel_path)
+            })
+            .unwrap();
+        std::fs::read(fs.resolve_rel(&rel)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn river_levels_insert_transform_journey_and_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = auto_core::CoreConfig {
+            data_dir: tmp.path().to_path_buf(),
+            http_allowlist: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let db = crate::open_db(&cfg).unwrap();
+        let fs = crate::open_fs(&cfg).unwrap();
+        let store = fs.clone();
+        let p = db
+            .write(move |c| super::super::samples::create(c, &store, "River levels", "river-levels"))
+            .await
+            .unwrap();
+        let vault = crate::open_vault(&cfg).unwrap();
+        let apps = auto_apps::build_app_registry();
+        let engine = auto_core::engine::Engine::new(
+            cfg.clone(),
+            db.clone(),
+            fs.clone(),
+            vault.clone(),
+            apps.clone(),
+        );
+        let s = State(AppState {
+            config: cfg,
+            db: db.clone(),
+            fs_store: fs.clone(),
+            vault,
+            apps,
+            engine: engine.clone(),
+            ws_hub: crate::ws::WsHub::new(),
+            no_auth_local: false,
+            headless: true,
+            loopback: true,
+            started_at: std::time::Instant::now(),
+        });
+
+        // 1. Load Stations and first Gauge reading -> verify 0.92 m publication.
+        let boxes = db.read(|c| queries::list_boxes(c, &p.id)).unwrap();
+        let stations_id = boxes.iter().find(|b| b.name == "Stations").unwrap().id.clone();
+        let gauge_id = boxes.iter().find(|b| b.name == "Gauge readings").unwrap().id.clone();
+        assert_eq!(wait_run(&engine, &db, &stations_id).await, "succeeded");
+        wait_settled(&db, &p.id).await;
+        assert_eq!(wait_run(&engine, &db, &gauge_id).await, "succeeded");
+        wait_settled(&db, &p.id).await;
+
+        let initial_pub = slot_bytes(&db, &fs, &p.id, "river.json");
+        let initial_json: Value = serde_json::from_slice(&initial_pub).unwrap();
+        assert_eq!(initial_json[1]["name"], "Mill Bridge");
+        assert_eq!(initial_json[1]["m"], 0.92);
+
+        // 2. Stub external provider boundary and inspect context sent to stub.
+        let captured = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let cap_clone = captured.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(v): Json<Value>| {
+                let cap = cap_clone.clone();
+                async move {
+                    let user_msg: Value =
+                        serde_json::from_str(v["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    cap.lock().push(user_msg.clone());
+                    let handle = user_msg["connections"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|c| c["from"] == "Convert" && c["to"] == "River feed")
+                        .unwrap()["handle"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let reply = json!({
+                        "kind": "insert_transform",
+                        "text": "Insert Convert to feet between Convert and River feed.",
+                        "connection": handle,
+                        "name": "Convert to feet",
+                        "expression": "[.[] | {name, ft: (if .m == null then null else (.m / 0.3048) end)}]",
+                        "display_field": "ft",
+                        "display_unit": "ft"
+                    });
+                    Json(json!({
+                        "model": "stub-model",
+                        "choices": [{"finish_reason": "stop", "message": {"content": reply.to_string()}}],
+                        "usage": {"prompt_tokens": 200, "completion_tokens": 80}
+                    }))
+                }
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let owner = user("test");
+        let policy = json!({"routes":["custom"],"endpoint":format!("http://{addr}/v1"),"custom_model":"stub-model","daily_requests":10});
+        let _ = provider::configure(owner.clone(), s.clone(), Path(p.id.clone()), Json(policy))
+            .await
+            .unwrap();
+        let thread = create_thread(owner.clone(), s.clone(), Path(p.id.clone()), Json(json!({})))
+            .await
+            .unwrap()
+            .0;
+        let key = Path((p.id.clone(), txt(&thread, "id").to_owned()));
+        let prompt = "can you add a step after the conversion to metres, to convert it to ft before publishing";
+
+        // First call requests consent with bounded categories.
+        let gate = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({"model":"custom","message":prompt})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(gate["status"], "confirmation_required");
+        assert!(gate["categories"].as_array().unwrap().iter().any(|c| c == "project_structure"));
+
+        // Confirm with allow_for_project -> stub receives context with handles and file_schema.
+        let turn_res = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({
+                "model": "custom",
+                "message": prompt,
+                "confirm_egress": true,
+                "egress_digest": gate["egress_digest"],
+                "allow_for_project": true
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(turn_res["status"], "completed", "{turn_res}");
+
+        let sent = captured.lock().last().unwrap().clone();
+        assert!(sent["connections"].as_array().unwrap().iter().any(|c| {
+            c["from"] == "Convert" && c["to"] == "River feed" && c["alias"] == "result" && c["filename_filter"] == "levels.json"
+        }));
+        let convert_tool = sent["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Convert").unwrap();
+        assert!(convert_tool["file_schema"].as_array().unwrap()[0]["fields"]["m"] == "number");
+
+        let prop = turn_res["response"]["proposal"].clone();
+        assert_eq!(prop["status"], "ready");
+        assert_eq!(prop["preview"]["verified"], true);
+        assert_eq!(prop["preview"]["example"], "Mill Bridge · 0.92 m → 3.02 ft");
+        assert!(prop["preview"]["affected_files"].as_array().unwrap().iter().any(|f| f == "river.json"));
+        assert!(!prop["preview"]["breaking_changes"].as_array().unwrap().is_empty());
+
+        // Viewer cannot apply.
+        let viewer = AuthUser {
+            username: "viewer".into(),
+            user_id: "viewer".into(),
+            role: "viewer".into(),
+            projects: None,
+            via_api_token: false,
+            csrf_token: None,
+            scopes: vec!["projects:read".into()],
+        };
+        assert!(apply(
+            viewer,
+            s.clone(),
+            Path((p.id.clone(), txt(&prop, "id").to_owned())),
+            Json(json!({"expected_head": prop["expected_head"], "digest": prop["digest"], "mode": "apply"})),
+        )
+        .await
+        .is_err());
+
+        // 3. Apply in place on main -> stays on main, preserves old publication, duplicate click rejected.
+        let applied = apply(
+            owner.clone(),
+            s.clone(),
+            Path((p.id.clone(), txt(&prop, "id").to_owned())),
+            Json(json!({"expected_head": prop["expected_head"], "digest": prop["digest"], "mode": "apply"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(applied["branch"], "main");
+        assert_eq!(applied["applied_in_place"], true);
+        assert_eq!(applied["notice"], "Change saved. River feed still shows 0.92 m.");
+        assert_eq!(slot_bytes(&db, &fs, &p.id, "river.json"), initial_pub);
+
+        // Duplicate apply click cannot add a second tool.
+        assert!(apply(
+            owner.clone(),
+            s.clone(),
+            Path((p.id.clone(), txt(&prop, "id").to_owned())),
+            Json(json!({"expected_head": prop["expected_head"], "digest": prop["digest"], "mode": "apply"})),
+        )
+        .await
+        .is_err());
+
+        // Verify graph structure: Convert -> Convert to feet -> River feed, no bypass, local placement.
+        let boxes_after = db.read(|c| queries::list_boxes(c, &p.id)).unwrap();
+        let edges_after = db.read(|c| queries::list_edges(c, &p.id)).unwrap();
+        let convert_b = boxes_after.iter().find(|b| b.name == "Convert").unwrap();
+        let feet_b = boxes_after.iter().find(|b| b.name == "Convert to feet").unwrap();
+        let feed_b = boxes_after.iter().find(|b| b.name == "River feed").unwrap();
+        assert!(convert_b.pos_x < feet_b.pos_x && feet_b.pos_x < feed_b.pos_x);
+        assert!(!edges_after.iter().any(|e| e.source_box_id == convert_b.id && e.dest_box_id == feed_b.id));
+        assert!(edges_after.iter().any(|e| e.source_box_id == convert_b.id && e.dest_box_id == feet_b.id));
+        assert!(edges_after.iter().any(|e| e.source_box_id == feet_b.id && e.dest_box_id == feed_b.id && e.alias == "result"));
+
+        // 4. Deliberately run Convert to feet -> River feed publishes 3.02 ft (full precision in file).
+        assert_eq!(wait_run(&engine, &db, &feet_b.id).await, "succeeded");
+        wait_settled(&db, &p.id).await;
+        let ft_pub = slot_bytes(&db, &fs, &p.id, "river.json");
+        let ft_json: Value = serde_json::from_slice(&ft_pub).unwrap();
+        assert_eq!(ft_json.as_array().unwrap().len(), 2);
+        assert_eq!(ft_json[0]["name"], "North Weir");
+        assert_eq!(ft_json[1]["name"], "Mill Bridge");
+        assert!(ft_json[1].get("m").is_none());
+        let mb_ft = ft_json[1]["ft"].as_f64().unwrap();
+        assert!((mb_ft - (0.92 / 0.3048)).abs() < 1e-9);
+        assert_eq!(format!("{mb_ft:.2}"), "3.02");
+
+        // 5. Next "offline" fixture fails Convert and preserves river.json byte-for-byte.
+        assert_eq!(wait_run(&engine, &db, &gauge_id).await, "succeeded");
+        wait_settled(&db, &p.id).await;
+        assert_eq!(slot_bytes(&db, &fs, &p.id, "river.json"), ft_pub);
+
+        // 6. Third reading (96 cm) updates river.json to 3.15 ft.
+        assert_eq!(wait_run(&engine, &db, &gauge_id).await, "succeeded");
+        wait_settled(&db, &p.id).await;
+        let third_json: Value = serde_json::from_slice(&slot_bytes(&db, &fs, &p.id, "river.json")).unwrap();
+        let mb_third = third_json[1]["ft"].as_f64().unwrap();
+        assert!((mb_third - (0.96 / 0.3048)).abs() < 1e-9);
+        assert_eq!(format!("{mb_third:.2}"), "3.15");
+
+        // 7. "What changed?" gives a grounded answer.
+        let wc = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({"model":"offline","message":"What changed?"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(wc["response"]["kind"], "answer");
+        assert!(!txt(&wc["response"], "text").is_empty());
+
+        // 8. Revoke project consent -> next remote request prompts again.
+        let _ = revoke_consent(owner.clone(), s.clone(), Path(p.id.clone()))
+            .await
+            .unwrap();
+        let gate2 = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({"model":"custom","message":"check again"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(gate2["status"], "confirmation_required");
+
+        mock.abort();
+        db.shutdown();
+    }
+
+    #[tokio::test]
+    async fn insert_transform_rejects_review_bypass_matching_and_bad_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = auto_core::CoreConfig {
+            data_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let db = crate::open_db(&cfg).unwrap();
+        let fs = crate::open_fs(&cfg).unwrap();
+        let vault = crate::open_vault(&cfg).unwrap();
+        let apps = auto_apps::build_app_registry();
+        let engine = auto_core::engine::Engine::new(
+            cfg.clone(),
+            db.clone(),
+            fs.clone(),
+            vault.clone(),
+            apps.clone(),
+        );
+        let s = AppState {
+            config: cfg,
+            db: db.clone(),
+            fs_store: fs.clone(),
+            vault,
+            apps,
+            engine,
+            ws_hub: crate::ws::WsHub::new(),
+            no_auth_local: false,
+            headless: true,
+            loopback: true,
+            started_at: std::time::Instant::now(),
+        };
+
+        // 1. Review bypass rejected on lease-offers (Review -> Publish approved file).
+        let store = fs.clone();
+        let lease_p = db
+            .write(move |c| super::super::samples::create(c, &store, "Lease test", "lease-offers"))
+            .await
+            .unwrap();
+        let g = db.read(|c| auto_core::moment::graph(c, &lease_p.id, None, None)).unwrap();
+        let review_id = g["boxes"].as_array().unwrap().iter().find(|b| b["name"] == "Review").unwrap()["id"].as_str().unwrap();
+        let review_handle = provider::connection_handles(&g)
+            .into_iter()
+            .find(|(_, e)| e["source_box_id"] == review_id)
+            .unwrap()
+            .0;
+        let bypass_err = compose::answer(
+            &s,
+            &lease_p.id,
+            "test",
+            &g,
+            &json!({"message":"insert after review"}),
+            &Value::Null,
+            &json!({"kind":"insert_transform","text":"after review","connection":review_handle,"name":"Sneaky","expression":"."}),
+            false,
+        );
+        assert!(bypass_err.is_err(), "inserting after review must be rejected");
+
+        // 2. Keyed matching semantics rejected on inventory-check.
+        let store2 = fs.clone();
+        let inv_p = db
+            .write(move |c| super::super::samples::create(c, &store2, "Inventory test", "inventory-check"))
+            .await
+            .unwrap();
+        let gi = db.read(|c| auto_core::moment::graph(c, &inv_p.id, None, None)).unwrap();
+        let disc_id = gi["boxes"].as_array().unwrap().iter().find(|b| b["name"] == "Discrepancies").unwrap()["id"].as_str().unwrap();
+        let match_handle = provider::connection_handles(&gi)
+            .into_iter()
+            .find(|(_, e)| e["dest_box_id"] == disc_id)
+            .unwrap()
+            .0;
+        let match_err = compose::answer(
+            &s,
+            &inv_p.id,
+            "test",
+            &gi,
+            &json!({"message":"insert on matching"}),
+            &Value::Null,
+            &json!({"kind":"insert_transform","text":"on matching","connection":match_handle,"name":"Bad","expression":"."}),
+            false,
+        );
+        assert!(match_err.is_err(), "matching semantics must be rejected");
+
+        // 3. Generic renamed project with different file works cleanly.
+        let custom_p = db
+            .write(|c| {
+                let p = queries::create_project(c, "Depot Pricing", "depot-pricing", None)?;
+                let (src, _) = queries::create_box(
+                    c,
+                    &p.id,
+                    "Prices",
+                    "asset_table",
+                    1,
+                    &json!({"rows":[]}),
+                    0.,
+                    0.,
+                    auto_core::model::FanInPolicy::Fifo,
+                )?;
+                let (dst, _) = queries::create_box(
+                    c,
+                    &p.id,
+                    "Storefront",
+                    "publish_files",
+                    1,
+                    &json!({"mode":"stable","slots":[{"slot_name":"catalog.json","source_filter":"prices.json"}],"require_review":false,"display":{"row_key":"sku","row_id":"A1","field":"usd","label":"Item A1"}}),
+                    320.,
+                    0.,
+                    auto_core::model::FanInPolicy::Fifo,
+                )?;
+                queries::create_edge(
+                    c,
+                    &p.id,
+                    &src.id,
+                    "out",
+                    &dst.id,
+                    "in",
+                    auto_core::model::EdgeKind::Data,
+                    Some("result"),
+                    Some("prices.json"),
+                    None,
+                )?;
+                Ok(p)
+            })
+            .await
+            .unwrap();
+        let gc = db.read(|c| auto_core::moment::graph(c, &custom_p.id, None, None)).unwrap();
+        let h = provider::connection_handles(&gc)[0].0.clone();
+        let generic = compose::answer(
+            &s,
+            &custom_p.id,
+            "test",
+            &gc,
+            &json!({"message":"convert usd to eur"}),
+            &Value::Null,
+            &json!({"kind":"insert_transform","text":"Convert USD to EUR","connection":h,"name":"To EUR","expression":"[.[] | {sku, eur: (.usd * 0.92)}]","display_field":"eur","display_unit":"EUR"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(generic["kind"], "propose");
+        assert_eq!(generic["preview"]["missing_evidence"], true);
+        assert!(generic["patch"]["edges"].as_object().unwrap().len() == 3);
+
+        db.shutdown();
+    }
+
+    #[tokio::test]
+    async fn discard_concurrent_edit_draft_and_history_inspection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = auto_core::CoreConfig {
+            data_dir: tmp.path().to_path_buf(),
+            http_allowlist: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let db = crate::open_db(&cfg).unwrap();
+        let fs = crate::open_fs(&cfg).unwrap();
+        let store = fs.clone();
+        let p = db
+            .write(move |c| super::super::samples::create(c, &store, "River levels", "river-levels"))
+            .await
+            .unwrap();
+        let vault = crate::open_vault(&cfg).unwrap();
+        let apps = auto_apps::build_app_registry();
+        let engine = auto_core::engine::Engine::new(
+            cfg.clone(),
+            db.clone(),
+            fs.clone(),
+            vault.clone(),
+            apps.clone(),
+        );
+        let s = State(AppState {
+            config: cfg,
+            db: db.clone(),
+            fs_store: fs.clone(),
+            vault,
+            apps: apps.clone(),
+            engine,
+            ws_hub: crate::ws::WsHub::new(),
+            no_auth_local: false,
+            headless: true,
+            loopback: true,
+            started_at: std::time::Instant::now(),
+        });
+
+        let before_g = db.read(|c| auto_core::moment::graph(c, &p.id, None, None)).unwrap();
+        let before_head = before_g["at"].as_str().unwrap().to_string();
+        let before_boxes = db.read(|c| queries::list_boxes(c, &p.id)).unwrap().len();
+
+        let owner = user("test");
+        let thread = create_thread(owner.clone(), s.clone(), Path(p.id.clone()), Json(json!({})))
+            .await
+            .unwrap()
+            .0;
+        let tid = txt(&thread, "id").to_string();
+        let key = Path((p.id.clone(), tid.clone()));
+
+        // Ordinary question changes no project content.
+        let q = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({"model":"offline","message":"How does this project work?"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(q["response"]["kind"], "answer");
+        assert_eq!(db.read(|c| queries::list_boxes(c, &p.id)).unwrap().len(), before_boxes);
+
+        // Stub model returning insert_transform for Convert -> River feed.
+        let convert_id = before_g["boxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "Convert")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let feed_id = before_g["boxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "River feed")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let handle = provider::connection_handles(&before_g)
+            .into_iter()
+            .find(|(_, v)| v["source_box_id"] == convert_id && v["dest_box_id"] == feed_id)
+            .unwrap()
+            .0;
+        let reply = json!({
+            "kind": "insert_transform",
+            "text": "Insert feet step.",
+            "connection": handle,
+            "name": "Convert to feet",
+            "expression": "[.[] | {id, name, ft: (.m / 0.3048)}]",
+            "display_field": "ft",
+            "display_unit": "ft"
+        })
+        .to_string();
+        let routes = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let r = reply.clone();
+                async move {
+                    Json(json!({
+                        "model": "stub-model",
+                        "choices": [{"finish_reason": "stop", "message": {"content": r}}]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let _ = axum::serve(listener, routes).await;
+        });
+        let policy = json!({"routes":["custom"],"endpoint":format!("http://{addr}/v1"),"custom_model":"stub-model","daily_requests":10});
+        let _ = provider::configure(owner.clone(), s.clone(), Path(p.id.clone()), Json(policy))
+            .await
+            .unwrap();
+
+        // Grant project consent once via confirmation flow.
+        let gate = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({"model":"custom","message":"add ft"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(gate["status"], "confirmation_required");
+
+        // 1. Discard leaves project untouched.
+        let a1 = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({
+                "model": "custom",
+                "message": "add ft",
+                "confirm_egress": true,
+                "egress_digest": gate["egress_digest"],
+                "allow_for_project": true
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(a1["status"], "completed", "{a1}");
+        let pid1 = txt(&a1["response"]["proposal"], "id").to_string();
+        assert!(!pid1.is_empty(), "{a1}");
+        let disc = dismiss(owner.clone(), s.clone(), Path((p.id.clone(), pid1)))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(disc["status"], "dismissed");
+        assert_eq!(db.read(|c| queries::list_boxes(c, &p.id)).unwrap().len(), before_boxes);
+
+        // 2. Existing draft workflow creates a draft branch without touching main.
+        let a2 = ask(
+            owner.clone(),
+            s.clone(),
+            Path(key.clone()),
+            Json(json!({"model":"custom","message":"add ft draft"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        let prop2 = a2["response"]["proposal"].clone();
+        let pid2 = txt(&prop2, "id").to_string();
+        let draft_res = apply(
+            owner.clone(),
+            s.clone(),
+            Path((p.id.clone(), pid2)),
+            Json(json!({
+                "mode": "draft",
+                "expected_head": prop2["expected_head"],
+                "digest": prop2["digest"]
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(draft_res["applied_in_place"], false);
+        assert!(draft_res["branch"].as_str().unwrap().starts_with("draft-"));
+        assert_eq!(db.read(|c| queries::list_boxes(c, &p.id)).unwrap().len(), before_boxes);
+
+        // 3. Concurrent edit on main causes reviewed-apply to return proposal_stale and preserve the concurrent edit.
+        let thread2 = create_thread(owner.clone(), s.clone(), Path(p.id.clone()), Json(json!({})))
+            .await
+            .unwrap()
+            .0;
+        let key2 = Path((p.id.clone(), txt(&thread2, "id").to_string()));
+        let a3 = ask(
+            owner.clone(),
+            s.clone(),
+            key2,
+            Json(json!({"model":"custom","message":"add ft main"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        let prop3 = a3["response"]["proposal"].clone();
+        let pid3 = txt(&prop3, "id").to_string();
+        let stations = db
+            .read(|c| queries::list_boxes(c, &p.id))
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == "Stations")
+            .unwrap();
+        let concurrent_patch = json!({"boxes": { stations.id.clone(): { "name": "Stations Renamed" } }});
+        let pid_clone = p.id.clone();
+        let expected_head3 = txt(&prop3, "expected_head").to_string();
+        let eh_clone = expected_head3.clone();
+        db.write(move |c| {
+            auto_core::history::edit(c, &pid_clone, "main", &eh_clone, &concurrent_patch, "test", &apps)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let stale_err = apply(
+            owner.clone(),
+            s.clone(),
+            Path((p.id.clone(), pid3)),
+            Json(json!({
+                "mode": "apply",
+                "expected_head": expected_head3,
+                "digest": prop3["digest"]
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale_err.code, "proposal_stale");
+        let after_boxes = db.read(|c| queries::list_boxes(c, &p.id)).unwrap();
+        assert!(after_boxes.iter().any(|b| b.name == "Stations Renamed"));
+        assert_eq!(after_boxes.len(), before_boxes);
+
+        // 4. Historical inspection at before_head still shows original "Stations" name.
+        let hist_g = db
+            .read(|c| auto_core::moment::graph(c, &p.id, Some(&before_head), None))
+            .unwrap();
+        assert!(hist_g["boxes"].as_array().unwrap().iter().any(|b| b["name"] == "Stations"));
+
+        mock.abort();
         db.shutdown();
     }
 }

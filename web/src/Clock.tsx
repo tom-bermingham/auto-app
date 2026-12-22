@@ -26,18 +26,139 @@ export function fitRecent(now: number, start: number, events: any[]) {
   while (span < need) span *= 2;
   return span;
 }
-const when = (n: number, span: number, zone?: string) =>
-  new Date(n).toLocaleString("en-GB", {
-    timeZone: zone || undefined,
-    ...(span >= day ? { day: "numeric", month: "short" as const } : {}),
-    ...(span <= day
+export function projectZone(graph?: any): string {
+  return graph?.zone || "UTC";
+}
+function zoneParts(ms: number, zone?: string) {
+  const tz = zone || "UTC";
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(ms));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || "00";
+  const h = get("hour") === "24" ? "00" : get("hour");
+  return {
+    year: get("year"),
+    month: get("month"),
+    day: get("day"),
+    hour: h,
+    minute: get("minute"),
+    second: get("second"),
+  };
+}
+export function zoneTag(ms: number, zone?: string): string {
+  const tz = zone || "UTC";
+  if (tz === "UTC" || tz === "Etc/UTC") return "UTC";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      timeZoneName: "short",
+    }).formatToParts(new Date(ms));
+    return parts.find((p) => p.type === "timeZoneName")?.value || tz;
+  } catch {
+    return tz;
+  }
+}
+export function sameCalendarDay(
+  ms: number,
+  zoneA?: string,
+  zoneB?: string,
+): boolean {
+  const a = zoneParts(ms, zoneA || "UTC");
+  const b = zoneParts(
+    ms,
+    zoneB || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+  );
+  return a.year === b.year && a.month === b.month && a.day === b.day;
+}
+export function formatProjectTime(
+  ms: number,
+  zone?: string,
+  opts?: {
+    span?: number;
+    includeDate?: boolean;
+    includeZone?: boolean;
+    seconds?: boolean;
+    browserZone?: string;
+  },
+): string {
+  const tz = zone || "UTC";
+  const span = opts?.span ?? 1;
+  const crossesDay = !sameCalendarDay(ms, tz, opts?.browserZone);
+  const showDate = opts?.includeDate || span >= day || crossesDay;
+  const showTime = span <= day || opts?.seconds;
+  const showSeconds = opts?.seconds ?? span < 3600000;
+  const text = new Date(ms).toLocaleString("en-GB", {
+    timeZone: tz,
+    ...(showDate ? { day: "numeric", month: "short" as const } : {}),
+    ...(showTime
       ? {
           hour: "2-digit",
           minute: "2-digit",
-          second: span < 3600000 ? "2-digit" : undefined,
+          second: showSeconds ? "2-digit" : undefined,
+          hour12: false,
         }
       : {}),
   });
+  return opts?.includeZone === false ? text : `${text} ${zoneTag(ms, tz)}`;
+}
+export function toZoneDateTimeInput(ms: number, zone?: string): string {
+  const p = zoneParts(ms, zone || "UTC");
+  const sub = String(((ms % 1000) + 1000) % 1000).padStart(3, "0");
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}.${sub}`;
+}
+export function fromZoneDateTimeInput(raw: string, zone?: string): number {
+  const m = raw
+    .trim()
+    .match(
+      /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/,
+    );
+  if (!m) return NaN;
+  const [, yy, mo, dd, hh, mi, ss = "00", ms = "0"] = m;
+  const sub = Number(ms.padEnd(3, "0"));
+  const tz = zone || "UTC";
+  const targetUtc = Date.UTC(
+    Number(yy),
+    Number(mo) - 1,
+    Number(dd),
+    Number(hh),
+    Number(mi),
+    Number(ss),
+    sub,
+  );
+  if (tz === "UTC" || tz === "Etc/UTC") return targetUtc;
+  // Iterative offset resolution for IANA zones (handles DST cleanly).
+  let guess = targetUtc;
+  for (let i = 0; i < 3; i++) {
+    const p = zoneParts(guess, tz);
+    const asUtc = Date.UTC(
+      Number(p.year),
+      Number(p.month) - 1,
+      Number(p.day),
+      Number(p.hour),
+      Number(p.minute),
+      Number(p.second),
+      sub,
+    );
+    const diff = targetUtc - asUtc;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return guess;
+}
+const when = (n: number, span: number, zone?: string) =>
+  formatProjectTime(n, zone, { span, includeZone: false });
+function eventLabel(e: any): string {
+  return (e.message || e.kind || "Project changed")
+    .replace(/[._]/g, " ")
+    .replace(/\bmain\b/g, "current version");
+}
 export function ClockBar({
   graph,
   timeline,
@@ -54,7 +175,9 @@ export function ClockBar({
     touches = useRef(new Map<number, number>());
   const [cursor, set] = useState<number | null>(null),
     [scale, zoom] = useState(0),
-    [date, calendar] = useState(false);
+    [date, calendar] = useState(false),
+    [dotInfo, setDotInfo] = useState<any>(null);
+  const zone = projectZone(graph);
   const key = ["clock", actor, graph.project.id, view].join("/");
   const events = timeline?.history || [],
     now = timeline?.now_ms || Date.now(),
@@ -202,12 +325,9 @@ export function ClockBar({
       inner.current = null;
     };
   }, [key]);
-  const status =
-    at && graph.branch !== "main" && at === graph.branch
-      ? "Draft"
-      : at
-        ? "Looking back"
-        : "";
+  const isDraft = !!at && graph.branch !== "main" && at === graph.branch;
+  const isPast = !!at && !isDraft;
+  const status = isDraft ? "Draft" : isPast ? "Looking back" : "";
   return (
     <section
       className={"clockbar" + (cursor != null ? " scrubbing" : "")}
@@ -218,8 +338,9 @@ export function ClockBar({
           className="picktime"
           onSubmit={(e) => {
             e.preventDefault();
-            const n = Date.parse(
+            const n = fromZoneDateTimeInput(
               String(new FormData(e.currentTarget).get("time")),
+              zone,
             );
             if (Number.isFinite(n)) {
               calendar(false);
@@ -228,27 +349,37 @@ export function ClockBar({
           }}
         >
           <label>
-            Local date and time
+            Project time ({zoneTag(t, zone)})
             <input
               name="time"
               type="datetime-local"
               step=".001"
-              defaultValue={new Date(
-                t - new Date(t).getTimezoneOffset() * 60000,
-              )
-                .toISOString()
-                .slice(0, 23)}
+              defaultValue={toZoneDateTimeInput(t, zone)}
               required
             />
           </label>
           <button>Go</button>
         </form>
       )}
+      {dotInfo && (
+        <div className="dot-tip" role="status">
+          <span>
+            {dotInfo.events.length === 1
+              ? eventLabel(dotInfo.events[0])
+              : `${dotInfo.events.length} changes · ${eventLabel(dotInfo.events[0])}`}
+          </span>
+          <small>
+            {formatProjectTime(dotInfo.events[0].recorded_at_ms, zone, {
+              seconds: true,
+            })}
+          </small>
+        </div>
+      )}
       <div className="clockmore">
         <button onClick={() => calendar(!date)} title="Go to a date">
           <CalendarDays size={14} />
         </button>
-        <span>{when(start, span, graph.zone)}</span>
+        <span>{when(start, span, zone)}</span>
         <button onClick={() => scaleTo(span * 2)} title="Show more time">
           <Minus size={13} />
         </button>
@@ -256,7 +387,7 @@ export function ClockBar({
         <button title="Show less time" onClick={() => scaleTo(span / 2)}>
           <Plus size={13} />
         </button>
-        <span>{when(end, span, graph.zone)}</span>
+        <span>{when(end, span, zone)}</span>
       </div>
       <div className="clockline">
         <button title="History" onClick={open}>
@@ -350,19 +481,45 @@ export function ClockBar({
               }}
             />
           ))}
-          {groups.map((g) => (
-            <b
-              key={g.left}
-              style={{ left: g.left + "%" }}
-              title={
-                g.events.length +
-                " changes · " +
-                when(g.events[0].recorded_at_ms, 1) +
-                " – " +
-                when(g.events.at(-1).recorded_at_ms, 1)
-              }
-            />
-          ))}
+          {groups.map((g) => {
+            const summary =
+              (g.events.length === 1
+                ? eventLabel(g.events[0])
+                : `${g.events.length} changes · ${eventLabel(g.events[0])}`) +
+              " · " +
+              formatProjectTime(g.events[0].recorded_at_ms, zone, {
+                seconds: true,
+              });
+            return (
+              <b
+                key={g.left}
+                role="button"
+                tabIndex={0}
+                aria-label={summary}
+                style={{ left: g.left + "%" }}
+                title={summary}
+                onMouseEnter={() => setDotInfo(g)}
+                onMouseLeave={() => setDotInfo(null)}
+                onFocus={() => setDotInfo(g)}
+                onBlur={() => setDotInfo(null)}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setDotInfo(g);
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  go(g.events[0].cursor);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    go(g.events[0].cursor);
+                  }
+                }}
+              />
+            );
+          })}
           <em style={{ left: Math.max(0, Math.min(100, pos(active))) + "%" }} />
         </div>
         <button title="Next change" onClick={() => step(1)}>
@@ -370,11 +527,29 @@ export function ClockBar({
         </button>
         <button
           onClick={() => calendar(!date)}
-          title={new Date(active).toLocaleString()}
+          title={formatProjectTime(active, zone, {
+            includeDate: true,
+            seconds: true,
+          })}
         >
-          {when(active, 1, graph.zone)}
+          {formatProjectTime(active, zone, { seconds: true })}
         </button>
-        {!!at && (
+        {isDraft && (
+          <>
+            <button className="primary" onClick={open}>
+              Review draft
+            </button>
+            <button
+              onClick={() => {
+                cancel();
+                go("");
+              }}
+            >
+              Now
+            </button>
+          </>
+        )}
+        {isPast && (
           <button
             className="returnnow"
             onClick={() => {
