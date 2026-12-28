@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, openProjectEvents } from "../api/client";
-import type { HistoryEvent, Inspect, ProjectSummary } from "../api/types";
-import { APP_CATALOG } from "../api/types";
+import type { HistoryEvent, Inspect, ProjectSummary, PurposeDef } from "../api/types";
+import { APP_CATALOG, defaultConfigFor } from "../api/types";
 import {
   type Camera,
   fitCamera,
+  focusBox,
   panBy,
   toScreen,
   toWorld,
@@ -13,19 +14,30 @@ import {
 } from "./camera";
 import {
   NODE_H,
+  NODE_H_COMPACT,
   NODE_W,
   attentionNote,
+  boxSurface,
+  classifyRole,
+  compactCue,
   cursorSeq,
+  exactView,
   execTone,
-  primaryReading,
-  publicationLines,
+  purposeOf,
+  roleDetail,
+  transformSummary,
 } from "./display";
 import { Assistant } from "./Assistant";
+import { BoxSurfaceView } from "./BoxSurface";
+import { ExactDataModal } from "./ExactData";
 import { InlineEditor } from "./InlineEditor";
 import { Brand, ProjectSwitcher } from "./ProjectBar";
+import { PurposeIcon } from "./PurposeIcon";
 import { TimeRuler } from "./TimeRuler";
 
 const SHEET_W = 320;
+/** Prefer overview zoom so intermediaries start compressed. */
+const OVERVIEW_MAX_ZOOM = 0.82;
 
 /** Organic cubic with a soft vertical lift so links feel alive, not wireframe. */
 function edgePath(
@@ -74,12 +86,14 @@ export default function Studio() {
   const [liveCursor, setLiveCursor] = useState("main@0");
   const [scrubCursor, setScrubCursor] = useState<string | null>(null);
   const [selected, setSelected] = useState("");
-  const [camera, setCamera] = useState<Camera>({ x: 0, y: 0, zoom: 1 });
+  const [camera, setCamera] = useState<Camera>({ x: 0, y: 0, zoom: OVERVIEW_MAX_ZOOM });
   const [viewport, setViewport] = useState({ w: 1440, h: 900 });
   const [panning, setPanning] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [addMenu, setAddMenu] = useState<{ x: number; y: number; wx: number; wy: number } | null>(null);
   const [fittedFor, setFittedFor] = useState("");
+  const [runningIds, setRunningIds] = useState<Set<string>>(new Set());
+  const [exactBoxId, setExactBoxId] = useState<string | null>(null);
   const drag = useRef<{
     mode: "pan" | "box";
     id?: string;
@@ -91,6 +105,7 @@ export default function Studio() {
   } | null>(null);
   const spaceDown = useRef(false);
   const liveInspect = useRef<Inspect | null>(null);
+  const lastClick = useRef<{ id: string; t: number }>({ id: "", t: 0 });
 
   const isScrubbing = scrubCursor !== null;
   const viewCursor = scrubCursor || liveCursor;
@@ -200,11 +215,11 @@ export default function Studio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  // Fit camera once per project load
+  // Fit camera once per project load — overview zoom compresses intermediaries
   useEffect(() => {
     if (!inspect || !projectId || fittedFor === projectId) return;
     if (!inspect.boxes.length) {
-      setCamera({ x: viewport.w / 2, y: viewport.h / 2, zoom: 1 });
+      setCamera({ x: viewport.w / 2, y: viewport.h / 2, zoom: OVERVIEW_MAX_ZOOM });
       setFittedFor(projectId);
       return;
     }
@@ -218,7 +233,9 @@ export default function Studio() {
       maxX = Math.max(maxX, b.pos_x + NODE_W);
       maxY = Math.max(maxY, b.pos_y + NODE_H);
     }
-    setCamera(fitCamera({ minX, minY, maxX, maxY }, viewport.w, viewport.h, 100));
+    setCamera(
+      fitCamera({ minX, minY, maxX, maxY }, viewport.w, viewport.h, 100, OVERVIEW_MAX_ZOOM),
+    );
     setFittedFor(projectId);
   }, [inspect, projectId, fittedFor, viewport.w, viewport.h]);
 
@@ -242,6 +259,11 @@ export default function Studio() {
     [inspect, selected],
   );
 
+  const exactBox = useMemo(
+    () => (exactBoxId && inspect ? inspect.boxes.find((b) => b.id === exactBoxId) || null : null),
+    [exactBoxId, inspect],
+  );
+
   const sheetMode: "box" | "assistant" | null = assistantOpen
     ? "assistant"
     : selectedBox
@@ -255,7 +277,6 @@ export default function Studio() {
       setSelected(id);
       const box = inspect?.boxes.find((b) => b.id === id);
       if (!box) return;
-      // Stage will shrink by SHEET_W; pan so the box stays fully visible.
       const vw = Math.max(320, viewport.w - SHEET_W);
       setCamera((c) => keepBoxInView(c, box, vw, viewport.h));
     },
@@ -300,6 +321,61 @@ export default function Studio() {
     }
   };
 
+  const runBoxDirect = async (boxId: string) => {
+    if (!projectId || isScrubbing) return;
+    setRunningIds((s) => new Set(s).add(boxId));
+    try {
+      await api.runBox(projectId, boxId);
+      const snap = await loadLive(projectId);
+      setInspect(snap);
+      const hist = await api.history(projectId);
+      setHistory(hist);
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunningIds((s) => {
+        const n = new Set(s);
+        n.delete(boxId);
+        return n;
+      });
+    }
+  };
+
+  const changePurpose = async (boxId: string, purpose: PurposeDef) => {
+    if (!projectId || !inspect) return;
+    const box = inspect.boxes.find((b) => b.id === boxId);
+    if (!box || box.app_id === purpose.id) return;
+    const edgesIn = inspect.edges.filter((e) => e.dst_box_id === boxId);
+    const edgesOut = inspect.edges.filter((e) => e.src_box_id === boxId);
+    await api.deleteBox(projectId, boxId);
+    const created = await api.createBox(projectId, {
+      name: box.name,
+      app_id: purpose.id,
+      pos_x: box.pos_x,
+      pos_y: box.pos_y,
+      config: defaultConfigFor(purpose.id),
+    });
+    for (const e of edgesIn) {
+      await api.createEdge(projectId, {
+        src_box_id: e.src_box_id,
+        dst_box_id: created.id,
+        alias: e.alias,
+        filename: e.filename,
+      });
+    }
+    for (const e of edgesOut) {
+      await api.createEdge(projectId, {
+        src_box_id: created.id,
+        dst_box_id: e.dst_box_id,
+        alias: e.alias,
+        filename: e.filename,
+      });
+    }
+    const snap = await loadLive(projectId);
+    setInspect(snap);
+    setSelected(created.id);
+  };
+
   const onWheel = (e: React.WheelEvent) => {
     e.preventDefault();
     const rect = stageRef.current!.getBoundingClientRect();
@@ -314,13 +390,21 @@ export default function Studio() {
     }
   };
 
+  const nudgeZoom = (dir: 1 | -1) => {
+    const sx = viewport.w / 2;
+    const sy = viewport.h / 2;
+    setCamera((c) => zoomAt(c, sx, sy, dir > 0 ? 1.12 : 1 / 1.12));
+  };
+
   const onPointerDownStage = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (
       target.closest(".node") ||
       target.closest(".side-sheet") ||
-      target.closest(".add-menu")
+      target.closest(".add-menu") ||
+      target.closest(".zoom-control") ||
+      target.closest(".exact-overlay")
     )
       return;
     setAddMenu(null);
@@ -329,7 +413,6 @@ export default function Studio() {
       setAssistantOpen(false);
     }
     const rect = stageRef.current!.getBoundingClientRect();
-    // Space or empty-canvas drag pans; double-click opens add menu.
     if (spaceDown.current || e.detail === 1) {
       drag.current = {
         mode: "pan",
@@ -390,6 +473,8 @@ export default function Studio() {
 
   const startBoxDrag = (e: React.PointerEvent, id: string) => {
     if (e.button !== 0 || isScrubbing) return;
+    const target = e.target as HTMLElement;
+    if (target.closest(".node-run") || target.closest(".node-data")) return;
     e.stopPropagation();
     const box = inspect?.boxes.find((b) => b.id === id);
     if (!box) return;
@@ -405,6 +490,24 @@ export default function Studio() {
       moved: false,
     };
     stageRef.current?.setPointerCapture(e.pointerId);
+  };
+
+  const onBoxClick = (e: React.MouseEvent, id: string, role: ReturnType<typeof classifyRole>) => {
+    e.stopPropagation();
+    if (drag.current?.moved) return;
+    const now = Date.now();
+    const dbl = lastClick.current.id === id && now - lastClick.current.t < 380;
+    lastClick.current = { id, t: now };
+    if (dbl && role === "intermediary") {
+      const box = inspect?.boxes.find((b) => b.id === id);
+      if (box) {
+        const vw = sheetOpen ? Math.max(320, viewport.w - SHEET_W) : viewport.w;
+        setCamera(focusBox(box, vw, viewport.h, 1.2));
+      }
+      selectBox(id);
+      return;
+    }
+    selectBox(id);
   };
 
   if (!projectId) {
@@ -511,15 +614,25 @@ export default function Studio() {
                 const src = inspect.boxes.find((b) => b.id === edge.src_box_id);
                 const dst = inspect.boxes.find((b) => b.id === edge.dst_box_id);
                 if (!src || !dst) return null;
+                const srcRole = classifyRole(src, inspect.edges, inspect.publications);
+                const dstRole = classifyRole(dst, inspect.edges, inspect.publications);
+                const srcH =
+                  srcRole === "intermediary" && roleDetail(srcRole, camera.zoom) < 0.35
+                    ? NODE_H_COMPACT
+                    : NODE_H;
+                const dstH =
+                  dstRole === "intermediary" && roleDetail(dstRole, camera.zoom) < 0.35
+                    ? NODE_H_COMPACT
+                    : NODE_H;
                 const x1 = src.pos_x + NODE_W;
-                const y1 = src.pos_y + NODE_H / 2;
+                const y1 = src.pos_y + srcH / 2;
                 const x2 = dst.pos_x;
-                const y2 = dst.pos_y + NODE_H / 2;
+                const y2 = dst.pos_y + dstH / 2;
                 const srcTone = execTone(src.execution?.status || "");
                 const dstTone = execTone(dst.execution?.status || "");
                 const fail = srcTone === "fail" || dstTone === "fail";
                 const flow =
-                  !isScrubbing && (srcTone === "run" || dstTone === "run");
+                  !isScrubbing && (srcTone === "run" || dstTone === "run" || runningIds.has(src.id) || runningIds.has(dst.id));
                 return (
                   <path
                     key={edge.id}
@@ -533,60 +646,116 @@ export default function Studio() {
             {inspect.boxes.map((box) => {
               const tone = execTone(box.execution?.status || "");
               const note = attentionNote(box);
-              const reading = primaryReading(box, inspect.publications);
-              const pubs =
-                box.app_id === "publish_files"
-                  ? publicationLines(box, inspect.publications)
-                  : [];
+              const role = classifyRole(box, inspect.edges, inspect.publications);
+              const detail = roleDetail(role, camera.zoom);
+              const purpose = purposeOf(box.app_id);
+              const surface = boxSurface(box, inspect.publications, inspect.boxes);
+              const cue = compactCue(box, inspect.publications, surface);
+              const summary = transformSummary(box);
+              const exact = exactView(box, inspect.publications);
+              const isRunning = runningIds.has(box.id) || tone === "run";
+              const compact = role === "intermediary" && detail < 0.55;
+
               return (
                 <div
                   key={box.id}
-                  className={`node tone-${tone}${selected === box.id ? " is-selected" : ""}`}
-                  style={{ left: box.pos_x, top: box.pos_y }}
+                  className={`node tone-${tone} role-${role}${selected === box.id ? " is-selected" : ""}${compact ? " is-compact" : ""}${isRunning ? " is-running" : ""}`}
+                  style={
+                    {
+                      left: box.pos_x,
+                      top: box.pos_y,
+                      "--detail": String(detail),
+                    } as React.CSSProperties
+                  }
                   onPointerDown={(e) => startBoxDrag(e, box.id)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (!drag.current?.moved) selectBox(box.id);
-                  }}
+                  onClick={(e) => onBoxClick(e, box.id, role)}
+                  data-role={role}
+                  data-app={box.app_id}
                 >
                   <div className="node-port in" />
                   <div className="node-port out" />
+
+                  <div className="node-actions">
+                    <button
+                      type="button"
+                      className={`node-run${isRunning ? " is-pulse" : ""}`}
+                      aria-label={`Run ${box.name}`}
+                      title="Run"
+                      disabled={isScrubbing || isRunning}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void runBoxDirect(box.id);
+                      }}
+                    >
+                      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+                        <path d="M3.2 1.8v8.4L10 6Z" fill="currentColor" />
+                      </svg>
+                      <span className="node-run-label">Run</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="node-data"
+                      aria-label={`Data for ${box.name}`}
+                      title="Data"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setExactBoxId(box.id);
+                      }}
+                    >
+                      Data
+                      <span className="count">{exact.itemCount}</span>
+                    </button>
+                  </div>
+
                   <div className="node-head">
-                    <h2 className="node-name">{box.name}</h2>
+                    <div className="node-purpose">
+                      <PurposeIcon icon={purpose.icon} size={12} />
+                      <span>{purpose.label}</span>
+                    </div>
                     {note && <span className="node-note">{note}</span>}
                   </div>
-                  {pubs.length > 0 ? (
-                    <div className="node-pubs">
-                      {pubs.flatMap((p) =>
-                        p.lines.map((line) => (
-                          <div key={`${p.slot}-${line}`} className="line">
-                            {line}
-                          </div>
-                        )),
-                      )}
-                    </div>
-                  ) : reading ? (
-                    <div className="node-reading">
-                      <span className="label">{reading.label}</span>
-                      <span className="value reading-value">{reading.value}</span>
-                    </div>
-                  ) : null}
+                  <h2 className="node-name">{box.name}</h2>
+
+                  <div className="node-compact-cue" aria-hidden={detail > 0.55}>
+                    <span className="reading-value">{cue}</span>
+                  </div>
+
+                  <div className="node-preview" aria-hidden={detail < 0.2}>
+                    {summary && role === "intermediary" && (
+                      <p className="node-summary">{summary}</p>
+                    )}
+                    <BoxSurfaceView surface={surface} />
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
 
+        <div className="zoom-control" aria-label="Zoom">
+          <button type="button" aria-label="Zoom out" onClick={() => nudgeZoom(-1)}>
+            −
+          </button>
+          <span className="zoom-readout">{Math.round(camera.zoom * 100)}%</span>
+          <button type="button" aria-label="Zoom in" onClick={() => nudgeZoom(1)}>
+            +
+          </button>
+        </div>
+
         {addMenu && !isScrubbing && (
           <div
-            className="add-menu"
+            className="add-menu purpose-picker"
             style={{ left: addMenu.x, top: addMenu.y }}
             onPointerDown={(e) => e.stopPropagation()}
           >
+            <p className="add-menu-title">Choose a purpose</p>
             {APP_CATALOG.map((app) => (
               <button
                 key={app.id}
                 type="button"
+                className="purpose-tile"
                 onClick={() => {
                   void (async () => {
                     try {
@@ -595,10 +764,7 @@ export default function Studio() {
                         app_id: app.id,
                         pos_x: addMenu.wx,
                         pos_y: addMenu.wy,
-                        config:
-                          app.id === "transform_data"
-                            ? { expression: "." }
-                            : {},
+                        config: defaultConfigFor(app.id),
                       });
                       setAddMenu(null);
                       const snap = await loadLive(projectId);
@@ -609,8 +775,11 @@ export default function Studio() {
                   })();
                 }}
               >
-                {app.label}
-                <span className="hint">{app.hint}</span>
+                <PurposeIcon icon={app.icon} size={16} />
+                <span>
+                  <strong>{app.label}</strong>
+                  <span className="hint">{app.hint}</span>
+                </span>
               </button>
             ))}
           </div>
@@ -631,11 +800,7 @@ export default function Studio() {
                 setInspect(snap);
               }}
               onRun={async () => {
-                await api.runBox(projectId, selectedBox.id);
-                const snap = await loadLive(projectId);
-                setInspect(snap);
-                const hist = await api.history(projectId);
-                setHistory(hist);
+                await runBoxDirect(selectedBox.id);
               }}
               onDelete={async () => {
                 await api.deleteBox(projectId, selectedBox.id);
@@ -653,6 +818,8 @@ export default function Studio() {
                 const snap = await loadLive(projectId);
                 setInspect(snap);
               }}
+              onOpenData={() => setExactBoxId(selectedBox.id)}
+              onChangePurpose={(purpose) => changePurpose(selectedBox.id, purpose)}
             />
           )}
           {sheetMode === "assistant" && (
@@ -662,6 +829,13 @@ export default function Studio() {
             />
           )}
         </aside>
+      )}
+
+      {exactBox && inspect && (
+        <ExactDataModal
+          view={exactView(exactBox, inspect.publications)}
+          onClose={() => setExactBoxId(null)}
+        />
       )}
 
       <TimeRuler

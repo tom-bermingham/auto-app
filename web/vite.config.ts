@@ -12,6 +12,11 @@ export default defineConfig({
       "/api": target,
     },
   },
+  preview: {
+    proxy: {
+      "/api": target,
+    },
+  },
   test: {
     environment: "node",
   },

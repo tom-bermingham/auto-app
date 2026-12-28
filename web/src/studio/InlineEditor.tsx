@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import type { BoxNode, Edge, Inspect, Publication } from "../api/types";
-import { appLabel, publicationLines } from "./display";
+import type { BoxNode, Edge, Inspect, PurposeDef } from "../api/types";
+import { APP_CATALOG } from "../api/types";
+import { exactView, purposeOf, publicationLines, transformSummary } from "./display";
+import { PurposeIcon } from "./PurposeIcon";
 
-function outputsDisplay(box: BoxNode, pubs: Publication[]): string {
+function outputsDisplay(box: BoxNode, pubs: Inspect["publications"]): string {
   const raw = box.outputs ?? {};
   const empty =
     !raw ||
@@ -26,6 +28,8 @@ export function InlineEditor({
   onDelete,
   onDeleteEdge,
   onConnect,
+  onOpenData,
+  onChangePurpose,
 }: {
   box: BoxNode;
   inspect: Inspect;
@@ -41,24 +45,32 @@ export function InlineEditor({
     alias: string;
     filename: string;
   }) => Promise<void>;
+  onOpenData: () => void;
+  onChangePurpose: (purpose: PurposeDef) => Promise<void>;
 }) {
   const [name, setName] = useState(box.name);
   const [configText, setConfigText] = useState(() =>
     JSON.stringify(box.config ?? {}, null, 2),
   );
   const [configOpen, setConfigOpen] = useState(false);
+  const [purposeOpen, setPurposeOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [alias, setAlias] = useState("in");
   const [filename, setFilename] = useState("");
   const [targetId, setTargetId] = useState("");
 
+  const purpose = purposeOf(box.app_id);
+  const exact = exactView(box, inspect.publications);
+  const summary = transformSummary(box);
+
   useEffect(() => {
     setName(box.name);
     setConfigText(JSON.stringify(box.config ?? {}, null, 2));
     setErr("");
     setConfigOpen(false);
-  }, [box.id, box.name, box.config]);
+    setPurposeOpen(false);
+  }, [box.id, box.name, box.config, box.app_id]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -99,7 +111,9 @@ export function InlineEditor({
     >
       <div className="side-sheet-head">
         <div>
-          <span className="side-sheet-kicker">{appLabel(box.app_id)}</span>
+          <span className="side-sheet-kicker">
+            <PurposeIcon icon={purpose.icon} size={12} /> {purpose.label}
+          </span>
           <h2>{box.name}</h2>
         </div>
         <button type="button" className="sheet-close" onClick={onClose}>
@@ -120,6 +134,48 @@ export function InlineEditor({
             }}
           />
         </label>
+
+        <div className="sheet-section">
+          <h3>Purpose</h3>
+          <button
+            type="button"
+            className="purpose-current"
+            disabled={readOnly}
+            onClick={() => setPurposeOpen((v) => !v)}
+          >
+            <PurposeIcon icon={purpose.icon} />
+            <span>
+              <strong>{purpose.label}</strong>
+              <em>{purpose.hint}</em>
+            </span>
+          </button>
+          {purposeOpen && !readOnly && (
+            <div className="purpose-sheet-grid">
+              {APP_CATALOG.map((app) => (
+                <button
+                  key={app.id}
+                  type="button"
+                  className={app.id === box.app_id ? "is-on" : ""}
+                  onClick={() => {
+                    setPurposeOpen(false);
+                    if (app.id === box.app_id) return;
+                    setBusy(true);
+                    void onChangePurpose(app)
+                      .catch((e) => setErr(e instanceof Error ? e.message : String(e)))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  <PurposeIcon icon={app.icon} />
+                  <span>
+                    <strong>{app.label}</strong>
+                    <em>{app.hint}</em>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          {summary && <p className="sheet-summary">{summary}</p>}
+        </div>
 
         <div className="sheet-section">
           <button
@@ -161,6 +217,9 @@ export function InlineEditor({
             >
               Run
             </button>
+            <button type="button" className="data-btn" disabled={busy} onClick={onOpenData}>
+              Data · {exact.itemCount}
+            </button>
             <button
               type="button"
               className="danger"
@@ -170,6 +229,13 @@ export function InlineEditor({
               }}
             >
               Delete
+            </button>
+          </div>
+        )}
+        {readOnly && (
+          <div className="row-actions">
+            <button type="button" className="data-btn" onClick={onOpenData}>
+              Data · {exact.itemCount}
             </button>
           </div>
         )}
