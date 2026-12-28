@@ -537,4 +537,385 @@ describe("display helpers", () => {
     expect(view.json).toContain("temp_c");
     expect(view.json).not.toContain("Hourly feed");
   });
+
+  it("infers headline metrics from scalars and aggregate envelopes", () => {
+    const scalar = boxSurface(
+      box({ name: "open_bills_total", value: 1894.5 }),
+      [],
+    );
+    expect(scalar.kind).toBe("metric");
+    if (scalar.kind === "metric") {
+      expect(scalar.headline).toBe("$1,894.50");
+      expect(scalar.subtitle).toMatch(/Open bills total|Total/i);
+    }
+
+    const aggregate = boxSurface(
+      box({
+        name: "Bills due soon",
+        value: [{ total: 1894.5, count: 2 }],
+      }),
+      [],
+    );
+    expect(aggregate.kind).toBe("metric");
+    if (aggregate.kind === "metric") {
+      expect(aggregate.headline).toBe("$1,894.50");
+      expect(aggregate.subtitle).toBe("2 items");
+    }
+
+    const sumAmount = boxSurface(
+      box({ name: "spend", value: { sum_amount: 1894.5 } }),
+      [],
+    );
+    expect(sumAmount.kind).toBe("metric");
+    if (sumAmount.kind === "metric") {
+      expect(sumAmount.headline).toBe("$1,894.50");
+    }
+  });
+
+  it("infers headline total + compact list for bill-like money rows", () => {
+    const bills = box({
+      name: "Bills due soon",
+      app_id: "transform_data",
+      value: [
+        { name: "Rent", amount: 1450, days_until: 2 },
+        { name: "Power", amount: 89.5, days_until: 0 },
+        { name: "Water", amount: 400, days_until: -1 },
+      ],
+    });
+    const surface = boxSurface(bills, []);
+    expect(surface.kind).toBe("list_total");
+    if (surface.kind !== "list_total") return;
+    expect(surface.total).toBe("$1,939.50");
+    expect(surface.countLabel).toMatch(/3 due/);
+    expect(surface.rows).toHaveLength(3);
+    expect(surface.rows[0].label).toBe("Rent");
+    expect(surface.rows[0].cue).toBe("in 2d");
+    expect(surface.rows[1].cue).toBe("Today");
+    expect(surface.rows[2].cue).toBe("Overdue");
+    expect(surface.rows[2].cueTone).toBe("warn");
+  });
+
+  it("infers targeted hour OK / Not OK slots from small upstream hour sets", () => {
+    const commute = box({
+      id: "commute",
+      name: "commute",
+      app_id: "transform_data",
+      value: [
+        { hour: "08:00", temp_c: 12.1, wind_kmh: 10, rain_mm: 0 },
+        { hour: "17:00", temp_c: 6.3, wind_kmh: 32.4, rain_mm: 0 },
+        { hour: "18:00", temp_c: 5.8, wind_kmh: 28, rain_mm: 0.4 },
+      ],
+    });
+    const commuteOk = box({
+      id: "commute_ok",
+      name: "Bike commute check",
+      app_id: "transform_data",
+      value: [{ hour: "08:00", temp_c: 12.1, wind_kmh: 10, rain_mm: 0 }],
+    });
+    const edges: Edge[] = [
+      {
+        id: "e1",
+        src_box_id: "commute",
+        dst_box_id: "commute_ok",
+        alias: "hours",
+        filename: "commute.json",
+      },
+    ];
+    const surface = boxSurface(commuteOk, [], [commute, commuteOk], edges);
+    expect(surface.kind).toBe("hour_status");
+    if (surface.kind !== "hour_status") return;
+    expect(surface.summary).toBe("1 of 3 hours OK");
+    expect(surface.hours.map((h) => h.hour)).toEqual(["08:00", "17:00", "18:00"]);
+    expect(surface.hours[0].ok).toBe(true);
+    expect(surface.hours[1].ok).toBe(false);
+    expect(surface.hours[2].ok).toBe(false);
+    expect(surface.hours[1].hover).toMatch(/6\.3°C/);
+    expect(surface.hours[1].hover).toMatch(/32\.4 km\/h/);
+  });
+
+  it("infers targeted hour status from explicit ok/status fields", () => {
+    const check = box({
+      name: "Bike commute check",
+      app_id: "transform_data",
+      value: [
+        { hour: "08:00", ok: true, temp_c: 12.1, wind_kmh: 10, rain_mm: 0 },
+        { hour: "17:00", ok: false, temp_c: 6.3, wind_kmh: 32.4, rain_mm: 0 },
+        { hour: "18:00", pass: false, temp_c: 5.8, wind_kmh: 28, rain_mm: 0.4 },
+      ],
+    });
+    const surface = boxSurface(check, []);
+    expect(surface.kind).toBe("hour_status");
+    if (surface.kind !== "hour_status") return;
+    expect(surface.summary).toBe("1 of 3 hours OK");
+    expect(surface.hours[0].ok).toBe(true);
+    expect(surface.hours[1].ok).toBe(false);
+    expect(surface.hours[2].ok).toBe(false);
+  });
+
+  it("infers value-vs-target mark gauges without allocation math", () => {
+    const watch = box({
+      name: "Price watch",
+      app_id: "transform_data",
+      value: [
+        { name: "Wool coat", price: 109.95, target_price: 120 },
+        { name: "Desk lamp", price: 64, target: 55 },
+        { name: "Kettle", current_price: 39.5, limit: 40 },
+        { name: "Chair", price: 220, budget: 180 },
+        { name: "Mug", price: 12, goal: 15 },
+      ],
+    });
+    const surface = boxSurface(watch, []);
+    expect(surface.kind).toBe("target_mark");
+    if (surface.kind !== "target_mark") return;
+    expect(surface.summary).toBe("3 of 5 at or below target");
+    expect(surface.items).toHaveLength(5);
+    expect(surface.items[0].ok).toBe(true);
+    expect(surface.items[0].valueLabel).toBe("$109.95");
+    expect(surface.items[0].targetLabel).toMatch(/target \$120/);
+    expect(surface.items[1].ok).toBe(false);
+    expect(surface.items[0].targetRatio).toBeGreaterThan(0);
+    expect(surface.items[0].valueRatio).toBeLessThan(surface.items[0].targetRatio);
+  });
+
+  it("keeps Coast comfort windows as a 14-hour strip when upstream is a full day", () => {
+    const hourly = box({
+      id: "hourly",
+      name: "hourly_feed",
+      app_id: "fetch_data",
+      value: Array.from({ length: 24 }, (_, i) => ({
+        hour: `${String(i).padStart(2, "0")}:00`,
+        temp_c: 10 + i * 0.2,
+        wind_kmh: 12,
+        rain_mm: 0,
+      })),
+    });
+    const comfort = box({
+      id: "comfort",
+      name: "comfort_windows",
+      app_id: "transform_data",
+      value: [
+        { hour: "10:00", temp_c: 15.4, wind_kmh: 14, rain_mm: 0 },
+        { hour: "11:00", temp_c: 16.8, wind_kmh: 12, rain_mm: 0 },
+        { hour: "12:00", temp_c: 17.6, wind_kmh: 15, rain_mm: 0.1 },
+        { hour: "13:00", temp_c: 17.2, wind_kmh: 19.5, rain_mm: 0 },
+        { hour: "16:00", temp_c: 14.3, wind_kmh: 20, rain_mm: 0 },
+      ],
+    });
+    const edges: Edge[] = [
+      {
+        id: "e1",
+        src_box_id: "hourly",
+        dst_box_id: "comfort",
+        alias: "hours",
+        filename: "hourly.json",
+      },
+    ];
+    const surface = boxSurface(comfort, [], [hourly, comfort], edges);
+    expect(surface.kind).toBe("hour_strip");
+    if (surface.kind !== "hour_strip") return;
+    expect(surface.lit).toContain("10:00");
+    expect(surface.summary).toMatch(/5 hrs calm/);
+  });
+
+  it("keeps Portfolio Pulse allocation as a stacked proportional bar", () => {
+    const alloc = box({
+      name: "allocation",
+      app_id: "transform_data",
+      value: [
+        { asset: "USD Cash", weight_pct: 35.4, value_usd: 25000 },
+        { asset: "Euro Reserve", weight_pct: 18.5, value_usd: 13043 },
+        { asset: "Gold", share_pct: 22.1, value_usd: 15600 },
+        { asset: "Equities", pct: 24.0, value_usd: 16950 },
+      ],
+    });
+    const surface = boxSurface(alloc, []);
+    expect(surface.kind).toBe("allocation");
+    if (surface.kind !== "allocation") return;
+    expect(surface.items).toHaveLength(4);
+    expect(surface.totalLabel).toMatch(/holding/i);
+    expect(surface.items.reduce((s, it) => s + it.pct, 0)).toBeGreaterThan(90);
+  });
+
+  it("honors config.display overrides from the canonical enum", () => {
+    const proseForced = boxSurface(
+      box({
+        name: "notes",
+        config: { display: "prose" },
+        value: { summary: "A short coastal brief for the afternoon." },
+      }),
+      [],
+    );
+    expect(proseForced.kind).toBe("prose");
+    if (proseForced.kind === "prose") {
+      expect(proseForced.text).toMatch(/coastal brief/);
+    }
+    expect(proseForced.displayNote).toBeUndefined();
+
+    const metricForced = boxSurface(
+      box({
+        name: "rollup",
+        config: { display: "metric" },
+        value: [
+          { name: "A", amount: 10 },
+          { name: "B", amount: 5.5 },
+        ],
+      }),
+      [],
+    );
+    expect(metricForced.kind).toBe("metric");
+    if (metricForced.kind === "metric") {
+      expect(metricForced.headline).toBe("$15.50");
+    }
+
+    const tableForced = boxSurface(
+      box({
+        name: "allocation",
+        config: { display: "table" },
+        value: [
+          { asset: "USD Cash", weight_pct: 35.4 },
+          { asset: "Gold", weight_pct: 22.1 },
+        ],
+      }),
+      [],
+    );
+    expect(tableForced.kind).toBe("table");
+    expect(tableForced.displayNote).toBeUndefined();
+
+    const sparkForced = boxSurface(
+      box({
+        name: "temps",
+        config: { display: "sparkline" },
+        value: [
+          { hour: "08:00", reading: 13.2 },
+          { hour: "09:00", reading: 14.1 },
+          { hour: "10:00", reading: 15.4 },
+        ],
+      }),
+      [],
+    );
+    expect(sparkForced.kind).toBe("series");
+
+    const gaugeForced = boxSurface(
+      box({
+        name: "watch",
+        config: { display: "target_gauge" },
+        value: [
+          { product: "Coat", ask: 109.95, cap: 120 },
+          { product: "Lamp", ask: 64, cap: 55 },
+        ],
+      }),
+      [],
+    );
+    expect(gaugeForced.kind).toBe("target_mark");
+    if (gaugeForced.kind === "target_mark") {
+      expect(gaugeForced.items[0].label).toBe("Coat");
+      expect(gaugeForced.items[0].ok).toBe(true);
+      expect(gaugeForced.items[1].ok).toBe(false);
+    }
+
+    const hourForced = boxSurface(
+      box({
+        name: "commute",
+        config: { display: "hour_status" },
+        value: [
+          { hour: "08:00", ok: true },
+          { hour: "17:00", ok: false },
+        ],
+      }),
+      [],
+    );
+    expect(hourForced.kind).toBe("hour_status");
+
+    const listForced = boxSurface(
+      box({
+        name: "one bill",
+        config: { display: "list_total" },
+        value: [{ name: "Rent", amount: 1450, days_until: 3 }],
+      }),
+      [],
+    );
+    expect(listForced.kind).toBe("list_total");
+
+    const allocForced = boxSurface(
+      box({
+        name: "mix",
+        config: { display: "allocation" },
+        value: [
+          { asset: "Cash", weight_pct: 40 },
+          { asset: "Bonds", weight_pct: 60 },
+        ],
+      }),
+      [],
+    );
+    expect(allocForced.kind).toBe("allocation");
+  });
+
+  it("treats config.display auto/omitted as shape inference with no mismatch note", () => {
+    const omitted = boxSurface(
+      box({
+        name: "Bills due soon",
+        value: [
+          { name: "Rent", amount: 1450 },
+          { name: "Power", amount: 89.5 },
+        ],
+      }),
+      [],
+    );
+    expect(omitted.kind).toBe("list_total");
+    expect(omitted.displayNote).toBeUndefined();
+
+    const auto = boxSurface(
+      box({
+        name: "Bills due soon",
+        config: { display: "auto" },
+        value: [
+          { name: "Rent", amount: 1450 },
+          { name: "Power", amount: 89.5 },
+        ],
+      }),
+      [],
+    );
+    expect(auto.kind).toBe("list_total");
+    expect(auto.displayNote).toBeUndefined();
+  });
+
+  it("shows a quiet mismatch note when config.display cannot render the data", () => {
+    const mismatch = boxSurface(
+      box({
+        name: "brief",
+        app_id: "ai_prompt",
+        config: { display: "target_gauge" },
+        value: "Late morning is calm on the coast.",
+      }),
+      [],
+    );
+    expect(mismatch.kind).toBe("prose");
+    expect(mismatch.displayNote).toBe(
+      'Display "target_gauge" needs a value and target column',
+    );
+
+    const sparkMismatch = boxSurface(
+      box({
+        name: "stations",
+        config: { display: "sparkline" },
+        value: { "103": "North Weir", "207": "Mill Bridge" },
+      }),
+      [],
+    );
+    expect(sparkMismatch.kind).toBe("table");
+    expect(sparkMismatch.displayNote).toBe(
+      'Display "sparkline" needs an hourly numeric series',
+    );
+
+    const proseMismatch = boxSurface(
+      box({
+        name: "numbers",
+        config: { display: "prose" },
+        value: 42,
+      }),
+      [],
+    );
+    expect(proseMismatch.kind).toBe("metric");
+    expect(proseMismatch.displayNote).toBe('Display "prose" needs text');
+  });
 });

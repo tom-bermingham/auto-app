@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { DAYTIME_HOURS, humanizeFieldLabel, type BoxSurface as Surface } from "./display";
 
 function formatCellPct(n: number): string {
@@ -324,6 +324,150 @@ function AllocationBarView({
   );
 }
 
+function MetricView({ headline, subtitle }: { headline: string; subtitle: string }) {
+  return (
+    <div className="node-metric">
+      <div className="metric-headline reading-value">{headline}</div>
+      <div className="metric-subtitle">{subtitle}</div>
+    </div>
+  );
+}
+
+function ListTotalView({
+  total,
+  countLabel,
+  rows,
+  totalRows,
+}: {
+  total: string;
+  countLabel: string;
+  rows: {
+    label: string;
+    amount: string;
+    cue?: string;
+    cueTone?: "ok" | "warn" | "mute";
+  }[];
+  totalRows: number;
+}) {
+  return (
+    <div className="node-list-total">
+      <div className="list-total-head">
+        <span className="list-total-sum reading-value">{total}</span>
+        <span className="list-total-count">{countLabel}</span>
+      </div>
+      <div className="list-total-rows">
+        {rows.map((row) => (
+          <div key={`${row.label}-${row.amount}`} className="list-total-row">
+            <div className="list-total-main">
+              <span className="list-total-label" title={row.label}>
+                {row.label}
+              </span>
+              {row.cue && (
+                <span className={`list-total-cue is-${row.cueTone || "mute"}`}>
+                  {row.cue}
+                </span>
+              )}
+            </div>
+            <span className="list-total-amount reading-value">{row.amount}</span>
+          </div>
+        ))}
+      </div>
+      {totalRows > rows.length && (
+        <div className="node-more">+{totalRows - rows.length} more</div>
+      )}
+    </div>
+  );
+}
+
+function HourStatusView({
+  summary,
+  hours,
+}: {
+  summary: string;
+  hours: { hour: string; ok: boolean; hover?: string }[];
+}) {
+  const [hover, setHover] = useState<number | null>(null);
+  return (
+    <div className="node-hour-status">
+      <div className="hour-status-summary">{summary}</div>
+      <div className="hour-status-slots">
+        {hours.map((h, i) => (
+          <div
+            key={h.hour}
+            className={`hour-status-slot${h.ok ? " is-ok" : " is-bad"}`}
+            title={h.hover || h.hour}
+            onPointerEnter={() => setHover(i)}
+            onPointerLeave={() => setHover(null)}
+          >
+            <span className="hour-status-dot" aria-hidden />
+            <span className="hour-status-hour reading-value">{h.hour}</span>
+            <span className="hour-status-label">{h.ok ? "OK" : "Not OK"}</span>
+          </div>
+        ))}
+      </div>
+      {hover != null && hours[hover]?.hover && (
+        <div className="hour-status-hover" aria-live="polite">
+          {hours[hover].hover}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TargetMarkView({
+  summary,
+  items,
+  totalItems,
+}: {
+  summary: string;
+  items: {
+    label: string;
+    valueLabel: string;
+    targetLabel: string;
+    ok: boolean;
+    valueRatio: number;
+    targetRatio: number;
+  }[];
+  totalItems: number;
+}) {
+  return (
+    <div className="node-target-mark">
+      <div className="target-mark-summary">{summary}</div>
+      <div className="target-mark-rows">
+        {items.map((it) => (
+          <div
+            key={`${it.label}-${it.valueLabel}`}
+            className={`target-mark-row${it.ok ? " is-ok" : " is-bad"}`}
+          >
+            <div className="target-mark-meta">
+              <span className="target-mark-label" title={it.label}>
+                {it.label}
+              </span>
+              <span className="target-mark-values">
+                <span className="target-mark-value reading-value">{it.valueLabel}</span>
+                <span className="target-mark-target">{it.targetLabel}</span>
+              </span>
+            </div>
+            <div className="target-mark-track" aria-hidden>
+              <span
+                className="target-mark-tick"
+                style={{ left: `${Math.round(it.targetRatio * 100)}%` }}
+              />
+              <span
+                className="target-mark-dot"
+                style={{ left: `${Math.round(it.valueRatio * 100)}%` }}
+              />
+            </div>
+          </div>
+        ))}
+      </div>
+      {totalItems > items.length && (
+        <div className="node-more">+{totalItems - items.length} more</div>
+      )}
+    </div>
+  );
+}
+
 /** Calm visual representation of a box's live data. */
 export function BoxSurfaceView({
   surface,
@@ -338,12 +482,12 @@ export function BoxSurfaceView({
   /** Enable hover crosshair on series curves (Hourly feed). */
   seriesHover?: boolean;
 }) {
-  if (surface.kind === "empty") {
-    return <div className="node-empty">{surface.hint}</div>;
-  }
+  let body: ReactNode = null;
 
-  if (surface.kind === "series") {
-    return (
+  if (surface.kind === "empty") {
+    body = <div className="node-empty">{surface.hint}</div>;
+  } else if (surface.kind === "series") {
+    body = (
       <div className="node-series">
         <Sparkline
           points={surface.points}
@@ -358,32 +502,45 @@ export function BoxSurfaceView({
         </div>
       </div>
     );
-  }
-
-  if (surface.kind === "hour_strip") {
-    return (
+  } else if (surface.kind === "hour_strip") {
+    body = (
       <HourStripView
         lit={surface.lit}
         windowLabel={surface.windowLabel}
         summary={surface.summary}
       />
     );
-  }
-
-  if (surface.kind === "allocation") {
-    return <AllocationBarView items={surface.items} totalLabel={surface.totalLabel} />;
-  }
-
-  if (surface.kind === "prose") {
-    return (
+  } else if (surface.kind === "hour_status") {
+    body = <HourStatusView summary={surface.summary} hours={surface.hours} />;
+  } else if (surface.kind === "allocation") {
+    body = <AllocationBarView items={surface.items} totalLabel={surface.totalLabel} />;
+  } else if (surface.kind === "metric") {
+    body = <MetricView headline={surface.headline} subtitle={surface.subtitle} />;
+  } else if (surface.kind === "list_total") {
+    body = (
+      <ListTotalView
+        total={surface.total}
+        countLabel={surface.countLabel}
+        rows={surface.rows}
+        totalRows={surface.totalRows}
+      />
+    );
+  } else if (surface.kind === "target_mark") {
+    body = (
+      <TargetMarkView
+        summary={surface.summary}
+        items={surface.items}
+        totalItems={surface.totalItems}
+      />
+    );
+  } else if (surface.kind === "prose") {
+    body = (
       <div className="node-prose">
         <p>{surface.text}</p>
       </div>
     );
-  }
-
-  if (surface.kind === "form") {
-    return (
+  } else if (surface.kind === "form") {
+    body = (
       <div className={`node-form-preview${onFormCommit && !readOnly ? " is-live" : ""}`}>
         {surface.fields.map((f) => (
           <FormFieldEdit
@@ -399,10 +556,8 @@ export function BoxSurfaceView({
         {!surface.fields.length && <div className="node-empty">No fields yet</div>}
       </div>
     );
-  }
-
-  if (surface.kind === "bars") {
-    return (
+  } else if (surface.kind === "bars") {
+    body = (
       <div className="node-bars">
         {surface.items.map((it) => (
           <div key={`${it.label}-${it.value}`} className="bar-row">
@@ -420,10 +575,8 @@ export function BoxSurfaceView({
         )}
       </div>
     );
-  }
-
-  if (surface.kind === "links") {
-    return (
+  } else if (surface.kind === "links") {
+    body = (
       <div className="node-links">
         {surface.items.map((it, i) => (
           <div key={`${it.title}-${i}`} className="link-row">
@@ -448,10 +601,8 @@ export function BoxSurfaceView({
         )}
       </div>
     );
-  }
-
-  if (surface.kind === "table") {
-    return (
+  } else if (surface.kind === "table") {
+    body = (
       <div className="node-table" role="table" aria-label="Preview">
         {surface.rows.map((row, i) => (
           <div key={i} className="node-table-row" role="row">
@@ -468,10 +619,8 @@ export function BoxSurfaceView({
         )}
       </div>
     );
-  }
-
-  if (surface.kind === "gauges") {
-    return (
+  } else if (surface.kind === "gauges") {
+    body = (
       <div className="node-gauges">
         {surface.items.map((it) => (
           <div key={`${it.label}-${it.value}`} className="gauge-row">
@@ -489,12 +638,22 @@ export function BoxSurfaceView({
         )}
       </div>
     );
+  } else {
+    body = (
+      <div className="node-text">
+        <pre>{surface.preview}</pre>
+        {surface.itemCount > 1 && (
+          <div className="node-more">{surface.itemCount} items</div>
+        )}
+      </div>
+    );
   }
 
+  if (!surface.displayNote) return body;
   return (
-    <div className="node-text">
-      <pre>{surface.preview}</pre>
-      {surface.itemCount > 1 && <div className="node-more">{surface.itemCount} items</div>}
-    </div>
+    <>
+      <div className="display-mismatch-note">{surface.displayNote}</div>
+      {body}
+    </>
   );
 }

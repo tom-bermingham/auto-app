@@ -1221,7 +1221,12 @@ export default function Studio() {
               const role = classifyRole(box, inspect.edges, inspect.publications);
               const detail = roleDetail(role, camera.zoom);
               const purpose = purposeOf(box.app_id);
-              const surface = boxSurface(box, inspect.publications, inspect.boxes);
+              const surface = boxSurface(
+                box,
+                inspect.publications,
+                inspect.boxes,
+                inspect.edges,
+              );
               const cue = compactCue(box, inspect.publications, surface);
               const summary = transformSummary(box);
               const exact = exactView(box, inspect.publications);
@@ -1395,7 +1400,7 @@ export default function Studio() {
                   </div>
 
                   <div
-                    className={`node-preview${surface.kind === "form" || seriesHover ? " is-interactive" : ""}`}
+                    className={`node-preview${surface.kind === "form" || surface.kind === "hour_status" || seriesHover ? " is-interactive" : ""}`}
                     aria-hidden={detail < 0.2}
                   >
                     {summary && role === "intermediary" && (
