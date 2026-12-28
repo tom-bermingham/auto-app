@@ -152,8 +152,10 @@ pub struct Inspect {
 
 @derive(std.Json)
 pub struct CreateBox {
-    pub name: str,
-    pub app_id: str,
+    /// Empty / omitted → `missing_field` on `POST .../boxes` (never `invalid_json`).
+    pub name: str = "",
+    /// Empty / omitted → `missing_field` on `POST .../boxes` (never `invalid_json`).
+    pub app_id: str = "",
     pub pos_x: f64 = 0.0,
     pub pos_y: f64 = 0.0,
     pub config: std.json.Value = .Null,
@@ -174,36 +176,45 @@ pub struct PatchBox {
 
 @derive(std.Json)
 pub struct CreateEdge {
-    pub src_box_id: str,
-    pub dst_box_id: str,
-    pub alias: str,
+    /// Empty / omitted → `missing_field` with `field: "source_id"`.
+    pub src_box_id: str = "",
+    /// Empty / omitted → `missing_field` with `field: "target_id"`.
+    pub dst_box_id: str = "",
+    /// Empty / omitted → defaulted from the source box's name (else id), matching `/spec` ergonomics.
+    pub alias: str = "",
     pub filename: str = "",
 }
 
-/// Field-scoped API error (`unknown_app_id`, `invalid_config`, …).
+/// Unified `/api/v2` JSON error shape (matches `GET /api/v2/schema` `error_shape`).
+/// `error` mirrors `message` for older clients that still read `.error`.
 @derive(std.Json, Eq, Show)
-pub struct FieldError {
-    pub error: str,
+pub struct ApiError {
     pub code: str,
-    pub field: str = "",
+    pub message: str,
+    pub box: Option<str> = .None,
+    pub field: Option<str> = .None,
+    pub error: str = "",
 }
 
-/// `unknown_app_id` includes the allowed catalog.
+/// `unknown_app_id` includes the allowed catalog (plus the unified error fields).
 @derive(std.Json, Eq, Show)
 pub struct AppIdError {
-    pub error: str,
     pub code: str,
-    pub field: str,
+    pub message: str,
+    pub box: Option<str> = .None,
+    pub field: Option<str> = .None,
+    pub error: str = "",
     pub allowed: Vec<str>,
 }
 
 /// One issue inside an `invalid_spec` response / `auto validate` failure.
+/// Uses `box` (not `box_id`) so `/spec` errors match `/api/v2/schema` and single-route errors.
 @derive(std.Json, Eq, Show)
 pub struct SpecIssue {
     pub code: str,
     pub message: str,
-    pub box_id: str = "",
-    pub field: str = "",
+    pub box: Option<str> = .None,
+    pub field: Option<str> = .None,
 }
 
 @derive(std.Json, Eq, Show)
@@ -214,8 +225,10 @@ pub struct InvalidSpecError {
 
 @derive(std.Json, Eq, Show)
 pub struct SpecBox {
-    pub id: str,
-    pub app_id: str,
+    /// Empty / omitted → `missing_field` with `field: "boxes[i].id"` (never `invalid_json`).
+    pub id: str = "",
+    /// Empty / omitted → `missing_field` with `field: "boxes[i].app_id"`.
+    pub app_id: str = "",
     pub title: str = "",
     pub config: std.json.Value = .Null,
     pub x: Option<f64> = .None,
@@ -280,7 +293,8 @@ pub struct CreateThread {
 
 @derive(std.Json)
 pub struct PostMessage {
-    pub message: str,
+    /// Empty / omitted → `missing_field` with `field: "message"`.
+    pub message: str = "",
     pub model: str = "openrouter/auto",
 }
 

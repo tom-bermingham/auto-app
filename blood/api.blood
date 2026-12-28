@@ -32,35 +32,60 @@ const GET_SCHEMA: u32 = 27
 const HEARTBEAT_MS: u64 = 15_000
 const WEB_DIST: str = "web/dist"
 
+/// Unified `{ code, message, box, field, error }` JSON for every 400/404/409 (and other) API error.
+priv fn api_err(status: u16, code: str, message: str, box_ref: Option<str>, field: Option<str>) -> http.Response {
+    http.Response.json(status, auto.model.ApiError {
+        code: code.clone(),
+        message: message.clone(),
+        box: box_ref.clone(),
+        field: field.clone(),
+        error: message.clone(),
+    })
+}
+
 priv fn refuse(status: u16, code: str, message: str) -> http.Response {
-    http.Response.error_json(status, code, message)
+    api_err(status, code, message, .None, .None)
 }
 
 priv fn field_err(status: u16, code: str, message: str, field: str) -> http.Response {
-    http.Response.json(status, auto.model.FieldError {
-        error: message.clone(),
-        code: code.clone(),
-        field: field.clone(),
-    })
+    api_err(status, code, message, .None, .Some(field.clone()))
+}
+
+priv fn missing_field(field: str, message: str) -> http.Response {
+    field_err(400, "missing_field", message, field)
 }
 
 priv fn app_id_err(message: str) -> http.Response {
     http.Response.json(400, auto.model.AppIdError {
-        error: message.clone(),
         code: "unknown_app_id",
-        field: "app_id",
+        message: message.clone(),
+        box: .None,
+        field: .Some("app_id"),
+        error: message.clone(),
         allowed: auto.spec.allowed_app_ids(),
     })
 }
 
 priv fn db_err(e: sql.Error) -> http.Response needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("auto: database error: $e")
-    http.Response.error_json(500, "store_error", "database error")
+    refuse(500, "store_error", "database error")
 }
 
 priv fn model_err(e: auto.model.Error) -> http.Response {
-    let status: u16 = if e.code == "not_found" { 404 } else if e.code == "invalid_name" { 400 } else { 400 }
-    http.Response.error_json(status, e.code.clone(), e.message.clone())
+    let status: u16 = if e.code == "not_found" || e.code == "unknown_example" {
+        404
+    } else if e.code == "proposal_stale" {
+        409
+    } else if e.code == "invalid_name" {
+        400
+    } else {
+        400
+    }
+    api_err(status, e.code.clone(), e.message.clone(), .None, .None)
+}
+
+priv fn model_err_code(code: str, message: str) -> http.Response {
+    model_err(auto.model.err(code, message))
 }
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
@@ -85,18 +110,29 @@ priv fn create_project(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.CreateProject>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    let example = draft.example.trim()
+    // Validate example before any SQLite insert so unknown ids leave zero ghost rows.
+    if !auto.apps.is_known_example(example) {
+        return api_err(
+            404,
+            "unknown_example",
+            "unknown example '${example}'",
+            .None,
+            .Some("example"),
+        )
+    }
     try {
         let name = draft.name.trim()
         let name = if name.is_empty() {
-            auto.apps.example_display_name(draft.example) ?? name.clone()
+            auto.apps.example_display_name(example) ?? name.clone()
         } else {
             name.clone()
         }
         let project = auto.store.create_project(name, "")?
-        let seeded = auto.apps.seed_example(move project, draft.example)?
+        let seeded = auto.apps.seed_example(move project, example)?
         http.Response.json(201, seeded)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -116,7 +152,7 @@ priv fn inspect(req: http.Request, project_id: str) -> http.Response needs { sql
         let at = query_param(req, "at")
         http.Response.json(200, auto.store.inspect_at(project_id, at)?)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -125,8 +161,16 @@ priv fn create_box(req: http.Request, project_id: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.CreateBox>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
-    if !auto.spec.is_known_app_id(draft.app_id) {
-        return app_id_err("unknown app_id '${draft.app_id}'")
+    let name = draft.name.trim()
+    let app_id = draft.app_id.trim()
+    if name.is_empty() {
+        return missing_field("name", "name is required")
+    }
+    if app_id.is_empty() {
+        return missing_field("app_id", "app_id is required")
+    }
+    if !auto.spec.is_known_app_id(app_id) {
+        return app_id_err("unknown app_id '${app_id}'")
     }
     if !auto.spec.config_is_object(draft.config) {
         return field_err(400, "invalid_config", "config must be a JSON object", "config")
@@ -134,11 +178,11 @@ priv fn create_box(req: http.Request, project_id: str) -> http.Response
     try {
         let _ = require_project(project_id)?
         let cfg = if draft.config.is_null() { std.json.object().finish() } else { draft.config.clone() }
-        let node = auto.store.create_box(project_id, draft.name, draft.app_id, draft.pos_x, draft.pos_y, cfg)?
+        let node = auto.store.create_box(project_id, name, app_id, draft.pos_x, draft.pos_y, cfg)?
         let _ = auto.store.append_event(project_id, "box.created", node.id, "Created ${node.name}")?
         http.Response.json(201, node)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -187,7 +231,7 @@ priv fn patch_box(req: http.Request, project_id: str, box_id: str) -> http.Respo
         let inspect = auto.store.build_inspect(project_id)?
         http.Response.json(200, auto.model.BoxMutationResult { box: updated, inspect })
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         auto.engine.RunError { message } => refuse(400, "propagate_failed", message),
         e => db_err(e),
     }
@@ -213,7 +257,7 @@ priv fn duplicate_box(project_id: str, box_id: str) -> http.Response
         })
         http.Response.json(201, auto.model.BoxMutationResult { box: node, inspect })
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -228,7 +272,7 @@ priv fn box_history(req: http.Request, project_id: str, box_id: str) -> http.Res
         let limit = std.num.parse_i64(limit_text) catch { _ => 25 }
         http.Response.json(200, auto.store.box_history(project_id, box_id, limit)?)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -244,7 +288,7 @@ priv fn delete_box(project_id: str, box_id: str) -> http.Response
         let _ = auto.store.append_event(project_id, "box.deleted", box_id, "Deleted box")?
         http.Response.no_content()
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -257,24 +301,42 @@ priv fn edge_model_err(code: str, message: str) -> http.Response {
         return field_err(404, "box_not_found", message, "to_box_id")
     }
     if code == "self_loop" {
-        return http.Response.json(400, auto.model.FieldError { error: message.clone(), code: "self_loop", field: "" })
+        return refuse(400, "self_loop", message)
     }
     if code == "duplicate_edge" {
-        return http.Response.json(409, auto.model.FieldError { error: message.clone(), code: "duplicate_edge", field: "" })
+        return refuse(409, "duplicate_edge", message)
     }
     if code == "cycle_detected" {
-        return http.Response.json(400, auto.model.FieldError { error: message.clone(), code: "cycle_detected", field: "" })
+        return refuse(400, "cycle_detected", message)
     }
-    http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message)
+    model_err_code(code, message)
 }
 
 priv fn create_edge(req: http.Request, project_id: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.CreateEdge>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    let src = draft.src_box_id.trim()
+    let dst = draft.dst_box_id.trim()
+    if src.is_empty() {
+        return missing_field("source_id", "source_id is required")
+    }
+    if dst.is_empty() {
+        return missing_field("target_id", "target_id is required")
+    }
     try {
         let _ = require_project(project_id)?
-        let edge = auto.store.create_edge(project_id, draft.src_box_id, draft.dst_box_id, draft.alias, draft.filename)?
+        let alias = draft.alias.trim()
+        let alias = if alias.is_empty() {
+            let .Some(src_box) = auto.store.get_box_node(project_id, src)? else {
+                return field_err(404, "box_not_found", "source box not found", "from_box_id")
+            }
+            // Match /spec ergonomics: default alias from source title/name, else id.
+            if !src_box.name.is_empty() { src_box.name.clone() } else { src_box.id.clone() }
+        } else {
+            alias.clone()
+        }
+        let edge = auto.store.create_edge(project_id, src, dst, alias, draft.filename)?
         let _ = auto.store.append_event(project_id, "edge.created", "", "Connected ${edge.alias}")?
         http.Response.json(201, edge)
     } catch {
@@ -289,7 +351,7 @@ priv fn get_spec(project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio
         let _ = require_project(project_id)?
         http.Response.json(200, auto.spec.export_spec(project_id)?)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -300,6 +362,13 @@ priv fn put_spec(req: http.Request, project_id: str) -> http.Response
     let draft = try { req.json<auto.model.ProjectSpec>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
     let issues = auto.spec.validate_spec(draft)
     if !issues.is_empty() {
+        // Surface missing_field as the unified single-error shape (never invalid_json).
+        for i in 0..issues.len() {
+            let .Some(iss) = issues.get_cloned(i) else { continue }
+            if iss.code == "missing_field" {
+                return api_err(400, iss.code, iss.message, iss.box, iss.field)
+            }
+        }
         return http.Response.json(400, auto.model.InvalidSpecError { errors: issues })
     }
     try {
@@ -314,7 +383,7 @@ priv fn put_spec(req: http.Request, project_id: str) -> http.Response
                 }
                 return http.Response.json(400, parsed)
             }
-            http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message)
+            model_err_code(code, message)
         }
         auto.engine.RunError { message } => refuse(400, "apply_failed", message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
@@ -337,7 +406,7 @@ priv fn delete_edge(project_id: str, edge_id: str) -> http.Response
         let _ = auto.store.append_event(project_id, "edge.deleted", "", "Deleted edge")?
         http.Response.no_content()
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -351,7 +420,7 @@ priv fn run_box(req: http.Request, project_id: str, box_id: str) -> http.Respons
         let result = auto.engine.run_box(project_id, box_id, payload)?
         http.Response.json(200, result)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         auto.engine.RunError { message } => refuse(400, "run_failed", message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
@@ -366,7 +435,7 @@ priv fn get_proposal(project_id: str, proposal_id: str) -> http.Response needs {
         }
         http.Response.json(200, p)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -379,10 +448,7 @@ priv fn apply_proposal(project_id: str, proposal_id: str) -> http.Response
         let p = auto.store.apply_proposal(project_id, proposal_id)?
         http.Response.json(200, p)
     } catch {
-        auto.model.Error { code, message } => {
-            let status: u16 = if code == "not_found" { 404 } else if code == "proposal_stale" { 409 } else { 400 }
-            http.Response.error_json(status, code, message)
-        },
+        auto.model.Error { code, message } => model_err_code(code, message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -393,7 +459,7 @@ priv fn history(project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio 
         let _ = require_project(project_id)?
         http.Response.json(200, auto.store.list_history(project_id)?)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -403,7 +469,7 @@ priv fn list_threads(project_id: str) -> http.Response needs { sql.Db, std.sys.S
         let _ = require_project(project_id)?
         http.Response.json(200, auto.store.list_threads(project_id)?)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -416,7 +482,7 @@ priv fn create_thread(req: http.Request, project_id: str) -> http.Response
         let _ = require_project(project_id)?
         http.Response.json(201, auto.store.create_thread(project_id, draft.title)?)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -430,7 +496,7 @@ priv fn get_thread(project_id: str, tid: str) -> http.Response needs { sql.Db, s
         }
         http.Response.json(200, detail)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         e => db_err(e),
     }
 }
@@ -439,12 +505,15 @@ priv fn post_message(req: http.Request, project_id: str, tid: str) -> http.Respo
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.PostMessage>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    if draft.message.trim().is_empty() {
+        return missing_field("message", "message is required")
+    }
     try {
         let _ = require_project(project_id)?
         let body = auto.assistant.post_message_sse(project_id, tid, draft.message, draft.model)?
         http.Response.text(200, body).with_content_type("text/event-stream")
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => model_err_code(code, message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -556,7 +625,7 @@ priv fn open_events(meta: http.RequestMeta, req: http.Request, project_id: str) 
     needs { sql.Db, http.SseHub, std.sys.Stdio }
 {
     let project = try { require_project(project_id)? } catch {
-        auto.model.Error { code, message } => return .Reply(http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message)),
+        auto.model.Error { code, message } => return .Reply(model_err_code(code, message)),
         e => return .Reply(db_err(e)),
     }
     let after_text = query_param(req, "after") ?? "0"
