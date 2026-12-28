@@ -30,27 +30,25 @@
 .v-ui a {
   background: transparent;
   color: inherit;
-  border-radius: 12px;
+  border-radius: 11px;
   gap: 6px;
   white-space: normal;
   font-size: 13px;
   font-weight: 490;
   line-height: 1.26;
-  min-height: 36px;
-  padding: 7px 10px;
+  min-height: 34px;
+  padding: 6px 10px;
   text-align: left;
 }
 .v-ui button:hover,
 .v-ui a:hover {
-  background: #3641520c;
+  background: rgba(45, 62, 80, 0.06);
 }
 .v-ui button.v-primary,
 .v-ui button.primary {
-  background: linear-gradient(180deg, #383e43, #171b1f);
-  color: white;
-  box-shadow:
-    inset 0 1px 1px #fff4,
-    0 3px 7px #14272f1c;
+  background: linear-gradient(180deg, #2f3640, #1b2026);
+  color: #fbfbfa;
+  box-shadow: 0 3px 8px -3px rgba(27, 32, 38, 0.25);
 }
 .v-ui .v-error {
   color: #953c20;
@@ -101,16 +99,12 @@
 .v-menu {
   z-index: 9;
   position: fixed;
-  box-shadow:
-    inset 0 1px 1px white,
-    inset 0 -1px 2px #53667820,
-    0 1px 2px #45576716,
-    0 24px 48px -8px #25416520;
-  backdrop-filter: blur(25px);
-  background: linear-gradient(115deg, #ffffffed, #eef4f7e6 86%, #fff7f3ed);
-  border: 1px solid white;
-  border-radius: 24px;
-  padding: 15px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
+  background: linear-gradient(125deg, rgba(255, 255, 255, 0.9), rgba(242, 246, 248, 0.86) 84%, rgba(255, 248, 243, 0.88));
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  border-radius: 20px;
+  padding: 14px;
 }
 .v-menu {
   position: absolute;
@@ -120,8 +114,8 @@
   max-height: 60vh;
   overflow: auto;
   display: grid;
-  padding: 9px;
-  border-radius: 16px;
+  padding: 7px;
+  border-radius: 15px;
 }
 .v-menu > button {
   justify-content: space-between;
@@ -192,7 +186,8 @@
   overflow: auto;
   z-index: 7;
   background:
-    radial-gradient(ellipse at 10% 85%, #e4edf1, transparent 42%), #f6f6f4;
+    radial-gradient(ellipse at 12% 88%, rgba(220, 232, 239, 0.55), transparent 46%),
+    #f6f5f2;
   padding: clamp(20px, 4vw, 85px) max(32px, calc(50vw - 510px));
 }
 .v-focus .v-body {
@@ -255,11 +250,12 @@
 }
 .v-detail {
   position: relative;
-  background: #ffffffbf;
-  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.72);
+  border: none;
+  border-radius: 13px;
   padding: 10px;
   margin-top: 12px;
-  box-shadow: 0 1px 1px #53606c0c;
+  box-shadow: 0 2px 6px rgba(45, 62, 80, 0.05);
 }
 .v-detail > div {
   display: flex;
@@ -354,8 +350,9 @@
   padding: max(22px, env(safe-area-inset-top)) 20px
     calc(100px + env(safe-area-inset-bottom));
   background:
-    radial-gradient(ellipse at 6% 100%, #d9e5ed, transparent 52%),
-    radial-gradient(ellipse at 85% 0%, #f7ebe3, transparent 52%), #f6f6f4;
+    radial-gradient(ellipse at 6% 100%, rgba(217, 229, 237, 0.55), transparent 52%),
+    radial-gradient(ellipse at 85% 0%, rgba(247, 235, 227, 0.5), transparent 52%),
+    #f6f5f2;
 }
 .v-mobile p {
   white-space: pre-line;
@@ -382,10 +379,10 @@
   left: 10px;
   right: 10px;
   bottom: max(10px, env(safe-area-inset-bottom));
-  background: #ffffffea;
-  border: 1px solid #fff;
-  backdrop-filter: blur(30px);
-  border-radius: 24px;
+  background: var(--surface);
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  backdrop-filter: blur(14px);
+  border-radius: 22px;
   padding: 6px;
   display: flex;
   gap: 4px;

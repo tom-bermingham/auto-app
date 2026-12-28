@@ -111,7 +111,10 @@ export default function Studio({ session }: { session: any }) {
   const pointer = useRef({ x: innerWidth / 2, y: 200 });
   const [wire, tap] = useState("");
   const [editing, edit] = useState(""),
-    [ready, loaded] = useState("");
+    [ready, loaded] = useState(""),
+    [hoverEdge, setHoverEdge] = useState(""),
+    [addMenu, setAddMenu] = useState<any>(null),
+    [addHover, setAddHover] = useState<any>(null);
   const addressFor = (id: string, key: string) =>
     id ? "/projects/" + id + (key ? "/views/" + key : "/canvas") : "/";
   const focusView = (key: string) => {
@@ -121,6 +124,8 @@ export default function Studio({ session }: { session: any }) {
   };
   useEffect(() => {
     edit("");
+    setAddMenu(null);
+    setHoverEdge("");
   }, [pid, selected, at]);
   useEffect(() => {
     document.documentElement.classList.toggle("spatial", !!pid);
@@ -156,6 +161,14 @@ export default function Studio({ session }: { session: any }) {
       .catch(warn);
   }
   const lock = !!at || viewer;
+  useEffect(() => {
+    const onAdd = (e: Event) => {
+      if (lock) return;
+      setAddMenu((e as CustomEvent).detail);
+    };
+    window.addEventListener("auto-add", onAdd);
+    return () => window.removeEventListener("auto-add", onAdd);
+  }, [lock]);
   const refresh = () => bump((t) => t + 1);
   const [proposalOverlay, setProposalOverlay] = useState<any>(null);
   const syncLive = async () => {
@@ -275,6 +288,12 @@ export default function Studio({ session }: { session: any }) {
           break;
         case "edge":
           tap(v);
+          break;
+        case "hover":
+          setHoverEdge(v?.part === "edge" ? v.id : "");
+          break;
+        case "add":
+          if (!lock) setAddMenu(v);
           break;
         case "expand":
           if (lock)
@@ -401,6 +420,11 @@ export default function Studio({ session }: { session: any }) {
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        if (addMenu) {
+          e.preventDefault();
+          setAddMenu(null);
+          return;
+        }
         if (document.querySelector(".pop > .pop-panel")) return;
         e.preventDefault();
         if (editing) edit("");
@@ -412,7 +436,7 @@ export default function Studio({ session }: { session: any }) {
     }
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [modal, editing, wire]);
+  }, [modal, editing, wire, addMenu]);
   const add = (a: any) => {
     const e = engine.current;
     if (!e || lock) return;
@@ -427,6 +451,53 @@ export default function Studio({ session }: { session: any }) {
       y += 145;
     e.command({ op: "create_box", app_id: a.id, x, y });
     close();
+  };
+  const placeInSitu = async (a: any) => {
+    const menu = addMenu;
+    const e = engine.current;
+    setAddMenu(null);
+    setAddHover(null);
+    if (!menu || !e || lock || !pid) return;
+    try {
+      const created = await api("projects/" + pid + "/boxes", "POST", {
+        app_id: a.id,
+        name: a.name,
+        pos_x: Math.round(menu.x),
+        pos_y: Math.round(menu.y),
+      });
+      const newId = created?.box?.id;
+      if (!newId) return;
+      await syncLive();
+      const edgeDef = (srcId: string, dstId: string) => {
+        const src = e.space.boxes.get(srcId);
+        const signal = src?.app_id === "timer";
+        return {
+          op: "create_edge",
+          source_box_id: srcId,
+          dest_box_id: dstId,
+          source_port: signal
+            ? "tick"
+            : src?.app_id === "publish_files"
+              ? "manifest"
+              : "out",
+          dest_port: signal ? "trigger" : "in",
+          kind: signal ? "trigger" : "data",
+        };
+      };
+      if ((menu.mode === "wire" || menu.mode === "outlet") && menu.from) {
+        e.command(edgeDef(menu.from, newId));
+      } else if (menu.mode === "edge" && menu.edge) {
+        const oldEdge = e.space.edges.get(menu.edge);
+        if (oldEdge) {
+          e.command({ op: "delete_edge", edge_id: oldEdge.id });
+          e.command(edgeDef(oldEdge.source_box_id, newId));
+          e.command(edgeDef(newId, oldEdge.dest_box_id));
+        }
+      }
+      e.select(newId);
+    } catch (err) {
+      warn(err);
+    }
   };
   const mode = modal?.title;
   const edge = wire && graph?.edges.find((e: any) => e.id === wire);
@@ -613,7 +684,7 @@ export default function Studio({ session }: { session: any }) {
             <Popover
               title="Add a tool"
               align="right"
-              className="new-btn"
+              className="new-btn quiet-add"
               panel="tools-panel"
               label={
                 <>
@@ -684,6 +755,35 @@ export default function Studio({ session }: { session: any }) {
             enable={enable}
             expanded={!!editing}
           />
+          {!lock && !addMenu && (hoverEdge || wire) && engine.current && (
+            <EdgeInsertButton
+              edgeId={hoverEdge || wire}
+              engine={engine.current}
+              onInsert={(detail: any) => {
+                tap("");
+                setAddMenu(detail);
+              }}
+            />
+          )}
+          {addMenu && engine.current && (
+            <>
+              <AddGhost
+                menu={addMenu}
+                app={addHover}
+                engine={engine.current}
+              />
+              <AddPopover
+                menu={addMenu}
+                apps={apps}
+                onHover={setAddHover}
+                onPick={placeInSitu}
+                onClose={() => {
+                  setAddMenu(null);
+                  setAddHover(null);
+                }}
+              />
+            </>
+          )}
           {proposalOverlay && engine.current && (
             <ProposalOverlay
               overlay={proposalOverlay}
@@ -1244,6 +1344,248 @@ function ProposalOverlay({ overlay, graph, engine }: any) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+const toolHints: Record<string, string> = {
+  input_form: "Collect input",
+  asset_table: "Files or rows",
+  fetch_data: "Read source",
+  transform_data: "Shape data",
+  ai_prompt: "Ask a model",
+  ai_search: "Search & find",
+  publish_files: "Share output",
+  timer: "Schedule",
+};
+
+function EdgeInsertButton({ edgeId, engine, onInsert }: any) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const locate = () => {
+      const el = ref.current;
+      const e = engine.space.edges.get(edgeId);
+      const c = engine.space.curves.get(edgeId);
+      if (!el || !e || !c) {
+        if (el) el.style.opacity = "0";
+        return;
+      }
+      const wx = (c[0] + c[6] + 3 * (c[2] + c[4])) / 8;
+      const wy = (c[1] + c[7] + 3 * (c[3] + c[5])) / 8;
+      const p = engine.camera.screen({ x: wx, y: wy });
+      el.style.left = Math.round(p.x) + "px";
+      el.style.top = Math.round(p.y) + "px";
+      el.style.opacity = "1";
+    };
+    engine.canvas.addEventListener("worldchange", locate);
+    locate();
+    return () => engine.canvas.removeEventListener("worldchange", locate);
+  }, [edgeId, engine]);
+  return (
+    <button
+      ref={ref}
+      type="button"
+      className="edge-insert"
+      title="Insert step"
+      aria-label="Insert step on connection"
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        const c = engine.space.curves.get(edgeId);
+        if (!c) return;
+        const wx = (c[0] + c[6] + 3 * (c[2] + c[4])) / 8;
+        const wy = (c[1] + c[7] + 3 * (c[3] + c[5])) / 8;
+        const r = e.currentTarget.getBoundingClientRect();
+        onInsert({
+          mode: "edge",
+          edge: edgeId,
+          x: wx - 111,
+          y: wy - 54,
+          screen: { x: r.left + r.width / 2 + 16, y: r.top + r.height / 2 },
+        });
+      }}
+    >
+      <Plus size={12} strokeWidth={2.2} />
+    </button>
+  );
+}
+
+function AddGhost({ menu, app, engine }: any) {
+  const [, redraw] = useState(0);
+  useEffect(() => {
+    const bump = () => redraw((n) => n + 1);
+    engine.canvas.addEventListener("worldchange", bump);
+    return () => engine.canvas.removeEventListener("worldchange", bump);
+  }, [engine]);
+
+  const c = engine.camera;
+  const W = 222,
+    H = 108;
+  const dest = c.screen({ x: menu.x, y: menu.y });
+  const curve = (p1: { x: number; y: number }, p2: { x: number; y: number }) => {
+    const dx = Math.max(36 * c.z, Math.abs(p2.x - p1.x) * 0.45);
+    return `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`;
+  };
+
+  let srcWire: string | null = null;
+  let dstWire: string | null = null;
+  if ((menu.mode === "wire" || menu.mode === "outlet") && menu.from) {
+    const b = engine.space.bounds.get(menu.from);
+    if (b) {
+      srcWire = curve(
+        c.screen({ x: b.x + W, y: b.y + H / 2 }),
+        c.screen({ x: menu.x, y: menu.y + H / 2 }),
+      );
+    }
+  } else if (menu.mode === "edge" && menu.edge) {
+    const e = engine.space.edges.get(menu.edge);
+    if (e) {
+      const sb = engine.space.bounds.get(e.source_box_id);
+      const db = engine.space.bounds.get(e.dest_box_id);
+      if (sb)
+        srcWire = curve(
+          c.screen({ x: sb.x + W, y: sb.y + H / 2 }),
+          c.screen({ x: menu.x, y: menu.y + H / 2 }),
+        );
+      if (db)
+        dstWire = curve(
+          c.screen({ x: menu.x + W, y: menu.y + H / 2 }),
+          c.screen({ x: db.x, y: db.y + H / 2 }),
+        );
+    }
+  }
+
+  return (
+    <div className="add-ghost-layer" aria-hidden="true">
+      {(srcWire || dstWire) && (
+        <svg width="100%" height="100%">
+          {srcWire && <path d={srcWire} className="add-ghost-wire" />}
+          {dstWire && <path d={dstWire} className="add-ghost-wire" />}
+        </svg>
+      )}
+      <div
+        className={"add-ghost-node" + (app ? " named" : "")}
+        style={{
+          transform: `translate3d(${dest.x}px, ${dest.y}px, 0) scale(${c.z})`,
+        }}
+      >
+        {app && <strong>{app.name}</strong>}
+      </div>
+    </div>
+  );
+}
+
+function AddPopover({ menu, apps, onHover, onPick, onClose }: any) {
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const ref = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const q = query.trim().toLowerCase();
+  const items = apps.filter(
+    (a: any) =>
+      !q ||
+      a.name.toLowerCase().includes(q) ||
+      (toolHints[a.id] || "").toLowerCase().includes(q),
+  );
+  const clamped = items.length ? Math.min(active, items.length - 1) : 0;
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+  useEffect(() => {
+    onHover(items[clamped] || null);
+  }, [clamped, items.length, query]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const place = () => {
+      const w = el.offsetWidth || 236;
+      const h = el.offsetHeight || 280;
+      let left = menu.screen.x;
+      let top = menu.screen.y - 16;
+      let originX = "0%";
+      let originY = "16px";
+      if (left + w > innerWidth - 16) {
+        left = menu.screen.x - w - 12;
+        originX = "100%";
+      }
+      if (top + h > innerHeight - 108) {
+        top = Math.max(16, menu.screen.y - h + 16);
+        originY = "calc(100% - 16px)";
+      }
+      el.style.left = Math.max(14, left) + "px";
+      el.style.top = Math.max(14, top) + "px";
+      el.style.transformOrigin = `${originX} ${originY}`;
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [menu.screen.x, menu.screen.y]);
+  useEffect(() => {
+    const away = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) onClose();
+    };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [onClose]);
+
+  return (
+    <div
+      ref={ref}
+      className="add-pop"
+      role="dialog"
+      aria-label="Add step"
+      onPointerDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (items.length) setActive((clamped + 1) % items.length);
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (items.length) setActive((clamped - 1 + items.length) % items.length);
+        } else if (e.key === "Enter" && items[clamped]) {
+          e.preventDefault();
+          onPick(items[clamped]);
+        }
+      }}
+    >
+      <input
+        ref={inputRef}
+        className="add-pop-input"
+        placeholder="Search or add…"
+        aria-label="Filter tools"
+        value={query}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setActive(0);
+        }}
+      />
+      <div className="add-pop-list">
+        {items.length > 0 && (
+          <div
+            className="add-pop-pill"
+            style={{ transform: `translateY(${clamped * 36}px)` }}
+          />
+        )}
+        {items.map((a: any, i: number) => {
+          const Icon = icons[a.id] || Box;
+          return (
+            <button
+              key={a.id}
+              type="button"
+              className={"add-pop-row" + (i === clamped ? " active" : "")}
+              onPointerEnter={() => setActive(i)}
+              onClick={() => onPick(a)}
+            >
+              <Icon size={15} strokeWidth={1.75} />
+              <span>{a.name}</span>
+              <small>{toolHints[a.id] || ""}</small>
+            </button>
+          );
+        })}
+        {!items.length && <div className="add-pop-empty">No matches</div>}
+      </div>
     </div>
   );
 }

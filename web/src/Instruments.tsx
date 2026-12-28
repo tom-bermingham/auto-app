@@ -9,6 +9,7 @@ import {
   TriangleAlert,
   PanelsTopLeft,
   Play,
+  Plus,
   Ellipsis,
   Power,
   Table2,
@@ -321,7 +322,7 @@ function Face({
       : app === "fetch_data"
         ? cfg.url
         : app === "transform_data"
-          ? cfg.output_filename || "Choose a rule"
+          ? cfg.output_filename || "Set a rule"
           : dial
             ? cfg.calendar?.zone?.replaceAll("_", " ") || "Interval"
             : pub
@@ -342,9 +343,9 @@ function Face({
       ? "Row 2 · Mill Bridge reported “offline”."
       : fail;
   const status = failed
-    ? "Needs attention"
+    ? "Needs a look"
     : st === 4
-      ? "Working…"
+      ? "Running"
       : st === 3
         ? "Waiting for review"
         : st === 2
@@ -383,6 +384,30 @@ function Face({
     >
       {app !== "timer" && <i className="inlet" />}
       <i className="outlet" />
+      {selected && !lock && !expanded && (
+        <button
+          type="button"
+          className="outlet-add"
+          title="Add next step"
+          aria-label={"Add step after " + b.name}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            const r = engine.space.bounds.get(b.id);
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (!r) return;
+            ask("auto-add", {
+              mode: "outlet",
+              from: b.id,
+              x: r.x + 222 + 88,
+              y: r.y,
+              screen: { x: rect.right + 10, y: rect.top + rect.height / 2 },
+            });
+          }}
+        >
+          <Plus size={12} strokeWidth={2.2} />
+        </button>
+      )}
       <div className="face">
         {dial ? (
           <Dial
@@ -459,7 +484,7 @@ function Face({
           onPointerDown={(e) => e.stopPropagation()}
         >
           {failed && (
-            <p role="alert">{reason || "Open it to see what happened."}</p>
+            <p role="alert">{reason || "Open to see what went wrong."}</p>
           )}
           {!b.enabled && !failed && hasEffects(b) && effect(b) && (
             <p>{effect(b)}</p>

@@ -44,6 +44,7 @@ export class Controller {
   private spaceDown = false;
   private pointers = new Map<number, Point>();
   private lastSend = -Infinity;
+  private lastScreen?: Point;
   private restore: () => void;
 
   constructor(d: Delegate) {
@@ -67,6 +68,7 @@ export class Controller {
     c.addEventListener("pointermove", this.move, options);
     c.addEventListener("pointerup", this.up, options);
     c.addEventListener("pointercancel", this.cancel, options);
+    c.addEventListener("dblclick", this.dblclick, options);
     c.addEventListener(
       "lostpointercapture",
       (e) => {
@@ -79,6 +81,7 @@ export class Controller {
       () => {
         if (!this.gesture && d.ui.hover.id) {
           d.ui.hover = { id: "", part: "" };
+          d.emit("hover", d.ui.hover);
           d.dirty();
         }
       },
@@ -264,6 +267,7 @@ export class Controller {
       }
     if (ui.guideX != null) dx += sx;
     if (ui.guideY != null) dy += sy;
+    ui.dragId = g.id;
     for (const [id, b] of g.origins)
       if (space.boxes.has(id)) space.move(id, { x: b.x + dx, y: b.y + dy });
   }
@@ -289,10 +293,24 @@ export class Controller {
       break;
     }
   }
+  private dblclick = (e: MouseEvent) => {
+    if (this.d.locked) return;
+    const screen = this.point(e);
+    const p = this.d.camera.world(screen);
+    const hit = this.d.space.hit(p, this.radius());
+    if (hit.id) return;
+    this.d.emit("add", {
+      mode: "canvas",
+      x: p.x - W / 2,
+      y: p.y - H / 2,
+      screen: { x: e.clientX, y: e.clientY },
+    });
+  };
   private move = (e: PointerEvent) => {
     const { camera, space, canvas, ui } = this.d,
       g = this.gesture;
     const screen = this.point(e);
+    this.lastScreen = screen;
     if (this.pointers.has(e.pointerId)) {
       if (this.pointers.size >= 2) {
         this.pinch(e.pointerId, screen);
@@ -328,6 +346,7 @@ export class Controller {
               : "default";
       if (hit.id !== ui.hover.id || hit.part !== ui.hover.part) {
         ui.hover = hit;
+        this.d.emit("hover", hit);
         this.d.dirty();
       }
     }
@@ -344,10 +363,23 @@ export class Controller {
       g = this.gesture;
     if (!g) return;
     this.gesture = undefined;
-    if (g.kind === "wire" && ui.wire?.snap && save) {
-      const cmd = space.link(g.id, ui.wire.snap);
-      if (typeof cmd === "string") this.d.emit("error", cmd);
-      else this.d.command(cmd);
+    if (g.kind === "wire" && save) {
+      if (ui.wire?.snap) {
+        const cmd = space.link(g.id, ui.wire.snap);
+        if (typeof cmd === "string") this.d.emit("error", cmd);
+        else this.d.command(cmd);
+      } else if (g.moved && ui.wire && !this.d.locked) {
+        const rect = this.d.canvas.getBoundingClientRect();
+        const s = this.d.camera.screen(ui.wire.target);
+        this.d.emit("add", {
+          mode: "wire",
+          from: g.id,
+          x: ui.wire.target.x,
+          y: ui.wire.target.y - H / 2,
+          target: ui.wire.target,
+          screen: { x: rect.left + s.x, y: rect.top + s.y },
+        });
+      }
     }
     if (g.kind === "box" && g.moved) {
       if (save) {
@@ -367,7 +399,7 @@ export class Controller {
       if (!save) ui.selected = g.previous;
       this.selection();
     }
-    ui.wire = ui.marquee = ui.guideX = ui.guideY = undefined;
+    ui.wire = ui.marquee = ui.guideX = ui.guideY = ui.dragId = undefined;
     this.d.canvas.style.cursor = "default";
     this.d.presence();
     this.d.dirty();
@@ -428,7 +460,17 @@ export class Controller {
       this.keyboardTarget(1);
     } else if (key === "enter" && id) this.d.emit("open", id);
     else if (key === "f" || key === "0") this.d.fit();
-    else if (key === "+" || key === "=" || key === "-")
+    else if (key === "/" && !this.d.locked) {
+      const rect = canvas.getBoundingClientRect();
+      const s = this.lastScreen ?? { x: camera.w / 2, y: camera.h / 2 };
+      const p = camera.world(s);
+      this.d.emit("add", {
+        mode: "canvas",
+        x: p.x - W / 2,
+        y: p.y - H / 2,
+        screen: { x: rect.left + s.x, y: rect.top + s.y },
+      });
+    } else if (key === "+" || key === "=" || key === "-")
       this.d.zoom(key === "-" ? 0.8 : 1.25);
     else if (key === "delete" || key === "backspace") {
       if (ui.edge) this.d.command({ op: "delete_edge", edge_id: ui.edge });

@@ -12,27 +12,33 @@
     "Segoe UI",
     sans-serif;
   color-scheme: light;
-  color: #1b2026;
-  background: #f6f6f4;
-  --muted: #53606c;
-  --line: #192b3e1b;
-  --ink: #1b2026;
-  --quiet: #ecf0f3;
-  --signal: #eb5629;
+  color: #1f252c;
+  background: #f6f5f2;
+  --muted: #5c6773;
+  --line: rgba(31, 37, 44, 0.08);
+  --line-active: rgba(31, 37, 44, 0.14);
+  --surface: rgba(255, 255, 255, 0.88);
+  --surface-2: rgba(242, 241, 237, 0.84);
+  --ink: #1f252c;
+  --quiet: #ecebe6;
+  --signal: #d95128;
   --shadow:
-    0 13px 38px -10px #34465c24, 0 2px 6px #1727350e, inset 0 1px 1px #fff;
-  letter-spacing: -0.02em;
+    0 12px 32px -12px rgba(45, 62, 80, 0.14),
+    0 2px 6px rgba(31, 37, 44, 0.04),
+    0 0 0 1px rgba(31, 37, 44, 0.06);
+  letter-spacing: -0.018em;
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
 }
 * {
-  scrollbar-color: #a5b0bb transparent;
+  scrollbar-color: rgba(31, 37, 44, 0.18) transparent;
 }
 body {
   min-height: 100dvh;
   background:
-    radial-gradient(ellipse at 18% 104%, #dce7ed, transparent 58%),
-    radial-gradient(ellipse at 90% 105%, #f7e5da, transparent 40%), #f6f6f4;
+    radial-gradient(ellipse at 16% 102%, rgba(217, 230, 237, 0.55), transparent 56%),
+    radial-gradient(ellipse at 90% 104%, rgba(246, 226, 214, 0.45), transparent 44%),
+    #f6f5f2;
 }
 button,
 a,
@@ -43,13 +49,13 @@ select {
 }
 button,
 a {
-  background: #e8ecee;
-  border-radius: 10px;
-  color: #20252b;
+  background: rgba(31, 37, 44, 0.05);
+  border-radius: 11px;
+  color: #1f252c;
   transition:
-    background 0.16s,
-    transform 0.16s,
-    box-shadow 0.16s;
+    background 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 button:hover,
 a:hover,
@@ -58,34 +64,34 @@ button.active,
 header button:hover,
 nav button:hover,
 .row:hover {
-  background: #40536812;
-  color: #14171b;
+  background: rgba(45, 62, 80, 0.08);
+  color: #14181d;
 }
 button:active {
-  transform: scale(0.97);
+  transform: scale(0.985);
 }
 .primary,
 .bar .primary,
 .send {
-  background: linear-gradient(#333940, #17191b);
-  color: white;
+  background: linear-gradient(180deg, #2f3640, #1b2026);
+  color: #fbfbfa;
   border-radius: 12px;
   box-shadow:
-    0 4px 6px -3px #17191b55,
-    inset 0 1px #50575e;
+    0 3px 8px -3px rgba(27, 32, 38, 0.32),
+    inset 0 1px rgba(255, 255, 255, 0.12);
 }
 .primary:hover,
 .bar .primary:hover,
 .send:hover {
-  color: white;
-  background: #313c47;
+  color: #ffffff;
+  background: linear-gradient(180deg, #37404b, #222830);
 }
 button:focus-visible,
 a:focus-visible,
 input:focus,
 select:focus,
 textarea:focus {
-  outline: 2px solid #235fa3;
+  outline: 2px solid rgba(35, 95, 163, 0.55);
   outline-offset: 2px;
 }
 button:disabled {
@@ -144,30 +150,31 @@ kbd {
 .toast,
 .working form,
 .start form {
-  background: #ffffffed;
-  border: 1px solid #fff;
+  background: var(--surface);
+  border: 1px solid rgba(255, 255, 255, 0.78);
   box-shadow: var(--shadow);
-  backdrop-filter: blur(18px);
-  border-radius: 20px;
+  backdrop-filter: blur(14px);
+  border-radius: 18px;
 }
 p,
 label,
 summary {
-  color: #4c5864;
+  color: #4f5b67;
 }
 pre,
 .preview code {
-  background: #edf1f4;
-  color: #2a3847;
+  background: var(--surface-2);
+  color: #25313d;
+  border-radius: 10px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 input:not([type="checkbox"]),
 textarea,
 select {
-  background: #f6f7f8;
-  border-color: #dce1e6;
-  color: #1b2026;
+  background: rgba(255, 255, 255, 0.78);
+  border-color: var(--line);
+  color: #1f252c;
   border-radius: 10px;
 }
 input[type="checkbox"],
@@ -176,7 +183,7 @@ progress {
 }
 .shade {
   z-index: 50;
-  background: #34445538;
+  background: rgba(42, 54, 68, 0.18);
   backdrop-filter: blur(4px);
 }
 .inspector {
@@ -188,8 +195,9 @@ progress {
 .toast {
   z-index: 120;
   max-width: min(86vw, 680px);
-  box-shadow: 0 6px 25px #2633421c;
-  color: #262e36;
+  box-shadow: var(--shadow);
+  border-color: rgba(255, 255, 255, 0.8);
+  color: #1f252c;
 }
 [role="alert"]:not(.toast) {
   color: #a33c20;
@@ -235,70 +243,70 @@ progress {
   width: min(500px, calc(100vw - 510px));
 }
 .ask h1 {
-  font-weight: 515;
-  font-size: clamp(32px, 3vw, 48px);
-  letter-spacing: -0.062em;
+  font-weight: 490;
+  font-size: clamp(26px, 2.6vw, 38px);
+  letter-spacing: -0.045em;
   text-align: center;
-  margin: 10px 0 31px;
+  margin: 12px 0 24px;
+  color: #222931;
 }
 canvas.loop {
   position: static;
   width: clamp(164px, 19vw, 253px);
   height: auto;
   aspect-ratio: 780/566;
-  filter: drop-shadow(0 10px 17px #f95e1f27);
+  filter: none;
   touch-action: auto;
 }
 canvas.loop.compact {
-  width: 43px;
-  height: 31px;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
 }
 .ask form {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 3px;
-  padding: 11px 14px 7px;
+  gap: 4px;
+  padding: 8px 10px;
   width: 100%;
-  border-radius: 24px;
-  background: linear-gradient(170deg, #ffffffed, #fbfbfbdf);
-  box-shadow:
-    0 20px 40px -18px #35445c26,
-    0 4px 8px #3647510a,
-    0 0 0 1px #65748a12;
+  border-radius: 22px;
+  background: linear-gradient(175deg, rgba(255, 255, 255, 0.92), rgba(250, 249, 246, 0.86));
+  border: 1px solid rgba(255, 255, 255, 0.82);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
 }
 .ask.start form {
-  padding: 14px 17px 10px;
-  gap: 10px;
+  padding: 10px 12px;
+  gap: 8px;
 }
 .ask .question {
   background: none;
   flex: 1;
-  font-size: 15px;
+  font-size: 14.5px;
   border: none;
   outline: none;
   min-width: 90px;
-  color: #171e27;
-  padding: 8px;
+  color: #1f252c;
+  padding: 8px 10px;
   resize: none;
   overflow-y: auto;
   max-height: 140px;
   line-height: 1.4;
 }
 .start .question {
-  font-size: 17px;
+  font-size: 15.5px;
 }
 .ask form:focus-within {
   box-shadow:
-    0 22px 44px -17px #35445c27,
-    0 4px 9px #2939450a,
-    0 0 0 1.5px #586d8528;
+    0 14px 36px -12px rgba(45, 62, 80, 0.18),
+    0 2px 6px rgba(31, 37, 44, 0.05),
+    0 0 0 1px rgba(45, 78, 112, 0.16);
 }
 .ask .send {
-  border-radius: 40px;
-  width: 35px;
-  height: 35px;
+  border-radius: 999px;
+  width: 34px;
+  height: 34px;
   padding: 0;
 }
 .send:disabled {
@@ -340,16 +348,18 @@ canvas.loop.compact {
   min-height: 31px;
   background: none;
   border: none;
-  padding: 5px 8px;
-  font-size: 12px;
+  padding: 5px 10px;
+  font-size: 12.5px;
   line-height: 1.3;
-  color: #435261;
+  color: #4f5b67;
   cursor: pointer;
-  border-radius: 30px;
+  border-radius: 999px;
 }
 .samples button {
   font-size: 13px;
-  padding: 8px 12px;
+  padding: 7px 13px;
+  background: rgba(255, 255, 255, 0.65);
+  box-shadow: 0 1px 3px rgba(31, 37, 44, 0.04), 0 0 0 1px rgba(31, 37, 44, 0.06);
 }
 .context select {
   width: auto;
@@ -869,13 +879,13 @@ body:has(.sampleSheet.isolated) canvas.workspace {
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11.5px;
-  font-weight: 550;
-  background: #ecf0f3;
+  font-weight: 520;
+  background: var(--surface-2);
   color: var(--muted);
 }
 .status-tag.applied {
-  background: #e4f3ec;
-  color: #1a5c3d;
+  background: rgba(18, 112, 91, 0.1);
+  color: #12624e;
 }
 .progress-row {
   display: flex;
@@ -965,11 +975,11 @@ body:has(.sampleSheet.isolated) canvas.workspace {
   width: 222px;
   min-height: 108px;
   transform-origin: 0 0;
-  border-radius: 18px;
+  border-radius: 16px;
   padding: 12px 14px;
-  background: #fffffff0;
-  border: 1.5px dashed #eb5629;
-  box-shadow: 0 12px 30px -12px #eb562933;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1.5px dashed rgba(217, 81, 40, 0.65);
+  box-shadow: 0 10px 26px -12px rgba(217, 81, 40, 0.22);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -977,10 +987,10 @@ body:has(.sampleSheet.isolated) canvas.workspace {
 .proposal-badge {
   align-self: flex-start;
   font-size: 11px;
-  font-weight: 560;
-  color: #b93d18;
-  background: #fdeee9;
-  padding: 1px 7px;
+  font-weight: 540;
+  color: #b43e1b;
+  background: rgba(217, 81, 40, 0.1);
+  padding: 2px 8px;
   border-radius: 999px;
 }
 .proposal-node strong {
@@ -1003,11 +1013,12 @@ body:has(.sampleSheet.isolated) canvas.workspace {
   left: 50%;
   transform: translateX(-50%);
   margin-bottom: 6px;
-  background: #fffffffa;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  border-radius: 12px;
   box-shadow: var(--shadow);
-  padding: 5px 10px;
+  backdrop-filter: blur(12px);
+  padding: 5px 11px;
   display: flex;
   align-items: center;
   gap: 8px;

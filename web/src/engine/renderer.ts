@@ -472,6 +472,74 @@ export class Renderer {
         1,
         ...guide,
       );
+    if (ui.dragId) {
+      const b = space.bounds.get(ui.dragId);
+      if (b) {
+        const s = camera.screen({ x: b.x, y: b.y + H });
+        const snapTag =
+          ui.guideX != null && ui.guideY != null
+            ? " · snap XY"
+            : ui.guideX != null
+              ? " · snap X"
+              : ui.guideY != null
+                ? " · snap Y"
+                : "";
+        names.push({
+          p: { x: s.x - 11, y: s.y + 4 },
+          text: `${Math.round(b.x)}, ${Math.round(b.y)}${snapTag}`,
+          color: ui.guideX != null || ui.guideY != null ? colors[0] : "#46505a",
+        });
+        // Show distance tick to nearest neighbor along snapped axis.
+        if (ui.guideX != null || ui.guideY != null) {
+          let bestGap = Infinity;
+          let tick: { a: Point; b: Point; label: string } | undefined;
+          for (const id of space.query({
+            x: b.x - 420,
+            y: b.y - 420,
+            w: W + 840,
+            h: H + 840,
+          })) {
+            if (ui.selected.has(id)) continue;
+            const nb = space.bounds.get(id)!;
+            if (ui.guideY != null) {
+              const gap =
+                nb.x >= b.x + W ? nb.x - (b.x + W) : b.x >= nb.x + W ? b.x - (nb.x + W) : -1;
+              if (gap > 0 && gap < bestGap && Math.abs(nb.y - b.y) < H) {
+                bestGap = gap;
+                const y = Math.min(b.y, nb.y) + H / 2;
+                const x0 = nb.x >= b.x + W ? b.x + W : nb.x + W;
+                tick = { a: { x: x0, y }, b: { x: x0 + gap, y }, label: `${Math.round(gap)} px` };
+              }
+            }
+            if (ui.guideX != null) {
+              const gap =
+                nb.y >= b.y + H ? nb.y - (b.y + H) : b.y >= nb.y + H ? b.y - (nb.y + H) : -1;
+              if (gap > 0 && gap < bestGap && Math.abs(nb.x - b.x) < W) {
+                bestGap = gap;
+                const x = Math.min(b.x, nb.x) + W / 2;
+                const y0 = nb.y >= b.y + H ? b.y + H : nb.y + H;
+                tick = { a: { x, y: y0 }, b: { x, y: y0 + gap }, label: `${Math.round(gap)} px` };
+              }
+            }
+          }
+          if (tick) {
+            const p0 = camera.screen(tick.a),
+              p1 = camera.screen(tick.b);
+            if (Math.abs(p1.x - p0.x) > Math.abs(p1.y - p0.y)) {
+              marks.push(p0.x, p0.y, p1.x - p0.x, 1, ...guide);
+              marks.push(p0.x, p0.y - 4, 1, 9, ...guide);
+              marks.push(p1.x, p0.y - 4, 1, 9, ...guide);
+              names.push({ p: { x: (p0.x + p1.x) / 2 - 22, y: p0.y - 24 }, text: tick.label, color: colors[0] });
+            } else {
+              marks.push(p0.x, p0.y, 1, p1.y - p0.y, ...guide);
+              marks.push(p0.x - 4, p0.y, 9, 1, ...guide);
+              marks.push(p0.x - 4, p1.y, 9, 1, ...guide);
+              names.push({ p: { x: p0.x + 2, y: (p0.y + p1.y) / 2 - 14 }, text: tick.label, color: colors[0] });
+            }
+          }
+        }
+      }
+    }
     if (ui.marquee) {
       const p = camera.screen(ui.marquee);
       marks.push(

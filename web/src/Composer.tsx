@@ -479,7 +479,7 @@ export function Composer({
       {drag && (
         <div className="dragShade">
           <Presence />
-          Drop a file to use it here
+          Drop to add this file
         </div>
       )}
       {asset && (
@@ -556,7 +556,7 @@ export function Composer({
         {blank && (
           <>
             <Presence />
-            <h1>What should happen here?</h1>
+            <h1>Start a workflow</h1>
           </>
         )}
         {showConversation && (
@@ -750,9 +750,9 @@ export function Composer({
                 reading
                   ? "Reading " + reading + "…"
                   : conversation
-                    ? "Message the team, or start with @AUTO"
+                    ? "Message team, or start with @AUTO"
                     : blank
-                      ? "Describe what you want to automate"
+                      ? "Describe what you want, or drop a file"
                       : isHistorical && moment
                         ? "Ask about " +
                           formatProjectTime(moment, localZone(), {
@@ -760,8 +760,8 @@ export function Composer({
                             includeZone: false,
                           })
                         : chip
-                          ? "Ask or change something"
-                          : "Ask anything, or describe a change"
+                          ? "Ask, or describe a change"
+                          : "Ask, or describe a change"
               }
             />
             {pid && !blank && (
@@ -832,7 +832,7 @@ export function Composer({
         </form>
         {blank && !viewer && (
           <div className="samples">
-            <small>Try a sample</small>
+            <small>Examples</small>
             {examples.map(([slug, name], i) => {
               const Icon = glyphs[i];
               return (

@@ -35,13 +35,13 @@ void main() {
   vec2 p=delta/zoom+camera;
   vec2 q=delta/size+.5;
   vec2 g=(fract(p/21.+.5)-.5)*21.*zoom;
-  float dots=(1.-smoothstep(.25,1.1,length(g)))*smoothstep(.42,.93,zoom);
-  vec3 base=vec3(247.,247.,244.);
-  vec2 blue=q-vec2(.17,1.);
-  vec2 warm=q-vec2(.89,.97);
-  base+=vec3(-28.,-17.,-4.)*exp(-dot(blue,blue)*3.);
-  base+=vec3(4.,-13.,-19.)*exp(-dot(warm,warm)*12.);
-  color=vec4((base-vec3(42.,38.,35.)*dots)/255.,1.);
+  float dots=(1.-smoothstep(.25,1.05,length(g)))*smoothstep(.45,.95,zoom);
+  vec3 base=vec3(246.,245.,242.);
+  vec2 blue=q-vec2(.16,1.02);
+  vec2 warm=q-vec2(.90,1.04);
+  base+=vec3(-16.,-9.,-2.)*exp(-dot(blue,blue)*3.2);
+  base+=vec3(3.,-7.,-11.)*exp(-dot(warm,warm)*10.);
+  color=vec4((base-vec3(32.,30.,28.)*dots)/255.,1.);
 }`;
 
 export const edgeVertex = `

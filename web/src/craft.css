@@ -12,7 +12,7 @@ html.spatial body {
   overflow: hidden;
 }
 .at-home {
-  background: radial-gradient(ellipse at 47% 35%, #fffbf488, transparent 58%);
+  background: radial-gradient(ellipse at 48% 36%, rgba(255, 251, 245, 0.72), transparent 58%);
 }
 .workroom :is(button, input, label, small, select, summary, h2, h3, .row) {
   text-transform: none;
@@ -34,22 +34,21 @@ html.spatial body {
   z-index: 14;
 }
 .bar button {
-  color: #34414a;
-  border-radius: 32px;
+  color: #3a4652;
+  border-radius: 999px;
   gap: 7px;
 }
 .bar .new-btn,
 .v-tools > button {
-  background: #ffffffa6;
-  box-shadow:
-    inset 0 1px 1px #fff,
-    0 2px 6px #1938480a,
-    0 0 0 1px #19384809;
-  padding: 8px 15px;
+  background: rgba(255, 255, 255, 0.76);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  box-shadow: 0 4px 12px -4px rgba(31, 45, 62, 0.08), 0 0 0 1px rgba(31, 37, 44, 0.05);
+  padding: 7px 14px;
 }
 .bar .home-mark {
   padding: 0;
-  width: 43px;
+  width: 38px;
 }
 .bar.bottom.right {
   bottom: 24px;
@@ -88,21 +87,22 @@ html.spatial body {
   gap: 8px;
 }
 .tools-grid button {
-  min-height: 60px;
-  background: #eef2f366;
+  min-height: 52px;
+  background: rgba(242, 241, 237, 0.72);
+  border: 1px solid transparent;
   justify-content: start;
-  gap: 12px;
-  border-radius: 14px;
+  gap: 11px;
+  border-radius: 13px;
 }
 .tools-grid button:hover {
-  background: #dfebf1;
+  background: rgba(223, 235, 242, 0.7);
 }
 .ask.working,
 .ask.working.narrowed,
 .sampleSheet.isolated + .ask.working {
   width: min(585px, 62vw);
   left: 50%;
-  bottom: 26px;
+  bottom: 24px;
   z-index: 11;
   pointer-events: none;
 }
@@ -110,15 +110,14 @@ html.spatial body {
   pointer-events: auto;
 }
 .ask.working form {
-  background: #ffffffea;
-  box-shadow:
-    0 1px 3px #4254690a,
-    0 16px 45px -16px #20344727,
-    inset 0 1px 0 #fff;
+  background: linear-gradient(175deg, rgba(255, 255, 255, 0.92), rgba(250, 249, 246, 0.86));
+  border: 1px solid rgba(255, 255, 255, 0.82);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
 }
 .ask.start h1 {
-  font-size: clamp(32px, 3vw, 47px);
-  font-weight: 470;
+  font-size: clamp(26px, 2.6vw, 38px);
+  font-weight: 490;
 }
 .answer {
   max-height: min(48vh, 480px);
@@ -181,14 +180,15 @@ html.spatial body {
 .instrument.needs-care:before {
   content: "";
   position: absolute;
-  inset: -8px -5px;
-  border-radius: 27px;
-  background: radial-gradient(ellipse, #c7def08c, #c7def01a 72%);
-  box-shadow: 0 0 0 1px #235fa32a;
+  inset: -7px -5px;
+  border-radius: 24px;
+  background: radial-gradient(ellipse, rgba(199, 222, 240, 0.52), rgba(199, 222, 240, 0.08) 74%);
+  box-shadow: 0 0 0 1px rgba(35, 95, 163, 0.2);
+  transition: opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .instrument.needs-care:before {
-  background: radial-gradient(ellipse, #fdded6df, #ed471e0b 76%);
-  box-shadow: 0 0 0 1px #b234162a;
+  background: radial-gradient(ellipse, rgba(253, 222, 214, 0.68), rgba(217, 81, 40, 0.05) 76%);
+  box-shadow: 0 0 0 1px rgba(178, 52, 22, 0.22);
 }
 .face {
   position: absolute;
@@ -304,14 +304,14 @@ html.spatial body {
   top: 0;
   left: 0;
   pointer-events: auto;
-  background: #ffffffed;
+  background: var(--surface);
   backdrop-filter: blur(14px);
-  border-radius: 18px;
+  border-radius: 16px;
   padding: 5px;
   box-shadow: var(--shadow);
   width: max-content;
   max-width: 350px;
-  border: 1px solid white;
+  border: 1px solid rgba(255, 255, 255, 0.8);
 }
 .object-tools p {
   margin: 7px 10px 10px;
@@ -331,10 +331,10 @@ html.spatial body {
 .obj-buttons button,
 .sources button,
 .week button {
-  font-size: 12px;
-  padding: 7px 9px;
-  gap: 4px;
-  border-radius: 13px;
+  font-size: 12.5px;
+  padding: 6px 10px;
+  gap: 5px;
+  border-radius: 12px;
 }
 .obj-buttons button:not(.primary),
 .sources button {
@@ -355,17 +355,18 @@ html.spatial body {
   min-height: 24px;
 }
 .paper {
-  width: 43px;
+  width: 42px;
   flex: none;
-  height: 54px;
+  height: 52px;
   padding: 7px;
-  background: linear-gradient(154deg, white, #fafafa);
+  background: linear-gradient(154deg, #fff, #faf9f6);
   box-shadow:
-    0 4px 6px #48533914,
-    0 1px 2px #48533920;
-  border-radius: 6px;
-  color: #646e7b;
-  transform: rotate(-5deg);
+    0 4px 10px -2px rgba(45, 62, 80, 0.1),
+    0 1px 2px rgba(31, 37, 44, 0.08);
+  border: none;
+  border-radius: 7px;
+  color: #5c6773;
+  transform: rotate(-3deg);
   margin-right: 1px;
 }
 .paper i {
@@ -469,7 +470,7 @@ html.spatial body {
   flex: 1 1 100px;
 }
 .tool-editor nav button {
-  border-radius: 18px;
+  border-radius: 999px;
 }
 .tool-editor textarea {
   font-size: 14px;
@@ -484,9 +485,9 @@ html.spatial body {
 }
 .in-project .v-tools > button {
   min-height: 30px;
-  padding: 6px 12px;
-  border-radius: 24px;
-  font-size: 12px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  font-size: 12.5px;
 }
 .v-ui.v-focus {
   inset: 65px 0 167px;

@@ -21,6 +21,7 @@ export class Interaction {
   wire?: Wire;
   guideX?: number;
   guideY?: number;
+  dragId?: string;
 }
 
 // 12 32-bit words, using integer attributes for masks and packed counts.

@@ -72,7 +72,7 @@ function Looked({ steps, jump }: { steps: any[]; jump: (id: string) => void }) {
   return (
     <details className="looked">
       <summary>
-        Checked {steps.length} {steps.length === 1 ? "thing" : "things"}
+        Checked {steps.length} {steps.length === 1 ? "step" : "steps"}
       </summary>
       {steps.map((s, i) =>
         s.box_id ? (
@@ -125,7 +125,7 @@ function Permission({ permit }: { permit: any }) {
           Allow for this project
         </button>
         <button type="button" onClick={() => permit.resolve("once")}>
-          Just once
+          Once
         </button>
         <button
           type="button"
@@ -136,7 +136,7 @@ function Permission({ permit }: { permit: any }) {
         </button>
       </div>
       <details>
-        <summary>See what is sent first</summary>
+        <summary>What’s sent</summary>
         <Context value={permit.scope} />
       </details>
     </div>
@@ -200,7 +200,7 @@ export function Turn({
       <p className={"said" + (mine ? "" : " theirs")}>{t.message}</p>
       {t.status === "failed" ? (
         <Problem
-          text={text || "That did not work."}
+          text={text || "Couldn’t finish that."}
           retry={last ? () => ask(t.message) : undefined}
         />
       ) : t.status === "cancelled" || t.status === "interrupted" ? (
@@ -270,7 +270,7 @@ export function Turn({
                   </span>
                   <button type="button" onClick={() => ask(t.message)}>
                     <RotateCw size={13} />
-                    Work it out again
+                    Try again
                   </button>
                 </div>
               )}
