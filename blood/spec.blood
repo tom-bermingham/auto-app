@@ -15,12 +15,54 @@ pub fn allowed_app_ids() -> Vec<str> {
     ]
 }
 
+pub fn allowed_display_values() -> Vec<str> {
+    [
+        "auto",
+        "metric",
+        "list_total",
+        "hour_status",
+        "target_gauge",
+        "allocation",
+        "sparkline",
+        "table",
+        "prose",
+    ]
+}
+
 pub fn is_known_app_id(app_id: str) -> bool {
     allowed_app_ids().contains(app_id)
 }
 
+pub fn is_known_display(display: str) -> bool {
+    let d = display.trim()
+    d.is_empty() || allowed_display_values().contains(d)
+}
+
 pub fn config_is_object(config: std.json.Value) -> bool {
     config.is_object() || config.is_null()
+}
+
+/// Read display hint from top-level spec field or `config.display`.
+pub fn box_display_hint(b: auto.model.SpecBox) -> str {
+    let top = b.display.trim()
+    if !top.is_empty() { return top.clone() }
+    if b.config.is_object() {
+        let v = b.config.get("display") catch { _ => return "" }
+        return v.as_str() ?? ""
+    }
+    ""
+}
+
+pub fn validate_display_value(display: str, box_ref: Option<str>) -> Option<auto.model.SpecIssue> {
+    let d = display.trim()
+    if d.is_empty() || is_known_display(d) { return .None }
+    let allowed = std.text.join(allowed_display_values(), ", ")
+    .Some(issue(
+        "invalid_config",
+        "unknown display '${d}'; allowed: [${allowed}]",
+        box_ref,
+        .Some("display"),
+    ))
 }
 
 pub fn issue(code: str, message: str, box_ref: Option<str>, field: Option<str>) -> auto.model.SpecIssue {
@@ -71,10 +113,20 @@ pub fn validate_spec(spec: auto.model.ProjectSpec) -> Vec<auto.model.SpecIssue> 
                 .Some(path_app.clone()),
             ))
         } else if !is_known_app_id(b.app_id) {
-            errors.push(issue("unknown_app_id", "unknown app_id '${b.app_id}'", box_some(b.id), field_some("app_id")))
+            let allowed = std.text.join(allowed_app_ids(), ", ")
+            errors.push(issue(
+                "unknown_app_id",
+                "unknown app_id '${b.app_id}'; allowed: [${allowed}]",
+                box_some(b.id),
+                field_some("app_id"),
+            ))
         }
         if !config_is_object(b.config) {
             errors.push(issue("invalid_config", "config must be a JSON object", box_some(b.id), field_some("config")))
+        }
+        let display = box_display_hint(b)
+        if validate_display_value(display, box_some(b.id)) is .Some(iss) {
+            errors.push(iss)
         }
         let title = if b.title.is_empty() { b.id.clone() } else { b.title.clone() }
         titles.insert(title.clone(), b.id.clone())
@@ -104,8 +156,8 @@ pub fn validate_spec(spec: auto.model.ProjectSpec) -> Vec<auto.model.SpecIssue> 
         }
     }
     if errors.is_empty() {
-        if would_cycle(spec, titles) {
-            errors.push(issue("cycle_detected", "edges form a cycle", .None, .None))
+        if find_spec_cycle(spec, titles) is .Some(path) {
+            errors.push(issue("cycle_detected", "edges form a cycle: ${path}", .None, .None))
         }
     }
     errors
@@ -126,7 +178,8 @@ pub fn box_ref_map(spec: auto.model.ProjectSpec) -> Map<str, str> {
     titles
 }
 
-priv fn would_cycle(spec: auto.model.ProjectSpec, titles: Map<str, str>) -> bool {
+/// Return a readable cycle path when the spec DAG contains a cycle.
+priv fn find_spec_cycle(spec: auto.model.ProjectSpec, titles: Map<str, str>) -> Option<str> {
     let ids: Vec<str> = []
     for b in spec.boxes {
         ids.push(b.id.clone())
@@ -140,7 +193,9 @@ priv fn would_cycle(spec: auto.model.ProjectSpec, titles: Map<str, str>) -> bool
     for e in spec.edges {
         let .Some(src) = resolve_box_ref(e.from, titles) else { continue }
         let .Some(dst) = resolve_box_ref(e.to, titles) else { continue }
-        if src == dst { continue }
+        if src == dst {
+            return .Some("${src} -> ${dst}")
+        }
         let outs = adj.lookup(src) ?? []
         if !outs.contains(dst) {
             outs.push(dst.clone())
@@ -170,7 +225,37 @@ priv fn would_cycle(spec: auto.model.ProjectSpec, titles: Map<str, str>) -> bool
             }
         }
     }
-    seen < ids.len()
+    if seen >= ids.len() {
+        return .None
+    }
+    // Walk from a remaining node to reconstruct one cycle.
+    let start = ""
+    for id in ids {
+        if (indeg.lookup(id) ?? 0) > 0 {
+            start = id.clone()
+            break
+        }
+    }
+    if start.is_empty() { return .Some("cycle") }
+    let path: Vec<str> = [start.clone()]
+    let cur = start.clone()
+    for _ in 0..ids.len() + 1 {
+        let outs = adj.lookup(cur) ?? []
+        let next = ""
+        for dst in outs {
+            if (indeg.lookup(dst) ?? 0) > 0 {
+                next = dst.clone()
+                break
+            }
+        }
+        if next.is_empty() { break }
+        path.push(next.clone())
+        if next == start {
+            return .Some(std.text.join(path, " -> "))
+        }
+        cur = next.clone()
+    }
+    .Some(std.text.join(path, " -> "))
 }
 
 /// Topological columns for auto-layout: x = 80 + col*320, y = 120 + row*220.
@@ -251,6 +336,7 @@ pub fn auto_layout(move spec: auto.model.ProjectSpec) -> auto.model.ProjectSpec 
             x: .Some(x),
             y: .Some(y),
             fixture: b.fixture.clone(),
+            display: b.display.clone(),
         })
     }
     auto.model.ProjectSpec {
@@ -258,6 +344,7 @@ pub fn auto_layout(move spec: auto.model.ProjectSpec) -> auto.model.ProjectSpec 
         name: spec.name.clone(),
         boxes: out_boxes,
         edges: spec.edges,
+        today: spec.today.clone(),
     }
 }
 
@@ -273,12 +360,24 @@ pub fn export_spec(project_id: str) -> auto.model.ProjectSpec
     let edges = auto.store.list_edges(project_id)?
     let out_boxes: Vec<auto.model.SpecBox> = []
     for b in boxes {
-        let fixture = if !b.value.is_null() {
+        let fixture: std.json.Value = if !b.value.is_null() {
             b.value.clone()
         } else if !b.last_good_value.is_null() {
             b.last_good_value.clone()
+        } else if b.app_id == "fetch_data" {
+            // Offline round-trip: promote fixture:responses[0] when the box was never run.
+            let responses = b.config.get("responses") catch { _ => std.json.Value.Null }
+            if responses.is_array() && responses.len() > 0 {
+                responses.at(0) catch { _ => std.json.Value.Null }
+            } else {
+                std.json.Value.Null
+            }
         } else {
             std.json.Value.Null
+        }
+        let display = {
+            let v = b.config.get("display") catch { _ => .Null }
+            v.as_str() ?? ""
         }
         out_boxes.push(auto.model.SpecBox {
             id: b.id.clone(),
@@ -288,6 +387,7 @@ pub fn export_spec(project_id: str) -> auto.model.ProjectSpec
             x: .Some(b.pos_x),
             y: .Some(b.pos_y),
             fixture,
+            display,
         })
     }
     let out_edges: Vec<auto.model.SpecEdge> = []
@@ -295,6 +395,8 @@ pub fn export_spec(project_id: str) -> auto.model.ProjectSpec
         out_edges.push(auto.model.SpecEdge {
             from: e.src_box_id.clone(),
             to: e.dst_box_id.clone(),
+            alias: e.alias.clone(),
+            filename: e.filename.clone(),
         })
     }
     auto.model.ProjectSpec {
@@ -302,6 +404,7 @@ pub fn export_spec(project_id: str) -> auto.model.ProjectSpec
         name: project.name.clone(),
         boxes: out_boxes,
         edges: out_edges,
+        today: "",
     }
 }
 
@@ -321,15 +424,63 @@ priv fn default_filename(app_id: str) -> str {
 
 priv fn seed_fixture(project_id: str, box_id: str, app_id: str, config: std.json.Value, fixture: std.json.Value)
     needs { sql.Db }
-    fails { sql.Error }
+    fails { sql.Error, auto.engine.RunError }
 {
     if fixture.is_null() { return }
-    let filename = {
+    let cfg_name = {
         let v = config.get("output_filename") catch { _ => .Null }
-        v.as_str() ?? default_filename(app_id)
+        v.as_str() ?? ""
     }
-    let outputs = auto.engine.outputs_with(std.json.object().finish(), filename, fixture.clone())
-    auto.store.seed_box_value(project_id, box_id, outputs, fixture)?
+    // Prefer config.output_filename; else an outgoing edge filename; else app default.
+    let filename = if !cfg_name.is_empty() {
+        cfg_name.clone()
+    } else {
+        let edge_name = ""
+        let edges = auto.store.list_edges(project_id) catch { _ => [] }
+        for e in edges {
+            if e.src_box_id == box_id && !e.filename.is_empty() {
+                edge_name = e.filename.clone()
+                break
+            }
+        }
+        if !edge_name.is_empty() { edge_name } else { default_filename(app_id) }
+    }
+    // Raw Open-Meteo (etc.) fixtures: apply the same extract_path live fetch_data uses.
+    let value = if app_id == "fetch_data" && !fixture.is_array() {
+        let path = {
+            let v = config.get("extract_path") catch { _ => .Null }
+            v.as_str() ?? ""
+        }
+        if path.is_empty() {
+            fixture.clone()
+        } else {
+            auto.engine.apply_extract_path(fixture, path)?
+        }
+    } else {
+        fixture.clone()
+    }
+    let outputs = auto.engine.outputs_with(std.json.object().finish(), filename, value.clone())
+    auto.store.seed_box_value(project_id, box_id, outputs, value)?
+}
+
+/// Merge top-level `display` into box config so inspect/spec always expose it.
+priv fn config_with_display(config: std.json.Value, display: str) -> std.json.Value {
+    let d = display.trim()
+    if d.is_empty() { return if config.is_null() { std.json.object().finish() } else { config.clone() } }
+    let obj = std.json.object()
+    if config.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(config)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            if field.key_str() != "display" {
+                obj.push(field.key_str(), field.value.to_value())
+            }
+        }
+    }
+    obj.push("display", .Str { value: d.clone() })
+    obj.finish()
 }
 
 /// Topological box ids for a project (or insertion order on failure).
@@ -387,15 +538,60 @@ priv fn mark_skipped_offline(project_id: str, box_id: str) needs { sql.Db } fail
     auto.store.set_box_execution(project_id, box_id, "skipped_offline", "skipped offline (no fixture)", .Null, false)?
 }
 
+priv fn recompute_spec_locals(project_id: str, offline: bool)
+    needs { sql.Db, std.sys.Clock, std.sys.Env }
+    fails { sql.Error, auto.model.Error }
+{
+    let order = topo_box_ids(project_id)?
+    for id in order {
+        let .Some(state) = auto.store.box_state(project_id, id)? else { continue }
+        if auto.engine.is_local_app(state.app_id) {
+            let _ = try {
+                auto.engine.recompute_local(project_id, id)?
+                true
+            } catch {
+                auto.engine.RunError { message } => {
+                    let (human, summary) = structured_exec_summary(message)
+                    auto.store.set_box_execution(project_id, id, "error", human, summary, false)?
+                    false
+                }
+                other => fail other,
+            }
+        } else if offline && auto.engine.is_external_app(state.app_id) {
+            let .Some(node) = auto.store.get_box_node(project_id, id)? else { continue }
+            let seeded = !node.value.is_null() || !node.last_good_value.is_null()
+            if !seeded {
+                mark_skipped_offline(project_id, id)?
+            }
+        }
+    }
+}
+
+priv fn structured_exec_summary(message: str) -> (str, std.json.Value) {
+    let codes: Vec<str> = ["unresolved_ref", "type_mismatch", "invalid_expression", "ai_not_configured"]
+    for code in codes {
+        let p = "${code}: "
+        if message.starts_with(p) {
+            let human = message[p.len()..message.len()].clone()
+            let obj = std.json.object()
+            obj.push("code", .Str { value: code.clone() })
+            obj.push("message", .Str { value: human.clone() })
+            return (human, obj.finish())
+        }
+    }
+    (message.clone(), .Null)
+}
+
 /// Replace project boxes/edges from a validated+laid-out spec, seed fixtures, run local boxes.
 pub fn apply_spec(project_id: str, move raw: auto.model.ProjectSpec, offline: bool) -> auto.model.SpecApplyResult
-    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env }
     fails { sql.Error, std.os.Errno, auto.model.Error, auto.engine.RunError }
 {
     let issues = validate_spec(raw)
     if !issues.is_empty() {
         fail auto.model.err("invalid_spec", std.json.encode(auto.model.InvalidSpecError { errors: issues }))
     }
+    let today_override = raw.today.trim().clone()
     let spec = auto_layout(move raw)
     let titles = box_ref_map(spec)
     // Atomic-ish replace: delete edges then boxes, then insert.
@@ -410,42 +606,44 @@ pub fn apply_spec(project_id: str, move raw: auto.model.ProjectSpec, offline: bo
     if !spec.name.is_empty() {
         auto.store.rename_project(project_id, spec.name)?
     }
+    // Create boxes first; seed fixtures after edges so outgoing edge filenames can win.
     for b in spec.boxes {
         let title = if b.title.is_empty() { b.id.clone() } else { b.title.clone() }
         let x = b.x ?? 0.0
         let y = b.y ?? 0.0
-        let cfg = if b.config.is_null() { std.json.object().finish() } else { b.config.clone() }
-        let node = auto.store.create_box_with_id(project_id, b.id, title, b.app_id, x, y, cfg)?
-        seed_fixture(project_id, node.id, b.app_id, b.config, b.fixture)?
+        let display = box_display_hint(b)
+        let base_cfg = if b.config.is_null() { std.json.object().finish() } else { b.config.clone() }
+        let cfg = config_with_display(base_cfg, display)
+        let _ = auto.store.create_box_with_id(project_id, b.id, title, b.app_id, x, y, cfg)?
     }
     for e in spec.edges {
         let .Some(src) = resolve_box_ref(e.from, titles) else { continue }
         let .Some(dst) = resolve_box_ref(e.to, titles) else { continue }
-        let alias = e.from.clone()
-        let _ = auto.store.create_edge_unchecked(project_id, src, dst, alias, "")?
+        // Prefer source title as alias when from was a title; else use resolved id / from text.
+        let alias = if !e.alias.trim().is_empty() {
+            e.alias.trim().clone()
+        } else if auto.store.get_box_node(project_id, src)? is .Some(src_box) {
+            if !src_box.name.is_empty() { src_box.name.clone() } else { src.clone() }
+        } else {
+            e.from.clone()
+        }
+        let _ = auto.store.create_edge_unchecked(project_id, src, dst, alias, e.filename.clone())?
+    }
+    for b in spec.boxes {
+        let cfg = if b.config.is_null() { std.json.object().finish() } else { b.config.clone() }
+        seed_fixture(project_id, b.id, b.app_id, cfg, b.fixture)?
     }
     // Run local boxes in topo order; external without fixture → skipped_offline when offline.
-    let order = topo_box_ids(project_id)?
-    for id in order {
-        let .Some(state) = auto.store.box_state(project_id, id)? else { continue }
-        if auto.engine.is_local_app(state.app_id) {
-            let _ = try {
-                auto.engine.recompute_local(project_id, id)?
-                true
-            } catch {
-                auto.engine.RunError { message } => {
-                    auto.store.set_box_execution(project_id, id, "error", message, .Null, false)?
-                    false
-                }
-                other => fail other,
-            }
-        } else if offline && auto.engine.is_external_app(state.app_id) {
-            let .Some(node) = auto.store.get_box_node(project_id, id)? else { continue }
-            let seeded = !node.value.is_null() || !node.last_good_value.is_null()
-            if !seeded {
-                mark_skipped_offline(project_id, id)?
-            }
+    // When spec.today is set, pin AUTO_TODAY for deterministic today()/days_until().
+    if !today_override.is_empty() {
+        let patch = try { std.sys.EnvPatch.new().set("AUTO_TODAY", today_override)? } catch {
+            _ => std.sys.EnvPatch.new()
         }
+        provide { std.sys.Env.Overlay(move patch) } {
+            recompute_spec_locals(project_id, offline)?
+        }
+    } else {
+        recompute_spec_locals(project_id, offline)?
     }
     let _ = auto.store.append_event_quiet(project_id, "spec.applied", "", "Applied project spec")?
     let inspect = auto.store.build_inspect(project_id)?
@@ -455,9 +653,9 @@ pub fn apply_spec(project_id: str, move raw: auto.model.ProjectSpec, offline: bo
     }
 }
 
-/// Offline DAG check: validate + apply into a Memory/temp store caller provides, return inspect.
-pub fn check_spec_in_store(move raw: auto.model.ProjectSpec) -> (auto.model.Inspect, bool)
-    needs { sql.Db, std.sys.Clock, std.sys.Random }
+/// Offline DAG check: validate + apply into a Memory/temp store caller provides, return inspect + warnings.
+pub fn check_spec_in_store(move raw: auto.model.ProjectSpec) -> auto.model.CheckReport
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env }
     fails { sql.Error, std.os.Errno, auto.model.Error, auto.engine.RunError }
 {
     let issues = validate_spec(raw)
@@ -469,36 +667,224 @@ pub fn check_spec_in_store(move raw: auto.model.ProjectSpec) -> (auto.model.Insp
     let result = apply_spec(project.id, move raw, true)?
     let ok = true
     for b in result.inspect.boxes {
-        if b.execution.status == "error" {
+        if b.execution.status == "error" || b.execution.status == "failed" {
             ok = false
             break
         }
     }
-    (result.inspect, ok)
+    let warnings = collect_display_warnings(result.inspect)
+    auto.model.CheckReport {
+        ok,
+        warnings,
+        inspect: result.inspect,
+    }
+}
+
+/// Shape-mismatch warnings for explicit `config.display` (not auto/table).
+pub fn collect_display_warnings(inspect: auto.model.Inspect) -> Vec<auto.model.CheckWarning> {
+    let out: Vec<auto.model.CheckWarning> = []
+    for b in inspect.boxes {
+        let display = {
+            let v = b.config.get("display") catch { _ => .Null }
+            (v.as_str() ?? "").trim().clone()
+        }
+        if display.is_empty() || display == "auto" || display == "table" {
+            continue
+        }
+        if display_shape_mismatch(display, b.value) is .Some(msg) {
+            out.push(auto.model.CheckWarning {
+                code: "display_shape_mismatch",
+                message: msg,
+                box: .Some(b.id.clone()),
+                field: .Some("display"),
+            })
+        }
+    }
+    out
+}
+
+priv fn display_shape_mismatch(display: str, value: std.json.Value) -> Option<str> {
+    match display.clone() {
+        "metric" => {
+            if value_is_metric(value) { .None } else {
+                .Some("display 'metric' expects a scalar or 1-row/object aggregate with a numeric field")
+            }
+        },
+        "list_total" => {
+            if value_is_list_total(value) { .None } else {
+                .Some("display 'list_total' expects an array of objects with at least one numeric amount/value column")
+            }
+        },
+        "hour_status" => {
+            if value_is_hour_status(value) { .None } else {
+                .Some("display 'hour_status' expects an array of objects with an hour or ok/pass field")
+            }
+        },
+        "target_gauge" => {
+            if value_is_target_gauge(value) { .None } else {
+                .Some("display 'target_gauge' expects an array of objects with at least two numeric columns (value + target)")
+            }
+        },
+        "allocation" => {
+            if value_is_allocation(value) { .None } else {
+                .Some("display 'allocation' expects an array of objects with share_pct")
+            }
+        },
+        "sparkline" => {
+            if value_is_sparkline(value) { .None } else {
+                .Some("display 'sparkline' expects an array of objects with hour/time and a numeric value")
+            }
+        },
+        "prose" => {
+            if value.as_str() is .Some(_) { .None } else {
+                .Some("display 'prose' expects a string / markdown text value")
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn value_is_metric(value: std.json.Value) -> bool {
+    if value.as_f64() is .Some(_) { return true }
+    if value.is_object() {
+        return object_has_numeric_field(value)
+    }
+    if value.is_array() && value.len() == 1 {
+        let row = value.at(0) catch { _ => return false }
+        if row.as_f64() is .Some(_) { return true }
+        if row.is_object() { return object_has_numeric_field(row) }
+    }
+    false
+}
+
+priv fn object_has_numeric_field(obj: std.json.Value) -> bool {
+    if !obj.is_object() { return false }
+    let doc = std.json.Doc.parse(std.json.Value.encode(obj)) ?? return false
+    let root = doc.root()
+    let it = root.fields()
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        if field.value.to_value().as_f64() is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn value_is_list_total(value: std.json.Value) -> bool {
+    if !value.is_array() || value.len() == 0 { return false }
+    let row = value.at(0) catch { _ => return false }
+    if !row.is_object() { return false }
+    object_has_numeric_field(row)
+}
+
+priv fn value_is_hour_status(value: std.json.Value) -> bool {
+    if !value.is_array() || value.len() == 0 { return false }
+    let row = value.at(0) catch { _ => return false }
+    if !row.is_object() { return false }
+    let has_hour = !(row.get("hour") catch { _ => .Null }).is_null()
+    let has_ok = !(row.get("ok") catch { _ => .Null }).is_null() || !(row.get("pass") catch { _ => .Null }).is_null()
+    has_hour || has_ok
+}
+
+priv fn value_is_target_gauge(value: std.json.Value) -> bool {
+    if !value.is_array() || value.len() == 0 { return false }
+    let row = value.at(0) catch { _ => return false }
+    if !row.is_object() { return false }
+    let n: i64 = 0
+    let doc = std.json.Doc.parse(std.json.Value.encode(row)) ?? return false
+    let root = doc.root()
+    let it = root.fields()
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        if field.value.to_value().as_f64() is .Some(_) { n += 1 }
+    }
+    n >= 2
+}
+
+priv fn value_is_allocation(value: std.json.Value) -> bool {
+    if !value.is_array() || value.len() == 0 { return false }
+    let row = value.at(0) catch { _ => return false }
+    !(row.get("share_pct") catch { _ => .Null }).is_null()
+        || !(row.get("weight_pct") catch { _ => .Null }).is_null()
+}
+
+priv fn value_is_sparkline(value: std.json.Value) -> bool {
+    if !value.is_array() || value.len() == 0 { return false }
+    let row = value.at(0) catch { _ => return false }
+    if !row.is_object() { return false }
+    let has_time = !(row.get("hour") catch { _ => .Null }).is_null()
+        || !(row.get("time") catch { _ => .Null }).is_null()
+    has_time && object_has_numeric_field(row)
 }
 
 /// Self-describing catalog for agents (`GET /api/v2/schema`).
 pub fn schema_catalog() -> std.json.Value {
     let apps = std.json.object()
-    apps.push("asset_table", std.json.Value.parse("{\"config_fields\":[\"rows\",\"data\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
-    apps.push("data_table", std.json.Value.parse("{\"config_fields\":[\"rows\",\"data\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
-    apps.push("input_form", std.json.Value.parse("{\"config_fields\":[\"title\",\"fields\",\"values\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
-    apps.push("fetch_data", std.json.Value.parse("{\"config_fields\":[\"url\",\"extract_path\",\"output_filename\",\"responses\"],\"kind\":\"external\"}") ?? .Null)
-    apps.push("transform_data", std.json.Value.parse("{\"config_fields\":[\"filter\",\"fields\",\"sort\",\"sort_dir\",\"limit\",\"expression\",\"mode\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
-    apps.push("publish_files", std.json.Value.parse("{\"config_fields\":[\"slots\"],\"kind\":\"local\"}") ?? .Null)
-    apps.push("ai_prompt", std.json.Value.parse("{\"config_fields\":[\"user_prompt_template\",\"system_prompt\",\"model\",\"output_filename\"],\"kind\":\"external\"}") ?? .Null)
-    apps.push("ai_search", std.json.Value.parse("{\"config_fields\":[\"query_template\",\"system_prompt\",\"model\",\"output_filename\"],\"kind\":\"external\"}") ?? .Null)
-    apps.push("timer", std.json.Value.parse("{\"config_fields\":[\"interval_sec\",\"label\",\"calendar\"],\"kind\":\"external\"}") ?? .Null)
+    apps.push("asset_table", std.json.Value.parse("{\"config_fields\":[\"rows\",\"data\",\"output_filename\",\"display\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("data_table", std.json.Value.parse("{\"config_fields\":[\"rows\",\"data\",\"output_filename\",\"display\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("input_form", std.json.Value.parse("{\"config_fields\":[\"title\",\"fields\",\"values\",\"output_filename\",\"display\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("fetch_data", std.json.Value.parse("{\"config_fields\":[\"url\",\"extract_path\",\"output_filename\",\"responses\",\"display\"],\"kind\":\"external\",\"fixture_extract_path\":\"If fixture is a raw JSON object (not an array of rows) and extract_path is set, auto check/spec apply runs the same extract_path extractor as live fetch_data. Arrays of rows are kept as-is.\"}") ?? .Null)
+    apps.push("transform_data", transform_schema_entry())
+    apps.push("publish_files", std.json.Value.parse("{\"config_fields\":[\"slots\",\"display\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("ai_prompt", std.json.Value.parse("{\"config_fields\":[\"user_prompt_template\",\"system_prompt\",\"model\",\"output_filename\",\"display\"],\"kind\":\"external\"}") ?? .Null)
+    apps.push("ai_search", std.json.Value.parse("{\"config_fields\":[\"query_template\",\"system_prompt\",\"model\",\"output_filename\",\"display\"],\"kind\":\"external\"}") ?? .Null)
+    apps.push("timer", std.json.Value.parse("{\"config_fields\":[\"interval_sec\",\"label\",\"calendar\",\"display\"],\"kind\":\"external\"}") ?? .Null)
 
     let allowed = std.buf.new<std.json.Value>()
     for id in allowed_app_ids() {
         allowed.push(.Str { value: id.clone() })
     }
+    let displays = std.buf.new<std.json.Value>()
+    for d in allowed_display_values() {
+        displays.push(.Str { value: d.clone() })
+    }
     let root = std.json.object()
-    root.push("version", std.json.Value.from_i64(1))
+    root.push("version", std.json.Value.from_i64(2))
     root.push("allowed_app_ids", .List { items: allowed })
+    root.push("allowed_display", .List { items: displays })
+    root.push("display", display_schema_entry())
     root.push("apps", apps.finish())
     root.push("error_shape", std.json.Value.parse("{\"code\":\"string\",\"message\":\"string\",\"box\":null,\"field\":null}") ?? .Null)
-    root.push("spec", std.json.Value.parse("{\"version\":1,\"name\":\"string\",\"boxes\":[{\"id\":\"string\",\"app_id\":\"string\",\"title\":\"string\",\"config\":{},\"x\":0,\"y\":0,\"fixture\":null}],\"edges\":[{\"from\":\"id_or_title\",\"to\":\"id_or_title\"}]}") ?? .Null)
+    root.push("spec", std.json.Value.parse("{\"version\":1,\"name\":\"string\",\"today\":\"YYYY-MM-DD optional\",\"boxes\":[{\"id\":\"string\",\"app_id\":\"string\",\"title\":\"string\",\"display\":\"auto|metric|list_total|hour_status|target_gauge|allocation|sparkline|table|prose\",\"config\":{},\"x\":0,\"y\":0,\"fixture\":null}],\"edges\":[{\"from\":\"id_or_title\",\"to\":\"id_or_title\"}]}") ?? .Null)
+    root.push("examples", example_specs_brief())
+    root.push("cli", std.json.Value.parse("{\"commands\":[\"serve\",\"validate <file.json>\",\"check <file.json>\",\"help\"],\"env\":[\"AUTO_PORT\",\"AUTO_DB\",\"AUTO_WEB_DIST\",\"OPENROUTER_API_KEY\",\"AUTO_TODAY\"]}") ?? .Null)
+    root.finish()
+}
+
+priv fn example_specs_brief() -> std.json.Value {
+    let arr = std.buf.new<std.json.Value>()
+    arr.push(std.json.Value.parse("{\"id\":\"coast-weather\",\"summary\":\"thresholds form + Open-Meteo hourly fetch (extract_path hourly) + comfort_windows filter using $$thresholds.* + ai brief\"}") ?? .Null)
+    arr.push(std.json.Value.parse("{\"id\":\"portfolio-pulse\",\"summary\":\"holdings table + Frankfurter FX fetch + fx_allocation transform + ai tear-sheet\"}") ?? .Null)
+    arr.push(std.json.Value.parse("{\"id\":\"culture-radar\",\"summary\":\"HN front-page fetch (extract_path hits) + points filter + editorial folio\"}") ?? .Null)
+    arr.push(std.json.Value.parse("{\"id\":\"river-levels\",\"summary\":\"stations + gauge fixture + river convert expression + publish_files\"}") ?? .Null)
+    .List { items: arr }
+}
+
+priv fn transform_schema_entry() -> std.json.Value {
+    let root = std.json.object()
+    let fields = std.buf.new<std.json.Value>()
+    for f in ["filter", "join", "derive", "aggregate", "fields", "sort", "sort_dir", "limit", "expression", "mode", "output_filename", "display"] {
+        fields.push(.Str { value: f.clone() })
+    }
+    root.push("config_fields", .List { items: fields })
+    root.push("kind", .Str { value: "local" })
+    let grammar = std.json.object()
+    grammar.push("filter", .Str { value: "Boolean predicate over row fields and $$ref.field; supports &&/||/and/or, comparisons, today(), days_until(field)" })
+    grammar.push("join", std.json.Value.parse("{\"on\":\"key\",\"left\":\"optional upstream alias\",\"right\":\"optional upstream alias\",\"how\":\"inner|left\"}") ?? .Null)
+    grammar.push("derive", .Str { value: "map of col -> expr with + - * / days_until() and boolean predicates" })
+    grammar.push("aggregate", std.json.Value.parse("{\"op\":\"sum|count|min|max|avg\",\"field\":\"amount\",\"as\":\"total\",\"group_by\":\"optional\"}") ?? .Null)
+    grammar.push("expression", .Str { value: "shorthand sum(field)|count()|min|max|avg OR legacy . / river convert; unknown syntax fails invalid_expression" })
+    grammar.push("today", .Str { value: "today() returns YYYY-MM-DD; override via AUTO_TODAY or spec.today; today()+N / today()-$$ref supported" })
+    grammar.push("days_until", .Str { value: "days_until(due) signed integer days from today() to ISO date field" })
+    grammar.push("pipeline", .Str { value: "join -> derive -> filter -> sort -> limit -> aggregate" })
+    grammar.push("refs", .Str { value: "$$ref.field resolves against edge alias, source box id, and source box title (case-insensitive / slug-normalized). Unresolved refs fail with unresolved_ref. Type-mismatched ordered compares fail with type_mismatch." })
+    root.push("grammar", grammar.finish())
+    root.finish()
+}
+
+priv fn display_schema_entry() -> std.json.Value {
+    let root = std.json.object()
+    root.push("hint", .Str { value: "Optional box display (top-level spec box.display or config.display). Studio also infers visuals from data shape when display is auto/omitted." })
+    root.push("inference", std.json.Value.parse("{\"metric\":\"single numeric aggregate / scalar\",\"list_total\":\"rows with an amount/value column\",\"hour_status\":\"1-6 targeted hours or ok/pass boolean\",\"target_gauge\":\"rows with label + current value + target\",\"allocation\":\"rows with share_pct\",\"sparkline\":\"rows with hour/time + numeric\",\"prose\":\"string/markdown (ai_prompt/ai_search)\"}") ?? .Null)
+    root.push("shape_warnings", .Str { value: "auto check emits display_shape_mismatch warnings when an explicit display (not auto/table) does not match the evaluated output shape. Warnings do not fail the exit code by themselves; box execution errors do." })
     root.finish()
 }

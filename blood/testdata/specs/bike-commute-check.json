@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "name": "Bike commute check",
+  "boxes": [
+    {
+      "id": "limits",
+      "app_id": "input_form",
+      "title": "limits",
+      "config": {
+        "output_filename": "limits.json",
+        "values": { "max_rain": 2.0 }
+      },
+      "fixture": { "max_rain": 2.0 }
+    },
+    {
+      "id": "forecast",
+      "app_id": "fetch_data",
+      "title": "forecast",
+      "config": {
+        "url": "https://api.open-meteo.com/v1/forecast?latitude=37.77&longitude=-122.42&hourly=precipitation&forecast_days=1",
+        "extract_path": "hourly",
+        "output_filename": "hourly.json"
+      },
+      "fixture": {
+        "latitude": 37.77,
+        "longitude": -122.42,
+        "hourly": {
+          "time": [
+            "2026-12-28T07:00",
+            "2026-12-28T08:00",
+            "2026-12-28T09:00",
+            "2026-12-28T17:00",
+            "2026-12-28T18:00",
+            "2026-12-28T19:00"
+          ],
+          "precipitation": [0.0, 0.4, 3.5, 1.2, 0.8, 4.0]
+        }
+      }
+    },
+    {
+      "id": "commute",
+      "app_id": "transform_data",
+      "title": "commute",
+      "config": {
+        "derive": {
+          "ok": "rain_mm <= $limits.max_rain && (hour == \"08:00\" || hour == \"17:00\" || hour == \"18:00\")"
+        },
+        "filter": "ok == true",
+        "fields": ["hour", "rain_mm", "ok"],
+        "output_filename": "commute.json",
+        "display": "hour_status"
+      },
+      "display": "hour_status"
+    }
+  ],
+  "edges": [
+    { "from": "limits", "to": "commute" },
+    { "from": "forecast", "to": "commute" }
+  ]
+}

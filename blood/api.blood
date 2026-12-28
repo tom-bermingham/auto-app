@@ -74,14 +74,15 @@ priv fn db_err(e: sql.Error) -> http.Response needs { std.sys.Stdio } {
 priv fn model_err(e: auto.model.Error) -> http.Response {
     let status: u16 = if e.code == "not_found" || e.code == "unknown_example" {
         404
-    } else if e.code == "proposal_stale" {
+    } else if e.code == "proposal_stale" || e.code == "duplicate_box_id" {
         409
     } else if e.code == "invalid_name" {
         400
     } else {
         400
     }
-    api_err(status, e.code.clone(), e.message.clone(), .None, .None)
+    let field: Option<str> = if e.code == "duplicate_box_id" { .Some("id") } else { .None }
+    api_err(status, e.code.clone(), e.message.clone(), .None, field)
 }
 
 priv fn model_err_code(code: str, message: str) -> http.Response {
@@ -175,6 +176,13 @@ priv fn create_box(req: http.Request, project_id: str) -> http.Response
     if !auto.spec.config_is_object(draft.config) {
         return field_err(400, "invalid_config", "config must be a JSON object", "config")
     }
+    if draft.config.is_object() {
+        let disp = (draft.config.get("display") catch { _ => .Null }).as_str() ?? ""
+        if !auto.spec.is_known_display(disp) {
+            let allowed = std.text.join(auto.spec.allowed_display_values(), ", ")
+            return field_err(400, "invalid_config", "unknown display '${disp}'; allowed: [${allowed}]", "display")
+        }
+    }
     try {
         let _ = require_project(project_id)?
         let cfg = if draft.config.is_null() { std.json.object().finish() } else { draft.config.clone() }
@@ -182,7 +190,7 @@ priv fn create_box(req: http.Request, project_id: str) -> http.Response
         let _ = auto.store.append_event(project_id, "box.created", node.id, "Created ${node.name}")?
         http.Response.json(201, node)
     } catch {
-        auto.model.Error { code, message } => model_err_code(code, message),
+        auto.model.Error { code, message } => model_err(auto.model.err(code, message)),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -204,11 +212,19 @@ priv fn want_auto_propagate(req: http.Request, patch: auto.model.PatchBox) -> bo
 }
 
 priv fn patch_box(req: http.Request, project_id: str, box_id: str) -> http.Response
-    needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio }
+    needs { sql.Db, std.sys.Clock, std.sys.Env, http.SseHub, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.PatchBox>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
     if draft.config is .Some(cfg) && !auto.spec.config_is_object(cfg) {
         return field_err(400, "invalid_config", "config must be a JSON object", "config")
+    }
+    // Validate optional config.display against the canonical enum.
+    if draft.config is .Some(cfg) && cfg.is_object() {
+        let disp = (cfg.get("display") catch { _ => .Null }).as_str() ?? ""
+        if !auto.spec.is_known_display(disp) {
+            let allowed = std.text.join(auto.spec.allowed_display_values(), ", ")
+            return field_err(400, "invalid_config", "unknown display '${disp}'; allowed: [${allowed}]", "display")
+        }
     }
     try {
         let _ = require_project(project_id)?
@@ -231,7 +247,12 @@ priv fn patch_box(req: http.Request, project_id: str, box_id: str) -> http.Respo
         let inspect = auto.store.build_inspect(project_id)?
         http.Response.json(200, auto.model.BoxMutationResult { box: updated, inspect })
     } catch {
-        auto.model.Error { code, message } => model_err_code(code, message),
+        auto.model.Error { code, message } => {
+            if code == "duplicate_box_id" {
+                return api_err(409, code, message, .None, .Some("id"))
+            }
+            model_err_code(code, message)
+        },
         auto.engine.RunError { message } => refuse(400, "propagate_failed", message),
         e => db_err(e),
     }
@@ -357,7 +378,7 @@ priv fn get_spec(project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio
 }
 
 priv fn put_spec(req: http.Request, project_id: str) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.ProjectSpec>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
     let issues = auto.spec.validate_spec(draft)

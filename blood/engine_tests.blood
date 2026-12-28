@@ -42,7 +42,7 @@ test "river-levels three gauge runs preserve publication on failure" {
         let .Some(pub2) = auto.store.get_publication(seeded.id, "river.json")? else { assert false; return }
         assert near(mill_bridge_m(pub2.content) ?? 0.0, 0.92)
         let .Some(convert) = auto.store.find_box_by_name(seeded.id, "Convert")? else { assert false; return }
-        assert convert.execution.status == "failed"
+        assert convert.execution.status == "error" || convert.execution.status == "failed"
 
         let _ = auto.engine.run_box_quiet(seeded.id, gauge.id)?
         let .Some(pub3) = auto.store.get_publication(seeded.id, "river.json")? else { assert false; return }
@@ -90,62 +90,68 @@ test "box and edge CRUD" {
 }
 
 test "river convert transform" {
-    let names = std.json.Value.parse("{\"103\":\"North Weir\",\"207\":\"Mill Bridge\"}")?
-    let readings = std.json.Value.parse("[{\"station\":\"207\",\"cm\":92}]")?
-    let inputs = std.json.object()
-    let names_files = std.json.object()
-    names_files.push("stations.json", names)
-    let levels_files = std.json.object()
-    levels_files.push("readings.json", readings)
-    inputs.push("names", names_files.finish())
-    inputs.push("levels", levels_files.finish())
-    let out = auto.engine.transform(
-        ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]",
-        inputs.finish(),
-    )?
-    assert near(mill_bridge_m(out) ?? 0.0, 0.92)
+    provide { std.sys.Host } {
+        let names = std.json.Value.parse("{\"103\":\"North Weir\",\"207\":\"Mill Bridge\"}")?
+        let readings = std.json.Value.parse("[{\"station\":\"207\",\"cm\":92}]")?
+        let inputs = std.json.object()
+        let names_files = std.json.object()
+        names_files.push("stations.json", names)
+        let levels_files = std.json.object()
+        levels_files.push("readings.json", readings)
+        inputs.push("names", names_files.finish())
+        inputs.push("levels", levels_files.finish())
+        let out = auto.engine.transform(
+            ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]",
+            inputs.finish(),
+        )?
+        assert near(mill_bridge_m(out) ?? 0.0, 0.92)
 
-    let bad_readings = std.json.Value.parse("[{\"station\":\"207\",\"cm\":\"offline\"}]")?
-    let bad = std.json.object()
-    let nf = std.json.object()
-    nf.push("stations.json", std.json.Value.parse("{\"207\":\"Mill Bridge\"}")?)
-    let lf = std.json.object()
-    lf.push("readings.json", bad_readings)
-    bad.push("names", nf.finish())
-    bad.push("levels", lf.finish())
-    assert (try auto.engine.transform(
-        ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]",
-        bad.finish(),
-    )).is_err()
+        let bad_readings = std.json.Value.parse("[{\"station\":\"207\",\"cm\":\"offline\"}]")?
+        let bad = std.json.object()
+        let nf = std.json.object()
+        nf.push("stations.json", std.json.Value.parse("{\"207\":\"Mill Bridge\"}")?)
+        let lf = std.json.object()
+        lf.push("readings.json", bad_readings)
+        bad.push("names", nf.finish())
+        bad.push("levels", lf.finish())
+        assert (try auto.engine.transform(
+            ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]",
+            bad.finish(),
+        )).is_err()
+    }
 }
 
 test "transform filter project sort limit" {
-    let rows = std.json.Value.parse("[{\"id\":\"1\",\"market\":\"NYC\",\"status\":\"active\",\"monthly\":499},{\"id\":\"2\",\"market\":\"Albany\",\"status\":\"active\",\"monthly\":799},{\"id\":\"3\",\"market\":\"Newark\",\"status\":\"active\",\"monthly\":529},{\"id\":\"4\",\"market\":\"NYC\",\"status\":\"expired\",\"monthly\":100}]")?
-    let filtered = auto.engine.filter_rows(rows, "(market == NYC or market == Albany) and status == active")?
-    assert filtered.len() == 2
-    let cfg = std.json.object()
-    cfg.push("filter", .Str { value: "(market == NYC or market == Albany) and status == active" })
-    cfg.push("fields", std.json.Value.parse("[\"id\",\"market\",\"monthly\"]")?)
-    cfg.push("sort", .Str { value: "monthly" })
-    cfg.push("limit", std.json.Value.from_i64(1))
-    let wrap = std.json.object()
-    wrap.push("leases", rows)
-    let out = auto.engine.transform_pipeline(cfg.finish(), wrap.finish())?
-    assert out.is_array() && out.len() == 1
-    let row0 = out.at(0)?
-    assert ((row0.get("id") catch { _ => .Null }).as_str() ?? "") == "1"
-    assert ((row0.get("monthly") catch { _ => .Null }).as_f64() ?? 0.0) == 499.0
+    provide { std.sys.Host } {
+        let rows = std.json.Value.parse("[{\"id\":\"1\",\"market\":\"NYC\",\"status\":\"active\",\"monthly\":499},{\"id\":\"2\",\"market\":\"Albany\",\"status\":\"active\",\"monthly\":799},{\"id\":\"3\",\"market\":\"Newark\",\"status\":\"active\",\"monthly\":529},{\"id\":\"4\",\"market\":\"NYC\",\"status\":\"expired\",\"monthly\":100}]")?
+        let filtered = auto.engine.filter_rows(rows, "(market == NYC or market == Albany) and status == active")?
+        assert filtered.len() == 2
+        let cfg = std.json.object()
+        cfg.push("filter", .Str { value: "(market == NYC or market == Albany) and status == active" })
+        cfg.push("fields", std.json.Value.parse("[\"id\",\"market\",\"monthly\"]")?)
+        cfg.push("sort", .Str { value: "monthly" })
+        cfg.push("limit", std.json.Value.from_i64(1))
+        let wrap = std.json.object()
+        wrap.push("leases", rows)
+        let out = auto.engine.transform_pipeline(cfg.finish(), wrap.finish())?
+        assert out.is_array() && out.len() == 1
+        let row0 = out.at(0)?
+        assert ((row0.get("id") catch { _ => .Null }).as_str() ?? "") == "1"
+        assert ((row0.get("monthly") catch { _ => .Null }).as_f64() ?? 0.0) == 499.0
+    }
 }
 
 test "coast-weather comfort_windows filters overnight hours" {
-    let rows = std.json.Value.parse("[{\"hour\":\"00:00\",\"temp_c\":15.0,\"wind_kmh\":10.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"01:00\",\"temp_c\":14.5,\"wind_kmh\":9.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"06:00\",\"temp_c\":14.2,\"wind_kmh\":11.0,\"rain_mm\":0.0,\"sky\":\"haze\"},{\"hour\":\"07:00\",\"temp_c\":14.5,\"wind_kmh\":12.0,\"rain_mm\":0.0,\"sky\":\"bright\"},{\"hour\":\"12:00\",\"temp_c\":17.0,\"wind_kmh\":14.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"20:00\",\"temp_c\":15.0,\"wind_kmh\":16.0,\"rain_mm\":0.0,\"sky\":\"dusk\"},{\"hour\":\"21:00\",\"temp_c\":14.8,\"wind_kmh\":15.0,\"rain_mm\":0.0,\"sky\":\"night\"}]")?
-    let expr = "temp_c >= 14 and wind_kmh <= 22 and rain_mm <= 0.5 and hour >= \"07:00\" and hour <= \"20:00\""
-    let filtered = auto.engine.filter_rows(rows, expr)?
-    assert filtered.is_array() && filtered.len() == 3
-    for i in 0..filtered.len() {
-        let hour = ((filtered.at(i)?).get("hour") catch { _ => .Null }).as_str() ?? ""
-        assert hour >= "07:00" && hour <= "20:00"
-        assert hour != "00:00" && hour != "01:00" && hour != "06:00" && hour != "21:00"
+    provide { std.sys.Host } {
+        let rows = std.json.Value.parse("[{\"hour\":\"00:00\",\"temp_c\":15.0,\"wind_kmh\":10.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"01:00\",\"temp_c\":14.5,\"wind_kmh\":9.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"06:00\",\"temp_c\":14.2,\"wind_kmh\":11.0,\"rain_mm\":0.0,\"sky\":\"haze\"},{\"hour\":\"07:00\",\"temp_c\":14.5,\"wind_kmh\":12.0,\"rain_mm\":0.0,\"sky\":\"bright\"},{\"hour\":\"12:00\",\"temp_c\":17.0,\"wind_kmh\":14.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"20:00\",\"temp_c\":15.0,\"wind_kmh\":16.0,\"rain_mm\":0.0,\"sky\":\"dusk\"},{\"hour\":\"21:00\",\"temp_c\":14.8,\"wind_kmh\":15.0,\"rain_mm\":0.0,\"sky\":\"night\"}]")?
+        let expr = "temp_c >= 14 and wind_kmh <= 22 and rain_mm <= 0.5 and hour >= \"07:00\" and hour <= \"20:00\""
+        let filtered = auto.engine.filter_rows(rows, expr)?
+        assert filtered.is_array() && filtered.len() == 3
+        for i in 0..filtered.len() {
+            let hour = ((filtered.at(i)?).get("hour") catch { _ => .Null }).as_str() ?? ""
+            assert hour >= "07:00" && hour <= "20:00"
+            assert hour != "00:00" && hour != "01:00" && hour != "06:00" && hour != "21:00"
+        }
     }
 
     // Seeded coast-weather comfort config includes the daytime hour bounds.

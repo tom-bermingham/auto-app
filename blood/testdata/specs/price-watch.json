@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "name": "Price watch",
+  "boxes": [
+    {
+      "id": "price_list",
+      "app_id": "data_table",
+      "title": "price_list",
+      "config": {
+        "output_filename": "prices.json",
+        "rows": [
+          { "item": "White Gold Plated Princess", "price": 9.99 },
+          { "item": "Fjallraven", "price": 109.95 },
+          { "item": "Mens Cotton Jacket", "price": 55.99 },
+          { "item": "Solid Gold Petite Micropave", "price": 168.0 }
+        ]
+      },
+      "fixture": [
+        { "item": "White Gold Plated Princess", "price": 9.99 },
+        { "item": "Fjallraven", "price": 109.95 },
+        { "item": "Mens Cotton Jacket", "price": 55.99 },
+        { "item": "Solid Gold Petite Micropave", "price": 168.0 }
+      ]
+    },
+    {
+      "id": "watchlist",
+      "app_id": "data_table",
+      "title": "watchlist",
+      "config": {
+        "output_filename": "watch.json",
+        "rows": [
+          { "item": "White Gold Plated Princess", "target_price": 12.0 },
+          { "item": "Fjallraven", "target_price": 120.0 },
+          { "item": "Mens Cotton Jacket", "target_price": 40.0 },
+          { "item": "Solid Gold Petite Micropave", "target_price": 150.0 }
+        ]
+      },
+      "fixture": [
+        { "item": "White Gold Plated Princess", "target_price": 12.0 },
+        { "item": "Fjallraven", "target_price": 120.0 },
+        { "item": "Mens Cotton Jacket", "target_price": 40.0 },
+        { "item": "Solid Gold Petite Micropave", "target_price": 150.0 }
+      ]
+    },
+    {
+      "id": "deals",
+      "app_id": "transform_data",
+      "title": "deals",
+      "config": {
+        "join": { "on": "item", "left": "price_list", "right": "watchlist", "how": "inner" },
+        "filter": "price <= target_price",
+        "output_filename": "deals.json",
+        "display": "list_total"
+      },
+      "display": "list_total"
+    }
+  ],
+  "edges": [
+    { "from": "price_list", "to": "deals" },
+    { "from": "watchlist", "to": "deals" }
+  ]
+}

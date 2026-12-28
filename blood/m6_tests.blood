@@ -1,0 +1,246 @@
+/// Milestone 6: agent-ready deterministic engine acceptance + regression tests.
+namespace auto.m6_tests
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001
+}
+
+priv fn box_by_id(inspect: auto.model.Inspect, id: str) -> Option<auto.model.BoxNode> {
+    for b in inspect.boxes {
+        if b.id == id { return .Some(b.clone()) }
+    }
+    .None
+}
+
+priv fn load_spec(path: str) -> auto.model.ProjectSpec
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, Malformed }
+{
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<auto.model.ProjectSpec>(text)?
+}
+
+test "m6 acceptance bills-due-soon" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let spec = load_spec("testdata/specs/bills-due-soon.json")?
+        assert auto.spec.validate_spec(spec).is_empty()
+        let report = auto.spec.check_spec_in_store(spec)?
+        assert report.ok
+        let .Some(due) = box_by_id(report.inspect, "due_soon") else { assert false; return }
+        assert due.value.is_array()
+        assert due.value.len() == 1
+        let row = due.value.at(0)?
+        assert ((row.get("name") catch { _ => .Null }).as_str() ?? "") == "Electric"
+        let .Some(total) = box_by_id(report.inspect, "total") else { assert false; return }
+        assert near((total.value.get("total") catch { _ => .Null }).as_f64() ?? 0.0, 94.5)
+    }
+}
+
+test "m6 acceptance bike-commute-check extract_path" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let spec = load_spec("testdata/specs/bike-commute-check.json")?
+        assert auto.spec.validate_spec(spec).is_empty()
+        let report = auto.spec.check_spec_in_store(spec)?
+        assert report.ok
+        let .Some(commute) = box_by_id(report.inspect, "commute") else { assert false; return }
+        assert commute.value.is_array()
+        assert commute.value.len() == 3
+        let hours = ""
+        for i in 0..commute.value.len() {
+            let h = ((commute.value.at(i)?).get("hour") catch { _ => .Null }).as_str() ?? ""
+            hours.push("${h},")
+        }
+        assert hours.contains("08:00") && hours.contains("17:00") && hours.contains("18:00")
+    }
+}
+
+test "m6 acceptance price-watch join" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let spec = load_spec("testdata/specs/price-watch.json")?
+        assert auto.spec.validate_spec(spec).is_empty()
+        let report = auto.spec.check_spec_in_store(spec)?
+        assert report.ok
+        let .Some(deals) = box_by_id(report.inspect, "deals") else { assert false; return }
+        assert deals.value.is_array()
+        assert deals.value.len() == 2
+        let names = ""
+        for i in 0..deals.value.len() {
+            let n = ((deals.value.at(i)?).get("item") catch { _ => .Null }).as_str() ?? ""
+            names.push("${n}|")
+        }
+        assert names.contains("White Gold Plated Princess")
+        assert names.contains("Fjallraven")
+    }
+}
+
+test "m6 project-scoped box ids and loud unresolved_ref" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        auto.store.migrate()?
+        let p1 = auto.store.create_project("A", "")?
+        let p2 = auto.store.create_project("B", "")?
+        let _ = auto.store.create_box_with_id(p1.id, "thresholds", "thresholds", "input_form", 0.0, 0.0, std.json.object().finish())?
+        let _ = auto.store.create_box_with_id(p2.id, "thresholds", "thresholds", "input_form", 0.0, 0.0, std.json.object().finish())?
+        assert auto.store.get_box_node(p1.id, "thresholds")?.is_some()
+        assert auto.store.get_box_node(p2.id, "thresholds")?.is_some()
+        let dup = try {
+            auto.store.create_box_with_id(p1.id, "thresholds", "again", "input_form", 1.0, 1.0, std.json.object().finish())?
+            true
+        } catch {
+            auto.model.Error { code, .. } => {
+                assert code == "duplicate_box_id"
+                false
+            }
+            other => fail other,
+        }
+        assert !dup
+
+        // Loud unresolved_ref on transform.
+        let src = auto.store.create_box_with_id(p1.id, "rows", "rows", "data_table", 0.0, 0.0, std.json.Value.parse("{\"output_filename\":\"data.json\"}")?)?
+        let sink = auto.store.create_box_with_id(
+            p1.id,
+            "bad",
+            "bad",
+            "transform_data",
+            10.0,
+            0.0,
+            std.json.Value.parse("{\"filter\":\"n >= $$missing.limit\",\"output_filename\":\"out.json\"}")?,
+        )?
+        let _ = auto.store.create_edge(p1.id, src.id, sink.id, "rows", "data.json")?
+        auto.store.seed_box_value(
+            p1.id,
+            src.id,
+            auto.engine.outputs_with(std.json.object().finish(), "data.json", std.json.Value.parse("[{\"n\":1}]")?),
+            std.json.Value.parse("[{\"n\":1}]")?,
+        )?
+        let _ = auto.engine.recompute_local(p1.id, sink.id) catch {
+            auto.engine.RunError { message } => {
+                assert message.contains("unresolved_ref")
+                auto.store.set_box_execution(p1.id, sink.id, "error", message, .Null, false)?
+            }
+            other => fail other,
+        }
+        let .Some(node) = auto.store.get_box_node(p1.id, sink.id)? else { assert false; return }
+        assert node.execution.status == "error"
+        assert node.execution.error.contains("unresolved_ref") || node.execution.error.contains("missing")
+    }
+}
+
+test "m6 example export round-trip auto check" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+    } {
+        auto.store.migrate()?
+        for id in ["coast-weather", "portfolio-pulse", "culture-radar", "river-levels"] {
+            let project = auto.store.create_project(id, "")?
+            let seeded = auto.apps.seed_example_quiet(move project, id)?
+            let exported = auto.spec.export_spec(seeded.id)?
+            // Fixtures should be non-null for living examples.
+            let saw_fixture = false
+            for b in exported.boxes {
+                if !b.fixture.is_null() { saw_fixture = true }
+            }
+            assert saw_fixture
+            let report = auto.spec.check_spec_in_store(exported)?
+            if !report.ok {
+                for b in report.inspect.boxes {
+                    if b.execution.status == "error" || b.execution.status == "failed" {
+                        std.sys.Stdio.eprintln("m6 round-trip ${id} box ${b.name}/${b.id}: ${b.execution.status} ${b.execution.error}")
+                    }
+                }
+            }
+            assert report.ok
+            // Comfort windows / transforms should not collapse to empty for living examples.
+            if id == "coast-weather" {
+                let found = false
+                for b in report.inspect.boxes {
+                    if b.name == "comfort_windows" || b.id == "comfort_windows" {
+                        assert b.value.is_array()
+                        assert b.value.len() > 0
+                        found = true
+                    }
+                }
+                assert found
+            }
+        }
+    }
+}
+
+test "m6 display validation and schema" {
+    provide { std.sys.Host } {
+        let bad = auto.model.ProjectSpec {
+            version: 1,
+            boxes: [
+                auto.model.SpecBox {
+                    id: "a",
+                    app_id: "input_form",
+                    title: "A",
+                    config: std.json.object().finish(),
+                    display: "headline",
+                },
+            ],
+        }
+        let issues = auto.spec.validate_spec(bad)
+        assert issues.len() >= 1
+        assert issues[0].code == "invalid_config"
+        assert issues[0].message.contains("metric")
+
+        let schema = auto.spec.schema_catalog()
+        assert ((schema.get("version") catch { _ => .Null }).as_i64() ?? 0) >= 2
+        let apps = schema.get("apps") catch { _ => .Null }
+        let td = apps.get("transform_data") catch { _ => .Null }
+        assert !(td.get("grammar") catch { _ => .Null }).is_null()
+        let allowed = schema.get("allowed_display") catch { _ => .Null }
+        assert allowed.is_array() && allowed.len() >= 9
+    }
+}
+
+test "m6 downstream history snapshot on reactive patch" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([21u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            example: "coast-weather",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+        let .Some(thresholds) = auto.store.find_box_by_name(project.id, "thresholds")? else { assert false; return }
+        let .Some(comfort) = auto.store.find_box_by_name(project.id, "comfort_windows")? else { assert false; return }
+        let before_len = if comfort.value.is_array() { comfort.value.len() } else { 0 }
+        let hist_before = std.json.decode<auto.model.BoxHistory>(std.text.from_utf8(
+            server.get("/api/v2/projects/${project.id}/boxes/${comfort.id}/history?limit=50").body,
+        ) ?? "")?
+
+        let new_cfg = std.json.Value.parse("{\"title\":\"Comfort thresholds\",\"output_filename\":\"thresholds.json\",\"fields\":[{\"name\":\"location\",\"type\":\"text\"},{\"name\":\"min_temp_c\",\"type\":\"number\"},{\"name\":\"max_wind_kmh\",\"type\":\"number\"},{\"name\":\"max_rain_mm\",\"type\":\"number\"}],\"values\":{\"location\":\"Big Sur Coast\",\"min_temp_c\":16,\"max_wind_kmh\":18,\"max_rain_mm\":0.2}}")?
+        let patched = server.call(http.TestReq.patch(
+            "/api/v2/projects/${project.id}/boxes/${thresholds.id}",
+        ).json(auto.model.PatchBox { config: .Some(new_cfg), auto_propagate: .Some(true) }))
+        assert patched.status == 200
+
+        let hist_after = std.json.decode<auto.model.BoxHistory>(std.text.from_utf8(
+            server.get("/api/v2/projects/${project.id}/boxes/${comfort.id}/history?limit=50").body,
+        ) ?? "")?
+        assert hist_after.entries.len() > hist_before.entries.len()
+        let .Some(comfort2) = auto.store.get_box_node(project.id, comfort.id)? else { assert false; return }
+        let after_len = if comfort2.value.is_array() { comfort2.value.len() } else { 0 }
+        // Thresholds tightened → fewer or equal comfort rows; history should record the delta.
+        assert after_len <= before_len
+        let saw_recomputed = false
+        let events = auto.store.list_history(project.id)?
+        for ev in events {
+            if ev.box_id == comfort.id && (ev.kind == "box.recomputed" || ev.message.contains("rows")) {
+                saw_recomputed = true
+            }
+        }
+        assert saw_recomputed
+    }
+}

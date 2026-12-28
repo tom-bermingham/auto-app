@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS projects(
     created_at_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS boxes(
-    id TEXT PRIMARY KEY NOT NULL,
+    id TEXT NOT NULL,
     project_id TEXT NOT NULL,
     name TEXT NOT NULL,
     app_id TEXT NOT NULL,
@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS boxes(
     outputs_json TEXT NOT NULL DEFAULT '{}',
     last_good_json TEXT NOT NULL DEFAULT 'null',
     stale INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project_id, id),
     FOREIGN KEY(project_id) REFERENCES projects(id)
 );
 CREATE INDEX IF NOT EXISTS boxes_by_project ON boxes(project_id);
@@ -174,6 +175,11 @@ priv struct CountRow {
 }
 
 @derive(sql.Row)
+priv struct SqliteMasterRow {
+    sql_text: str,
+}
+
+@derive(sql.Row)
 priv struct ProposalRow {
     id: str,
     project_id: str,
@@ -191,6 +197,49 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     // Best-effort upgrade for DBs created before Milestone 3 / 4.
     let _ = sql"ALTER TABLE boxes ADD COLUMN last_good_json TEXT NOT NULL DEFAULT 'null'".exec() catch { _ => 0 }
     let _ = sql"ALTER TABLE boxes ADD COLUMN stale INTEGER NOT NULL DEFAULT 0".exec() catch { _ => 0 }
+    upgrade_boxes_project_scoped_pk()?
+}
+
+/// Rebuild `boxes` with composite PRIMARY KEY (project_id, id) when upgrading from id-only PK.
+priv fn upgrade_boxes_project_scoped_pk() needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT sql AS sql_text FROM sqlite_master WHERE type = 'table' AND name = 'boxes'".query_opt<SqliteMasterRow>()? else {
+        return
+    }
+    let ddl = row.sql_text.clone()
+    if ddl.contains("PRIMARY KEY(project_id, id)") || ddl.contains("PRIMARY KEY (project_id, id)") {
+        return
+    }
+    // Old schema used `id TEXT PRIMARY KEY` — rebuild so two projects can share local box ids.
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS boxes_m6(
+    id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    app_id TEXT NOT NULL,
+    pos_x REAL NOT NULL DEFAULT 0,
+    pos_y REAL NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_summary_json TEXT NOT NULL DEFAULT 'null',
+    outputs_json TEXT NOT NULL DEFAULT '{}',
+    last_good_json TEXT NOT NULL DEFAULT 'null',
+    stale INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project_id, id),
+    FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+INSERT OR IGNORE INTO boxes_m6(
+    id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error,
+    last_summary_json, outputs_json, last_good_json, stale
+)
+SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error,
+    last_summary_json, outputs_json, coalesce(last_good_json, 'null'), coalesce(stale, 0)
+FROM boxes;
+DROP TABLE boxes;
+ALTER TABLE boxes_m6 RENAME TO boxes;
+CREATE INDEX IF NOT EXISTS boxes_by_project ON boxes(project_id);
+""")?
 }
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } {
@@ -365,7 +414,7 @@ pub fn find_box_by_name(project_id: str, name: str) -> Option<auto.model.BoxNode
 
 pub fn create_box(project_id: str, name: str, app_id: str, pos_x: f64, pos_y: f64, move config: std.json.Value) -> auto.model.BoxNode
     needs { sql.Db, std.sys.Random }
-    fails { sql.Error, std.os.Errno }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
 {
     let id = new_id()?
     create_box_with_id(project_id, id, name, app_id, pos_x, pos_y, move config)?
@@ -373,8 +422,11 @@ pub fn create_box(project_id: str, name: str, app_id: str, pos_x: f64, pos_y: f6
 
 pub fn create_box_with_id(project_id: str, id: str, name: str, app_id: str, pos_x: f64, pos_y: f64, move config: std.json.Value) -> auto.model.BoxNode
     needs { sql.Db }
-    fails { sql.Error }
+    fails { sql.Error, auto.model.Error }
 {
+    if get_box(project_id, id)?.is_some() {
+        fail auto.model.err("duplicate_box_id", "duplicate box id '${id}'")
+    }
     let cfg = std.json.Value.encode(config)
     let _ = sql"INSERT INTO boxes(id, project_id, name, app_id, pos_x, pos_y, config_json) VALUES($id, $project_id, $name, $app_id, $pos_x, $pos_y, $cfg)".exec()?
     get_box_node(project_id, id)? ?? auto.model.BoxNode {
@@ -425,10 +477,18 @@ pub fn list_edges(project_id: str) -> Vec<auto.model.Edge> needs { sql.Db } fail
 
 /// True if there is already a directed path from `from` to `to` following existing edges.
 pub fn has_path(project_id: str, from: str, to: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if from == to { return true }
+    find_path(project_id, from, to)?.is_some()
+}
+
+/// Return a readable path `a -> b -> c` when `from` can reach `to`, else None.
+pub fn find_path(project_id: str, from: str, to: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if from == to {
+        return .Some("${from} -> ${to}")
+    }
     let edges = list_edges(project_id)?
     let queue: Vec<str> = [from.clone()]
     let seen: Set<str> = Set.new()
+    let parent: Map<str, str> = Map.new()
     seen.insert(from.clone())
     let i: u64 = 0
     while i < queue.len() {
@@ -436,13 +496,37 @@ pub fn has_path(project_id: str, from: str, to: str) -> bool needs { sql.Db } fa
         i += 1
         for e in edges {
             if e.src_box_id == id && !seen.contains(e.dst_box_id) {
-                if e.dst_box_id == to { return true }
+                parent.insert(e.dst_box_id.clone(), id.clone())
+                if e.dst_box_id == to {
+                    return .Some(format_path(from, to, parent))
+                }
                 seen.insert(e.dst_box_id.clone())
                 queue.push(e.dst_box_id.clone())
             }
         }
     }
-    false
+    .None
+}
+
+priv fn format_path(from: str, to: str, parent: Map<str, str>) -> str {
+    let parts: Vec<str> = [to.clone()]
+    let cur = to.clone()
+    loop {
+        let .Some(prev) = parent.lookup(cur) else { break }
+        parts.push(prev.clone())
+        if prev == from { break }
+        cur = prev.clone()
+    }
+    // Reverse into `from -> ... -> to`.
+    let out = ""
+    let i = parts.len()
+    loop {
+        if i == 0 { break }
+        i -= 1
+        if !out.is_empty() { out.push(" -> ") }
+        out.push(parts[i].clone())
+    }
+    out
 }
 
 pub fn edge_exists(project_id: str, src: str, dst: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -481,8 +565,9 @@ pub fn create_edge(project_id: str, src: str, dst: str, alias: str, filename: st
     if edge_exists(project_id, src, dst)? {
         fail auto.model.err("duplicate_edge", "edge already exists")
     }
-    if has_path(project_id, dst, src)? {
-        fail auto.model.err("cycle_detected", "edge would create a cycle")
+    if find_path(project_id, dst, src)? is .Some(path) {
+        // Adding src -> dst closes the cycle: src -> dst -> ... -> src
+        fail auto.model.err("cycle_detected", "edge would create a cycle: ${src} -> ${path}")
     }
     create_edge_unchecked(project_id, src, dst, alias, filename)?
 }
@@ -749,6 +834,78 @@ priv fn history_snapshot_changed(prev: Option<auto.model.BoxHistoryEntry>, statu
     if p.status != status { return true }
     if p.error != error { return true }
     std.json.Value.encode(p.value) != std.json.Value.encode(value)
+}
+
+/// Human-readable delta for history messages (e.g. `6 → 2 rows`).
+pub fn value_change_message(before: std.json.Value, after: std.json.Value, box_name: str) -> str {
+    if before.is_array() && after.is_array() {
+        return "${before.len()} → ${after.len()} rows"
+    }
+    if !box_name.is_empty() {
+        return "Updated ${box_name}"
+    }
+    "Value changed"
+}
+
+/// Latest per-box history entry (newest first), if any.
+pub fn latest_box_history_entry(project_id: str, box_id: str) -> Option<auto.model.BoxHistoryEntry>
+    needs { sql.Db }
+    fails { sql.Error, auto.model.Error }
+{
+    let hist = box_history(project_id, box_id, 1)?
+    if hist.entries.len() == 0 { return .None }
+    hist.entries.get_cloned(0)
+}
+
+/// Append an inspect snapshot event for `box_id` only when value/status/error changed
+/// versus the previous per-box history entry (same dedupe rule as `box_history`).
+pub fn append_box_snapshot_if_changed(
+    project_id: str,
+    box_id: str,
+    kind: str,
+    before: Option<std.json.Value>,
+) -> Option<auto.model.HistoryEvent>
+    needs { sql.Db, std.sys.Clock, http.SseHub }
+    fails { sql.Error, auto.model.Error }
+{
+    let .Some(node) = get_box_node(project_id, box_id)? else {
+        fail auto.model.err("not_found", "box not found")
+    }
+    let prev = latest_box_history_entry(project_id, box_id)?
+    if !history_snapshot_changed(prev, node.execution.status, node.value, node.execution.error) {
+        return .None
+    }
+    let message = if before is .Some(b) {
+        value_change_message(b, node.value, node.name)
+    } else {
+        "Updated ${node.name}"
+    }
+    .Some(append_event(project_id, kind, box_id, message)?)
+}
+
+/// Quiet variant of `append_box_snapshot_if_changed` (no SseHub).
+pub fn append_box_snapshot_if_changed_quiet(
+    project_id: str,
+    box_id: str,
+    kind: str,
+    before: Option<std.json.Value>,
+) -> Option<auto.model.HistoryEvent>
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, auto.model.Error }
+{
+    let .Some(node) = get_box_node(project_id, box_id)? else {
+        fail auto.model.err("not_found", "box not found")
+    }
+    let prev = latest_box_history_entry(project_id, box_id)?
+    if !history_snapshot_changed(prev, node.execution.status, node.value, node.execution.error) {
+        return .None
+    }
+    let message = if before is .Some(b) {
+        value_change_message(b, node.value, node.name)
+    } else {
+        "Updated ${node.name}"
+    }
+    .Some(append_event_quiet(project_id, kind, box_id, message)?)
 }
 
 /// Per-box history: snapshots where this box's value/status/error changed, newest first.

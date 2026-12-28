@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "name": "Bills due soon",
+  "today": "2026-12-31",
+  "boxes": [
+    {
+      "id": "window",
+      "app_id": "input_form",
+      "title": "window",
+      "config": {
+        "output_filename": "window.json",
+        "values": { "days_ahead": 3 }
+      },
+      "fixture": { "days_ahead": 3 },
+      "display": "metric"
+    },
+    {
+      "id": "bills",
+      "app_id": "data_table",
+      "title": "bills",
+      "config": {
+        "output_filename": "bills.json",
+        "rows": [
+          { "name": "Rent", "due": "2026-12-30", "amount": 1800 },
+          { "name": "Electric", "due": "2027-01-03", "amount": 94.5 },
+          { "name": "Internet", "due": "2027-01-12", "amount": 70 },
+          { "name": "Phone", "due": "2026-12-27", "amount": 45 },
+          { "name": "Car insurance", "due": "2027-01-20", "amount": 132 }
+        ]
+      },
+      "fixture": [
+        { "name": "Rent", "due": "2026-12-30", "amount": 1800 },
+        { "name": "Electric", "due": "2027-01-03", "amount": 94.5 },
+        { "name": "Internet", "due": "2027-01-12", "amount": 70 },
+        { "name": "Phone", "due": "2026-12-27", "amount": 45 },
+        { "name": "Car insurance", "due": "2027-01-20", "amount": 132 }
+      ],
+      "display": "table"
+    },
+    {
+      "id": "due_soon",
+      "app_id": "transform_data",
+      "title": "due_soon",
+      "config": {
+        "derive": {
+          "days_left": "days_until(due)"
+        },
+        "filter": "days_until(due) >= 0 && days_until(due) <= $window.days_ahead",
+        "output_filename": "due_soon.json",
+        "display": "list_total"
+      },
+      "display": "list_total"
+    },
+    {
+      "id": "total",
+      "app_id": "transform_data",
+      "title": "total",
+      "config": {
+        "aggregate": { "op": "sum", "field": "amount", "as": "total" },
+        "output_filename": "total.json",
+        "display": "metric"
+      },
+      "display": "metric"
+    }
+  ],
+  "edges": [
+    { "from": "window", "to": "due_soon" },
+    { "from": "bills", "to": "due_soon" },
+    { "from": "due_soon", "to": "total" }
+  ]
+}
