@@ -187,29 +187,82 @@ textarea {
   position: absolute;
   left: 0;
   top: 0;
+  z-index: 5;
   overflow: visible;
+  /* Parent stays none so the huge SVG box doesn't steal node clicks;
+     .edge-hit re-enables stroke hits above the nodes. */
   pointer-events: none;
 }
 
-.studio-edges path {
+.studio-edges .edge-stroke {
   fill: none;
   stroke: color-mix(in srgb, var(--accent) 35%, var(--line-strong));
   stroke-width: 1.5;
   stroke-linecap: round;
   vector-effect: non-scaling-stroke;
-  transition: stroke 220ms ease, opacity 220ms ease;
+  pointer-events: none;
+  transition: stroke 220ms ease, opacity 220ms ease, stroke-width 180ms ease;
 }
 
-.studio-edges path.flow {
+.studio-edges .edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.studio-edges .edge-stroke.flow {
   stroke: var(--accent);
   stroke-width: 1.75;
   stroke-dasharray: 4 8;
   animation: dash 1.4s linear infinite;
 }
 
-.studio-edges path.fail-link {
+.studio-edges .edge-stroke.fail-link {
   stroke: color-mix(in srgb, var(--fail) 70%, var(--line-strong));
   opacity: 0.62;
+}
+
+.studio-edges .edge-stroke.is-selected {
+  stroke: var(--accent);
+  stroke-width: 2.25;
+  opacity: 1;
+}
+
+.studio-edges .edge-stroke.wire-draft {
+  stroke: color-mix(in srgb, var(--accent) 70%, var(--line-strong));
+  stroke-width: 1.75;
+  stroke-dasharray: 5 6;
+  opacity: 0.85;
+}
+
+.wire-disconnect {
+  position: absolute;
+  z-index: 6;
+  transform: translate(-50%, -50%);
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-solid);
+  box-shadow: var(--shadow-soft);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--mute);
+  cursor: pointer;
+  pointer-events: auto;
+  transition:
+    color 160ms ease,
+    border-color 160ms ease,
+    background 160ms ease;
+}
+
+.wire-disconnect:hover {
+  color: var(--fail);
+  border-color: color-mix(in srgb, var(--fail) 35%, var(--line));
+  background: #fff;
 }
 
 @keyframes dash {
@@ -219,7 +272,7 @@ textarea {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .studio-edges path.flow {
+  .studio-edges .edge-stroke.flow {
     animation: none;
     stroke-dasharray: none;
   }
@@ -760,14 +813,31 @@ textarea {
 
 .node-port {
   position: absolute;
+  top: 50%;
   width: 9px;
   height: 9px;
+  margin: 0;
+  padding: 0;
   border-radius: 50%;
   background: var(--surface-solid);
   border: 1px solid var(--line-strong);
-  top: 50%;
-  margin-top: -4.5px;
   box-shadow: 0 1px 2px rgba(42, 36, 28, 0.06);
+  transform: translateY(-50%);
+  cursor: crosshair;
+  z-index: 4;
+  transition:
+    transform 160ms ease,
+    box-shadow 160ms ease,
+    border-color 160ms ease,
+    background 160ms ease;
+}
+
+/* Invisible ~20px hit area around the subtle port dot */
+.node-port::before {
+  content: "";
+  position: absolute;
+  inset: -16px;
+  border-radius: 50%;
 }
 
 .node-port.in {
@@ -778,9 +848,24 @@ textarea {
   right: -5px;
 }
 
+.node-port:hover,
+.node-port.is-hot {
+  transform: translateY(-50%) scale(1.55);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 55%, var(--surface-solid));
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent),
+    0 1px 2px rgba(42, 36, 28, 0.06);
+}
+
 .node.is-selected .node-port {
   border-color: var(--accent);
   background: var(--accent);
+}
+
+.node.is-selected .node-port:hover,
+.node.is-selected .node-port.is-hot {
+  background: color-mix(in srgb, var(--accent) 82%, #fff);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1016,12 +1101,46 @@ textarea {
   color: var(--faint);
 }
 
-.side-sheet-head h2 {
+.side-sheet-head h2,
+.sheet-title-input {
   margin: 0;
   font-family: var(--serif);
   font-size: 20px;
   font-weight: 500;
   letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.side-sheet-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.sheet-title-input {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+}
+
+.sheet-title-input:focus {
+  outline: none;
+  box-shadow: 0 1px 0 var(--accent);
+}
+
+.sheet-section-first {
+  margin-top: 0;
+}
+
+.sheet-primary-actions {
+  margin-top: 18px;
+  margin-bottom: 4px;
+}
+
+.sheet-primary-actions .primary {
+  min-width: 72px;
 }
 
 .sheet-close {
@@ -1127,39 +1246,6 @@ textarea {
 .row-actions button.danger {
   color: var(--fail);
   border-color: color-mix(in srgb, var(--fail) 40%, var(--line));
-}
-
-.edge-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.edge-list li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 0;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-}
-
-.edge-list li:last-child {
-  border-bottom: 0;
-}
-
-.edge-list li.empty {
-  color: var(--mute);
-  border: 0;
-}
-
-.edge-list .edge-meta {
-  font-size: 11px;
-  color: var(--mute);
 }
 
 .outputs {
@@ -1461,6 +1547,62 @@ textarea {
   font-size: 13px;
   padding: 24px 8px;
   overflow-wrap: anywhere;
+}
+
+.assistant-ai-notice {
+  flex-shrink: 0;
+  margin: 14px 16px 0;
+  padding: 14px 14px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background:
+    linear-gradient(165deg, rgba(168, 90, 66, 0.06), transparent 60%),
+    #fff;
+}
+
+.assistant-ai-notice-title {
+  margin: 0 0 6px;
+  font-family: var(--serif);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.assistant-ai-notice-body {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--mute);
+}
+
+.assistant-ai-check,
+.assistant-retry {
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.assistant-ai-check:hover,
+.assistant-retry:hover {
+  border-color: var(--line-strong);
+}
+
+.assistant-ai-check:disabled,
+.assistant-retry:disabled {
+  opacity: 0.45;
+}
+
+.assistant-retry {
+  margin-top: 10px;
+}
+
+.bubble.error .assistant-retry {
+  color: var(--fail);
+  border-color: color-mix(in srgb, var(--fail) 30%, var(--line));
 }
 
 .proposal-card {
