@@ -1,4 +1,4 @@
-/** Types matching blood/CONTRACT.md Milestone 1. */
+/** Types matching blood/CONTRACT.md Milestone 2. */
 
 export type ProjectSummary = {
   id: string;
@@ -107,9 +107,46 @@ export type CreateEdgeBody = {
   filename?: string;
 };
 
-export const APP_CATALOG: { id: string; label: string; hint: string }[] = [
-  { id: "asset_table", label: "Table", hint: "Named rows and values" },
-  { id: "fetch_data", label: "Fetch", hint: "Read remote or fixture data" },
-  { id: "transform_data", label: "Transform", hint: "Expression over inputs" },
-  { id: "publish_files", label: "Publish", hint: "Stable publication slots" },
+/** Quiet human purposes — never loud uppercase tech badges. */
+export type PurposeDef = {
+  id: string;
+  label: string;
+  hint: string;
+  icon: "table" | "fetch" | "transform" | "publish" | "form" | "ai" | "timer";
+};
+
+export const APP_CATALOG: PurposeDef[] = [
+  { id: "asset_table", label: "Table", hint: "Named rows you keep on hand", icon: "table" },
+  { id: "fetch_data", label: "Fetch", hint: "Bring in remote or sample readings", icon: "fetch" },
+  { id: "input_form", label: "Form", hint: "Collect a small set of fields", icon: "form" },
+  { id: "transform_data", label: "Transform", hint: "Reshape what flows through", icon: "transform" },
+  { id: "ai_prompt", label: "AI", hint: "Ask a model over your inputs", icon: "ai" },
+  { id: "publish_files", label: "Publish", hint: "Share a stable living result", icon: "publish" },
 ];
+
+export function defaultConfigFor(appId: string): Record<string, unknown> {
+  switch (appId) {
+    case "transform_data":
+      return { expression: "." };
+    case "input_form":
+      return { title: "Form", fields: [], output_filename: "input.json" };
+    case "fetch_data":
+      return { url: "", output_filename: "data.json" };
+    case "publish_files":
+      return { mode: "stable", slots: [] };
+    case "ai_prompt":
+      return {
+        user_prompt_template: "{{inputs}}",
+        system_prompt: "",
+        output_filename: "reply.json",
+      };
+    case "ai_search":
+      return { query_template: "{{inputs}}" };
+    case "timer":
+      return { interval_sec: 60, label: "Timer" };
+    case "asset_table":
+      return { rows: [] };
+    default:
+      return {};
+  }
+}

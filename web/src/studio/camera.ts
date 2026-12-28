@@ -55,14 +55,34 @@ export function fitCamera(
   vw: number,
   vh: number,
   pad = 80,
+  maxZoom = 1.15,
 ): Camera {
   const bw = Math.max(1, bounds.maxX - bounds.minX);
   const bh = Math.max(1, bounds.maxY - bounds.minY);
   const zoom = clampZoom(
-    Math.min((vw - pad * 2) / bw, (vh - pad * 2) / bh, 1.15),
+    Math.min((vw - pad * 2) / bw, (vh - pad * 2) / bh, maxZoom),
   );
   const cx = (bounds.minX + bounds.maxX) / 2;
   const cy = (bounds.minY + bounds.maxY) / 2;
+  return {
+    zoom,
+    x: vw / 2 - cx * zoom,
+    y: vh / 2 - cy * zoom,
+  };
+}
+
+/** Focus a world-space box at a target zoom, centered in the viewport. */
+export function focusBox(
+  box: { pos_x: number; pos_y: number; w?: number; h?: number },
+  vw: number,
+  vh: number,
+  targetZoom = 1.2,
+): Camera {
+  const w = box.w ?? 248;
+  const h = box.h ?? 148;
+  const zoom = clampZoom(targetZoom);
+  const cx = box.pos_x + w / 2;
+  const cy = box.pos_y + h / 2;
   return {
     zoom,
     x: vw / 2 - cx * zoom,

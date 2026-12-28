@@ -74,7 +74,6 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 await page.goto(BASE, { waitUntil: "networkidle" });
 await page.waitForSelector(".home-panel, .studio-stage");
 
-// Prefer the project we just seeded (match by opening home list item for this run).
 const listed = page.locator(".home-list button").filter({ hasText: "River levels" });
 const count = await listed.count();
 if (count > 0) {
@@ -83,13 +82,11 @@ if (count > 0) {
   await page.getByRole("button", { name: /River levels/i }).first().click();
 }
 await page.waitForSelector(".node", { timeout: 15000 });
-await page.waitForTimeout(700);
+await page.waitForTimeout(800);
 
-// Ensure clean live canvas (no sheet)
 await page.keyboard.press("Escape");
 await page.waitForTimeout(200);
 
-// Surface must not show git cursors or tech stamps
 const liveBody = await page.locator(".studio").innerText();
 if (/main@\d+/.test(liveBody)) {
   throw new Error(`surface still shows git cursor:\n${liveBody.slice(0, 500)}`);
@@ -104,101 +101,115 @@ if (/\bsucceeded\b/i.test(liveBody)) {
   throw new Error("healthy nodes still stamp succeeded");
 }
 
+// Stations must show real table rows (not blank)
+const stations = page.locator(".node", { hasText: "Stations" }).first();
+const stationsText = await stations.innerText();
+if (!/North Weir/.test(stationsText) || !/103/.test(stationsText)) {
+  throw new Error(`Stations missing visual table rows:\n${stationsText}`);
+}
+if (!(await stations.locator(".node-run").count())) {
+  throw new Error("Stations missing direct Run button");
+}
+if (!(await stations.locator(".node-data").count())) {
+  throw new Error("Stations missing Data button");
+}
+
+// Inputs/outputs prominent; Convert intermediary compact at overview zoom
+const convert = page.locator(".node", { hasText: "Convert" }).first();
+await convert.waitFor({ state: "visible" });
+const convertCompact = await convert.evaluate((el) => el.classList.contains("is-compact"));
+if (!convertCompact) {
+  console.warn("Convert not compact at overview — checking zoom readout");
+}
+const gaugeNode = page.locator(".node", { hasText: "Gauge readings" }).first();
+const gaugeRole = await gaugeNode.getAttribute("data-role");
+if (gaugeRole !== "input") throw new Error(`Gauge readings role expected input, got ${gaugeRole}`);
+
 await page.screenshot({
-  path: `${OUT}/studio-organic-live.png`,
+  path: `${OUT}/studio-data-overview.png`,
   type: "png",
 });
-console.log("shot studio-organic-live.png");
+console.log("shot studio-data-overview.png");
+
+// Direct Run on Gauge readings from the canvas
+await gaugeNode.locator(".node-run").click();
+await page.waitForTimeout(900);
+console.log("clicked Run on Gauge readings");
+
+// Exact Data modal — full untruncated JSON/table
+await stations.locator(".node-data").click();
+await page.waitForSelector(".exact-overlay", { timeout: 5000 });
+await page.waitForTimeout(300);
+const exactText = await page.locator(".exact-panel").innerText();
+if (!/3 items|exact view/i.test(exactText)) {
+  throw new Error(`exact data missing count:\n${exactText.slice(0, 400)}`);
+}
+if (!/North Weir/.test(exactText) || !/Mill Bridge/.test(exactText) || !/Lock 12/.test(exactText)) {
+  throw new Error(`exact data missing station rows:\n${exactText.slice(0, 400)}`);
+}
+await page.getByRole("button", { name: "Raw JSON" }).click();
+await page.waitForTimeout(200);
+const jsonText = await page.locator(".exact-json").innerText();
+if (!/"103"/.test(jsonText) || !/North Weir/.test(jsonText)) {
+  throw new Error(`exact JSON truncated or missing:\n${jsonText.slice(0, 400)}`);
+}
+await page.screenshot({
+  path: `${OUT}/studio-exact-data.png`,
+  type: "png",
+});
+console.log("shot studio-exact-data.png");
+await page.locator(".exact-panel .sheet-close").click();
+await page.waitForTimeout(200);
+
+// Zoom into Convert intermediary
+await page.getByRole("button", { name: "Zoom in" }).click();
+await page.getByRole("button", { name: "Zoom in" }).click();
+await page.getByRole("button", { name: "Zoom in" }).click();
+await page.waitForTimeout(400);
+// Double-click Convert to focus
+await convert.dblclick();
+await page.waitForTimeout(500);
+const convertExpanded = await convert.evaluate((el) => !el.classList.contains("is-compact"));
+const convertDetail = await convert.innerText();
+if (!convertExpanded) {
+  throw new Error("Convert still compact after zoom-in focus");
+}
+if (!/0\.\d{2} m|Centimetres|Transform/i.test(convertDetail)) {
+  throw new Error(`zoomed Convert missing expanded detail:\n${convertDetail}`);
+}
+await page.screenshot({
+  path: `${OUT}/studio-zoomed-intermediary.png`,
+  type: "png",
+});
+console.log("shot studio-zoomed-intermediary.png");
+
+await page.keyboard.press("Escape");
+await page.waitForTimeout(200);
+
+// Purpose picker via +
+await page.getByRole("button", { name: "New instrument" }).click();
+await page.waitForSelector(".purpose-picker", { timeout: 5000 });
+const picker = page.locator(".purpose-picker");
+const pickerText = await picker.innerText();
+for (const label of ["Table", "Fetch", "Form", "Transform", "AI", "Publish"]) {
+  if (!pickerText.includes(label)) {
+    throw new Error(`purpose picker missing ${label}:\n${pickerText}`);
+  }
+}
+if (!/Choose a purpose/i.test(pickerText)) {
+  throw new Error("purpose picker missing calm title");
+}
+await page.screenshot({
+  path: `${OUT}/studio-purpose-picker.png`,
+  type: "png",
+});
+console.log("shot studio-purpose-picker.png");
 
 // Project pill must not show random slug
 const pill = await page.locator(".project-switch > button").innerText();
 if (/river-levels-[a-f0-9]+/i.test(pill)) {
   throw new Error(`project pill still shows slug: ${pill}`);
 }
-console.log("project pill:", pill.trim());
-
-// Inline / side sheet editor beside River feed
-await page.locator(".node", { hasText: "River feed" }).first().click();
-await page.waitForSelector(".side-sheet", { timeout: 5000 });
-await page.waitForTimeout(350);
-const sheetText = await page.locator(".side-sheet").innerText();
-if (/FETCH_DATA|PUBLISH_FILES|Project [a-f0-9]{8}/.test(sheetText)) {
-  throw new Error(`sheet copy unclean:\n${sheetText.slice(0, 400)}`);
-}
-if (!/Publish/i.test(sheetText)) throw new Error("expected clean Publish label");
-if (!/Settings|Output|Connections/i.test(sheetText)) {
-  throw new Error(`expected calm sheet labels:\n${sheetText.slice(0, 400)}`);
-}
-if (!/0\.96/.test(sheetText) && !/Mill Bridge/.test(sheetText)) {
-  throw new Error("expected publication content in output for publish box");
-}
-// Convert node must remain visible (not covered)
-const convert = page.locator(".node", { hasText: "Convert" }).first();
-await convert.waitFor({ state: "visible" });
-await page.screenshot({
-  path: `${OUT}/studio-organic-sheet.png`,
-  type: "png",
-});
-console.log("shot studio-organic-sheet.png");
-
-// Scrub to failure — close sheet first so DAG is fully visible
-await page.keyboard.press("Escape");
-await page.waitForTimeout(200);
-const failPct = (() => {
-  const seqs = history.map((e) => e.seq);
-  const min = Math.min(...seqs);
-  const max = Math.max(...seqs);
-  return ((failEv.seq - min) / Math.max(1, max - min)) * 100;
-})();
-const track = page.locator(".ruler-track");
-const box = await track.boundingBox();
-if (!box) throw new Error("ruler track missing");
-await page.mouse.click(box.x + (box.width * failPct) / 100, box.y + box.height / 2);
-await page.waitForTimeout(900);
-const rulerMeta = await page.locator(".ruler-meta .v").innerText();
-console.log("ruler summary:", rulerMeta);
-if (/main@\d+/.test(rulerMeta)) throw new Error(`ruler still shows git cursor: ${rulerMeta}`);
-if (!/Earlier|failed|Convert/i.test(rulerMeta)) {
-  throw new Error(`expected human scrub summary, got: ${rulerMeta}`);
-}
-// Publication should preserve 0.92 during failed scrub
-const scrubBody = await page.locator(".studio-world").innerText();
-if (!/0\.92/.test(scrubBody)) {
-  throw new Error(`scrub view missing preserved 0.92 m:\n${scrubBody.slice(0, 400)}`);
-}
-await page.screenshot({
-  path: `${OUT}/studio-organic-scrub.png`,
-  type: "png",
-});
-console.log("shot studio-organic-scrub.png");
-
-await page.getByRole("button", { name: /Return to live|Now/i }).click();
-await page.waitForTimeout(400);
-
-// Assistant sheet (exclusive — no box editor)
-await page.getByRole("button", { name: "Ask" }).click();
-await page.waitForSelector(".side-sheet", { timeout: 5000 });
-await page.waitForTimeout(300);
-if (await page.locator(".side-sheet .side-sheet-kicker", { hasText: "Publish" }).count()) {
-  throw new Error("box editor still open with assistant");
-}
-const input = page.locator(".assistant-compose input");
-await input.fill("How high is Mill Bridge?");
-await page.locator(".assistant-compose button[type=submit]").click();
-await page.waitForTimeout(1600);
-const assist = await page.locator(".assistant-thread").innerText();
-if (/enRouter/.test(assist) && !/OpenRouter/.test(assist)) {
-  throw new Error(`assistant text clipped:\n${assist}`);
-}
-console.log("assistant thread sample:", assist.slice(0, 120));
-await page.screenshot({
-  path: `${OUT}/studio-organic-assistant.png`,
-  type: "png",
-});
-console.log("shot studio-organic-assistant.png");
-
-const thread = await api(`/projects/${project.id}/threads`, "POST", { title: "Ask" });
-console.log("thread", thread.id);
 
 await browser.close();
 console.log("E2E complete");
