@@ -828,6 +828,49 @@ export type AllocationSurface = {
   totalLabel: string;
 };
 
+/** Editorial headline number for a single aggregate / scalar metric. */
+export type MetricSurface = {
+  kind: "metric";
+  headline: string;
+  subtitle: string;
+};
+
+/** Headline total + compact money list (bills, spend rows). */
+export type ListTotalSurface = {
+  kind: "list_total";
+  total: string;
+  countLabel: string;
+  rows: {
+    label: string;
+    amount: string;
+    cue?: string;
+    cueTone?: "ok" | "warn" | "mute";
+  }[];
+  totalRows: number;
+};
+
+/** Explicit per-hour OK / Not OK slots for a small targeted hour set. */
+export type HourStatusSurface = {
+  kind: "hour_status";
+  summary: string;
+  hours: { hour: string; ok: boolean; hover?: string }[];
+};
+
+/** Value-vs-target rows with a shared track, target tick, and value marker. */
+export type TargetMarkSurface = {
+  kind: "target_mark";
+  summary: string;
+  items: {
+    label: string;
+    valueLabel: string;
+    targetLabel: string;
+    ok: boolean;
+    valueRatio: number;
+    targetRatio: number;
+  }[];
+  totalItems: number;
+};
+
 export type TextSurface = {
   kind: "text";
   preview: string;
@@ -839,18 +882,79 @@ export type EmptySurface = {
   hint: string;
 };
 
-export type BoxSurface =
+type SurfaceCore =
   | TableSurface
   | GaugeSurface
   | SeriesSurface
   | BarsSurface
   | AllocationSurface
   | HourStripSurface
+  | HourStatusSurface
+  | MetricSurface
+  | ListTotalSurface
+  | TargetMarkSurface
   | LinksSurface
   | ProseSurface
   | FormSurface
   | TextSurface
   | EmptySurface;
+
+/** Optional quiet note when an explicit config.display cannot render. */
+export type BoxSurface = SurfaceCore & { displayNote?: string };
+
+/** Canonical visual hint — must stay 1-to-1 with backend `config.display`. */
+export const DISPLAY_MODES = [
+  "auto",
+  "metric",
+  "list_total",
+  "hour_status",
+  "target_gauge",
+  "allocation",
+  "sparkline",
+  "prose",
+  "table",
+] as const;
+
+export type DisplayMode = (typeof DISPLAY_MODES)[number];
+
+const DISPLAY_MODE_SET = new Set<string>(DISPLAY_MODES);
+
+/** Read a canonical display mode from config.display (string only). */
+export function displayModeOf(box: BoxNode): DisplayMode {
+  const raw = box.config?.display;
+  if (typeof raw !== "string") return "auto";
+  const mode = raw.trim().toLowerCase();
+  if (DISPLAY_MODE_SET.has(mode)) return mode as DisplayMode;
+  return "auto";
+}
+
+function withDisplayNote(surface: SurfaceCore, note?: string): BoxSurface {
+  if (!note) return surface;
+  return { ...surface, displayNote: note };
+}
+
+function displayMismatchNote(mode: DisplayMode): string {
+  switch (mode) {
+    case "metric":
+      return 'Display "metric" needs a number or total';
+    case "list_total":
+      return 'Display "list_total" needs labeled amount rows';
+    case "hour_status":
+      return 'Display "hour_status" needs hour rows';
+    case "target_gauge":
+      return 'Display "target_gauge" needs a value and target column';
+    case "allocation":
+      return 'Display "allocation" needs share or weight columns';
+    case "sparkline":
+      return 'Display "sparkline" needs an hourly numeric series';
+    case "prose":
+      return 'Display "prose" needs text';
+    case "table":
+      return 'Display "table" needs rows or a map';
+    default:
+      return "";
+  }
+}
 
 export type ExactView = {
   title: string;
@@ -1039,7 +1143,10 @@ function enrichStationLabels(
 }
 
 /** Hourly / numeric time-series (hour + temp_c / wind_kmh / rain_mm). */
-export function arrayAsSeries(rows: unknown[]): SeriesSurface | null {
+export function arrayAsSeries(
+  rows: unknown[],
+  opts: { forced?: boolean } = {},
+): SeriesSurface | null {
   if (rows.length < 2) return null;
   const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
   if (objects.length !== rows.length) return null;
@@ -1048,13 +1155,34 @@ export function arrayAsSeries(rows: unknown[]): SeriesSurface | null {
     (r) => typeof r.hour === "string" || typeof r.hour === "number",
   );
   const metricKeys = ["temp_c", "temperature", "wind_kmh", "rain_mm", "value"] as const;
-  let metric: (typeof metricKeys)[number] | null = null;
+  let metric: string | null = null;
   for (const key of metricKeys) {
     const count = objects.filter((r) => typeof r[key] === "number").length;
     if (count >= Math.ceil(objects.length * 0.7)) {
       metric = key;
       break;
     }
+  }
+  if (!metric && opts.forced && hasHour) {
+    // Forced sparkline: first numeric column present on most rows.
+    const keyCounts = new Map<string, number>();
+    for (const r of objects) {
+      for (const [k, v] of Object.entries(r)) {
+        if (k === "hour") continue;
+        if (typeof v === "number" && Number.isFinite(v)) {
+          keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
+        }
+      }
+    }
+    let best: string | null = null;
+    let bestN = 0;
+    for (const [k, n] of keyCounts) {
+      if (n > bestN) {
+        best = k;
+        bestN = n;
+      }
+    }
+    if (best && bestN >= Math.ceil(objects.length * 0.7)) metric = best;
   }
   if (!metric || !hasHour) return null;
 
@@ -1164,20 +1292,24 @@ export function arrayAsLinks(rows: unknown[]): LinksSurface | null {
   };
 }
 
-/** Editorial AI brief / prose string (or {text}/{content}/{markdown}). */
-export function asProse(content: unknown, box: BoxNode): ProseSurface | null {
+/** Editorial AI brief / prose string (or {text}/{content}/{markdown}/{summary}). */
+export function asProse(
+  content: unknown,
+  box: BoxNode,
+  opts: { forced?: boolean } = {},
+): ProseSurface | null {
   const aiLike =
     box.app_id === "ai_prompt" ||
     box.app_id === "ai_search" ||
     /brief|folio|editorial/i.test(box.name);
 
   if (typeof content === "string" && content.trim()) {
-    if (aiLike || content.length > 40) {
+    if (opts.forced || aiLike || content.length > 40) {
       return { kind: "prose", text: content.trim() };
     }
   }
   if (isPlainObject(content)) {
-    for (const key of ["text", "content", "markdown", "brief", "reply"]) {
+    for (const key of ["text", "content", "markdown", "brief", "summary", "reply"]) {
       const v = content[key];
       if (typeof v === "string" && v.trim()) {
         return { kind: "prose", text: v.trim() };
@@ -1242,10 +1374,672 @@ function hourToIndex(label: string): number {
   return h;
 }
 
+const LABEL_KEYS = [
+  "name",
+  "title",
+  "item",
+  "bill",
+  "label",
+  "description",
+  "asset",
+  "symbol",
+  "product",
+] as const;
+
+const MONEY_AMOUNT_KEYS = [
+  "amount",
+  "cost",
+  "cost_usd",
+  "price",
+  "value_usd",
+  "spend",
+  "balance",
+] as const;
+
+const AGGREGATE_VALUE_KEYS = [
+  "total",
+  "sum",
+  "sum_amount",
+  "total_amount",
+  "amount",
+  "value",
+  "avg",
+  "average",
+  "mean",
+  "min",
+  "max",
+  "count",
+] as const;
+
+const HOUR_STATUS_KEYS = ["ok", "pass", "rideable", "go", "good", "status"] as const;
+
+const TARGET_VALUE_KEYS = [
+  "price",
+  "current",
+  "current_price",
+  "rate",
+  "actual",
+  "value",
+] as const;
+
+const TARGET_LIMIT_KEYS = [
+  "target",
+  "target_price",
+  "limit",
+  "max_price",
+  "budget",
+  "goal",
+  "threshold",
+] as const;
+
+const MONEY_HINT =
+  /amount|cost|price|usd|total|bill|spend|balance|budget|fee|payment/i;
+
+/** Format a number as currency when the key/title suggests money. */
+export function formatMetricNumber(
+  n: number,
+  opts: { money?: boolean; key?: string; title?: string } = {},
+): string {
+  if (!Number.isFinite(n)) return String(n);
+  const money =
+    opts.money === true ||
+    MONEY_HINT.test(opts.key || "") ||
+    MONEY_HINT.test(opts.title || "");
+  if (money) {
+    const abs = Math.abs(n);
+    const formatted = abs.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    return n < 0 ? `-$${formatted}` : `$${formatted}`;
+  }
+  if (Number.isInteger(n)) return n.toLocaleString("en-US");
+  return n.toLocaleString("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+}
+
+function pickStringField(
+  row: Record<string, unknown>,
+  keys: readonly string[],
+): string | null {
+  for (const key of keys) {
+    const v = row[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+function pickNumberField(
+  row: Record<string, unknown>,
+  keys: readonly string[],
+): { key: string; value: number } | null {
+  for (const key of keys) {
+    const v = row[key];
+    if (typeof v === "number" && Number.isFinite(v)) return { key, value: v };
+  }
+  return null;
+}
+
+function looksLikeAllocationRow(row: Record<string, unknown>): boolean {
+  return (
+    typeof row.weight_pct === "number" ||
+    typeof row.share_pct === "number" ||
+    typeof row.pct === "number"
+  );
+}
+
+function looksLikeHourRow(row: Record<string, unknown>): boolean {
+  return parseHourLabel(row.hour) != null;
+}
+
+function coerceHourOk(raw: unknown): boolean | null {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return raw !== 0;
+  if (typeof raw !== "string") return null;
+  const s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (["ok", "pass", "yes", "true", "go", "good", "rideable", "y"].includes(s)) {
+    return true;
+  }
+  if (
+    ["not ok", "fail", "no", "false", "bad", "skip", "n", "blocked"].includes(s)
+  ) {
+    return false;
+  }
+  return null;
+}
+
+function rowHourStatus(row: Record<string, unknown>): boolean | null {
+  for (const key of HOUR_STATUS_KEYS) {
+    if (!(key in row)) continue;
+    const coerced = coerceHourOk(row[key]);
+    if (coerced != null) return coerced;
+  }
+  return null;
+}
+
+function hourHoverPill(row: Record<string, unknown>): string | undefined {
+  const parts: string[] = [];
+  if (typeof row.temp_c === "number") parts.push(`${formatCell(row.temp_c)}°C`);
+  else if (typeof row.temperature === "number") {
+    parts.push(`${formatCell(row.temperature)}°C`);
+  }
+  if (typeof row.wind_kmh === "number") {
+    parts.push(`${formatCell(row.wind_kmh)} km/h`);
+  }
+  if (typeof row.rain_mm === "number") {
+    parts.push(`${formatCell(row.rain_mm)} mm`);
+  }
+  if (!parts.length) {
+    for (const [k, v] of Object.entries(row)) {
+      if (k === "hour" || HOUR_STATUS_KEYS.includes(k as (typeof HOUR_STATUS_KEYS)[number])) {
+        continue;
+      }
+      if (typeof v === "number" && Number.isFinite(v)) {
+        parts.push(`${shortFieldLabel(k)} ${formatCell(v)}`);
+      }
+      if (parts.length >= 3) break;
+    }
+  }
+  return parts.length ? parts.join(" · ") : undefined;
+}
+
+/** Immediate upstream boxes whose primary content is hour-keyed rows. */
+export function upstreamHourSources(
+  box: BoxNode,
+  allBoxes: BoxNode[],
+  edges: Edge[],
+  pubs: Publication[] = [],
+): { box: BoxNode; hours: string[]; rows: Record<string, unknown>[] }[] {
+  const inbound = edges.filter((e) => e.dst_box_id === box.id);
+  const out: { box: BoxNode; hours: string[]; rows: Record<string, unknown>[] }[] =
+    [];
+  for (const edge of inbound) {
+    const src = allBoxes.find((b) => b.id === edge.src_box_id);
+    if (!src) continue;
+    const content = primaryContent(src, pubs);
+    if (!Array.isArray(content) || !content.length) continue;
+    const objects = content.filter(isPlainObject) as Record<string, unknown>[];
+    if (objects.length !== content.length) continue;
+    const hours: string[] = [];
+    let allHours = true;
+    for (const r of objects) {
+      const label = parseHourLabel(r.hour);
+      if (!label) {
+        allHours = false;
+        break;
+      }
+      hours.push(label);
+    }
+    if (!allHours) continue;
+    const unique = [...new Set(hours)].sort(
+      (a, b) => hourToIndex(a) - hourToIndex(b),
+    );
+    out.push({ box: src, hours: unique, rows: objects });
+  }
+  return out;
+}
+
+function dueCue(
+  row: Record<string, unknown>,
+): { cue: string; cueTone: "ok" | "warn" | "mute" } | null {
+  if (typeof row.days_until === "number" && Number.isFinite(row.days_until)) {
+    const d = Math.trunc(row.days_until);
+    if (d < 0) return { cue: "Overdue", cueTone: "warn" };
+    if (d === 0) return { cue: "Today", cueTone: "ok" };
+    return { cue: `in ${d}d`, cueTone: "mute" };
+  }
+  if (typeof row.due === "string" && row.due.trim()) {
+    const raw = row.due.trim();
+    const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+    if (iso) {
+      const dt = new Date(`${iso[1]}-${iso[2]}-${iso[3]}T12:00:00`);
+      if (!Number.isNaN(dt.getTime())) {
+        return {
+          cue: dt.toLocaleDateString("en-GB", {
+            day: "numeric",
+            month: "short",
+          }),
+          cueTone: "mute",
+        };
+      }
+    }
+    return { cue: raw, cueTone: "mute" };
+  }
+  if (typeof row.due === "number" && Number.isFinite(row.due)) {
+    // Treat numeric due as days_until when small-ish.
+    if (Math.abs(row.due) <= 366) {
+      return dueCue({ ...row, days_until: row.due });
+    }
+  }
+  return null;
+}
+
+function isAggregateObject(obj: Record<string, unknown>): boolean {
+  const keys = Object.keys(obj);
+  if (!keys.length) return false;
+  if (!keys.every((k) => isScalarValue(obj[k]))) return false;
+  if (!keys.some((k) => typeof obj[k] === "number" && Number.isFinite(obj[k]))) {
+    return false;
+  }
+
+  const exactAgg = keys.filter(
+    (k) =>
+      (AGGREGATE_VALUE_KEYS as readonly string[]).includes(k) ||
+      /^(sum|total|avg|average|mean|count)_/i.test(k) ||
+      /_(sum|total|amount|avg|count)$/i.test(k),
+  );
+  // Classic aggregate envelope: mostly total/sum/count-style keys.
+  if (exactAgg.length >= 1 && exactAgg.length >= keys.length - 1) return true;
+  if (exactAgg.length >= 2) return true;
+  // Lone numeric scalar object, e.g. { amount: 42 }.
+  if (keys.length === 1 && typeof obj[keys[0]] === "number") return true;
+  return false;
+}
+
+function aggregateHeadline(
+  obj: Record<string, unknown>,
+  title = "",
+): MetricSurface | null {
+  const preferred = [
+    "total",
+    "sum",
+    "sum_amount",
+    "total_amount",
+    "amount",
+    "value",
+    "avg",
+    "average",
+    "mean",
+  ];
+  let hit: { key: string; value: number } | null = null;
+  for (const key of preferred) {
+    const v = obj[key];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      hit = { key, value: v };
+      break;
+    }
+  }
+  if (!hit) {
+    for (const [key, v] of Object.entries(obj)) {
+      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+      if (/count|min|max/i.test(key)) continue;
+      hit = { key, value: v };
+      break;
+    }
+  }
+  if (!hit) {
+    for (const [key, v] of Object.entries(obj)) {
+      if (typeof v === "number" && Number.isFinite(v)) {
+        hit = { key, value: v };
+        break;
+      }
+    }
+  }
+  if (!hit) return null;
+
+  const headline = formatMetricNumber(hit.value, {
+    key: hit.key,
+    title,
+  });
+  let subtitle = humanizeFieldLabel(hit.key);
+  if (typeof obj.count === "number" && Number.isFinite(obj.count)) {
+    const n = Math.trunc(obj.count);
+    subtitle = n === 1 ? "1 item" : `${n} items`;
+  }
+  return { kind: "metric", headline, subtitle };
+}
+
+/** Single-number / aggregate object → editorial headline metric. */
+export function asMetricSurface(
+  content: unknown,
+  box?: BoxNode,
+): MetricSurface | null {
+  const title = box?.name || "";
+  if (typeof content === "number" && Number.isFinite(content)) {
+    return {
+      kind: "metric",
+      headline: formatMetricNumber(content, { title }),
+      subtitle: title ? humanizeBoxTitle(title) : "Total",
+    };
+  }
+  if (isPlainObject(content) && isAggregateObject(content)) {
+    return aggregateHeadline(content, title);
+  }
+  if (Array.isArray(content) && content.length === 1 && isPlainObject(content[0])) {
+    const row = content[0] as Record<string, unknown>;
+    if (isAggregateObject(row)) return aggregateHeadline(row, title);
+  }
+  return null;
+}
+
+/** Bills / spend rows with a label + money column → headline total + list. */
+export function arrayAsListTotal(
+  rows: unknown[],
+  box?: BoxNode,
+  opts: { forced?: boolean } = {},
+): ListTotalSurface | null {
+  if (!opts.forced && rows.length < 2) return null;
+  if (!rows.length) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+  if (!opts.forced) {
+    if (objects.some(looksLikeAllocationRow)) return null;
+    if (objects.every(looksLikeHourRow)) return null;
+    if (arrayAsTargetMark(objects, box)) return null;
+  }
+
+  let amountKey: string | null = null;
+  let labeled = 0;
+  let numbered = 0;
+  for (const r of objects) {
+    if (pickStringField(r, LABEL_KEYS)) labeled++;
+    let amt = pickNumberField(r, MONEY_AMOUNT_KEYS);
+    if (!amt && opts.forced) {
+      // Forced: first numeric column that isn't an obvious timing field.
+      for (const [key, v] of Object.entries(r)) {
+        if (typeof v === "number" && Number.isFinite(v) && !/day|due|hour/i.test(key)) {
+          amt = { key, value: v };
+          break;
+        }
+      }
+    }
+    if (amt) {
+      numbered++;
+      if (!amountKey) amountKey = amt.key;
+    }
+  }
+  if (!amountKey) return null;
+  const need = opts.forced ? 1 : Math.ceil(objects.length * 0.6);
+  if (labeled < need) return null;
+  if (numbered < need) return null;
+
+  const title = box?.name || "";
+  const dueish = /due|bill|invoice|payment/i.test(title);
+  let sum = 0;
+  const listRows = objects.map((r) => {
+    const label = pickStringField(r, LABEL_KEYS) || "Item";
+    const amt = pickNumberField(r, MONEY_AMOUNT_KEYS);
+    const value = amt?.value ?? 0;
+    sum += value;
+    const due = dueCue(r);
+    return {
+      label,
+      amount: formatMetricNumber(value, {
+        money: true,
+        key: amountKey || undefined,
+        title,
+      }),
+      cue: due?.cue,
+      cueTone: due?.cueTone,
+    };
+  });
+
+  const n = listRows.length;
+  const countLabel = dueish
+    ? n === 1
+      ? "1 due"
+      : `${n} due`
+    : n === 1
+      ? "1 item"
+      : `${n} items`;
+
+  return {
+    kind: "list_total",
+    total: formatMetricNumber(sum, { money: true, title, key: amountKey }),
+    countLabel,
+    rows: listRows.slice(0, 5),
+    totalRows: n,
+  };
+}
+
+function positionalTargetFields(row: Record<string, unknown>): {
+  label: string;
+  value: number;
+  valueKey: string;
+  target: number;
+  targetKey: string;
+} | null {
+  let label: string | null = pickStringField(row, LABEL_KEYS);
+  let labelKey = "";
+  const numeric: { key: string; value: number }[] = [];
+  for (const [key, v] of Object.entries(row)) {
+    if (typeof v === "string" && v.trim() && !label) {
+      label = v.trim();
+      labelKey = key;
+      continue;
+    }
+    if (typeof v === "number" && Number.isFinite(v)) {
+      numeric.push({ key, value: v });
+    }
+  }
+  if (!label) {
+    // Fall back to a readable key if somehow only numbers exist.
+    label = labelKey || "Item";
+  }
+  if (numeric.length < 2) return null;
+  return {
+    label,
+    value: numeric[0].value,
+    valueKey: numeric[0].key,
+    target: numeric[1].value,
+    targetKey: numeric[1].key,
+  };
+}
+
+/** Value vs target / budget / threshold → target-mark gauge rows. */
+export function arrayAsTargetMark(
+  rows: unknown[],
+  box?: BoxNode,
+  opts: { forced?: boolean } = {},
+): TargetMarkSurface | null {
+  if (!rows.length) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+  if (!opts.forced) {
+    if (objects.some(looksLikeAllocationRow)) return null;
+    if (objects.every(looksLikeHourRow)) return null;
+  }
+
+  let matched = 0;
+  const parsed: {
+    label: string;
+    value: number;
+    valueKey: string;
+    target: number;
+    targetKey: string;
+  }[] = [];
+
+  for (const r of objects) {
+    const label = pickStringField(r, LABEL_KEYS);
+    const value = pickNumberField(r, TARGET_VALUE_KEYS);
+    const target = pickNumberField(r, TARGET_LIMIT_KEYS);
+    if (label && value && target && value.key !== target.key) {
+      matched++;
+      parsed.push({
+        label,
+        value: value.value,
+        valueKey: value.key,
+        target: target.value,
+        targetKey: target.key,
+      });
+      continue;
+    }
+    if (opts.forced) {
+      const positional = positionalTargetFields(r);
+      if (positional) {
+        matched++;
+        parsed.push(positional);
+      }
+    }
+  }
+  const need = opts.forced ? 1 : Math.ceil(objects.length * 0.6);
+  if (matched < need) return null;
+  if (!parsed.length) return null;
+
+  const title = box?.name || "";
+  let okCount = 0;
+  const items = parsed.map((p) => {
+    const ok = p.value <= p.target;
+    if (ok) okCount++;
+    const scale = Math.max(p.value, p.target, 0) * 1.2 || 1;
+    const money =
+      MONEY_HINT.test(p.valueKey) ||
+      MONEY_HINT.test(p.targetKey) ||
+      MONEY_HINT.test(title) ||
+      MONEY_HINT.test(p.label);
+    return {
+      label: p.label,
+      valueLabel: formatMetricNumber(p.value, {
+        money,
+        key: p.valueKey,
+        title,
+      }),
+      targetLabel: `target ${formatMetricNumber(p.target, {
+        money,
+        key: p.targetKey,
+        title,
+      })}`,
+      ok,
+      valueRatio: Math.min(1, Math.max(0, p.value / scale)),
+      targetRatio: Math.min(1, Math.max(0, p.target / scale)),
+    };
+  });
+
+  const n = items.length;
+  const summary =
+    okCount === n
+      ? n === 1
+        ? "At or below target"
+        : `All ${n} at or below target`
+      : okCount === 0
+        ? n === 1
+          ? "Above target"
+          : `0 of ${n} at or below target`
+        : `${okCount} of ${n} at or below target`;
+
+  return {
+    kind: "target_mark",
+    summary,
+    items: items.slice(0, 5),
+    totalItems: n,
+  };
+}
+
+/**
+ * Targeted hour OK / Not OK slots.
+ * Uses explicit status fields and/or a small upstream hour set (1–6 hours).
+ * Full daytime comfort windows (upstream > 6 hours) stay on hour_strip.
+ */
+export function arrayAsHourStatus(
+  rows: unknown[],
+  box?: BoxNode,
+  allBoxes: BoxNode[] = [],
+  edges: Edge[] = [],
+  pubs: Publication[] = [],
+  opts: { forced?: boolean } = {},
+): HourStatusSurface | null {
+  if (!rows.length && !edges.length) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (rows.length && objects.length !== rows.length) return null;
+
+  const currentByHour = new Map<string, Record<string, unknown>>();
+  for (const r of objects) {
+    const label = parseHourLabel(r.hour);
+    if (!label) {
+      // Not an hour table — only continue if we can still use upstream alone.
+      if (objects.length) return null;
+      break;
+    }
+    currentByHour.set(label, r);
+  }
+
+  const hasStatus = [...currentByHour.values()].some(
+    (r) => rowHourStatus(r) != null,
+  );
+  const upstream = box
+    ? upstreamHourSources(box, allBoxes, edges, pubs)
+    : [];
+  const targetedUpstream = upstream.find(
+    (u) => u.hours.length >= 1 && u.hours.length <= 6,
+  );
+  const broadUpstream = upstream.find((u) => u.hours.length > 6);
+
+  // Full daytime strip path: broad upstream hour source and no explicit status.
+  if (!opts.forced && broadUpstream && !hasStatus && !targetedUpstream) {
+    return null;
+  }
+
+  if (!opts.forced && !hasStatus && !targetedUpstream) return null;
+
+  // Forced mode: current hour rows alone are enough (cap at 6 slots).
+  if (opts.forced && !hasStatus && !targetedUpstream && !currentByHour.size) {
+    return null;
+  }
+
+  let targetHours = targetedUpstream
+    ? [...targetedUpstream.hours]
+    : [...currentByHour.keys()].sort((a, b) => hourToIndex(a) - hourToIndex(b));
+
+  if (!targetHours.length) return null;
+  if (!opts.forced && targetHours.length > 6) return null;
+  if (opts.forced && targetHours.length > 6) {
+    // Keep a focused slot set even if the agent forced hour_status on a dense feed.
+    targetHours = targetHours.slice(0, 6);
+  }
+
+  // Prefer metrics from upstream rows when the filtered box only keeps passers.
+  const upstreamByHour = new Map<string, Record<string, unknown>>();
+  if (targetedUpstream) {
+    for (const r of targetedUpstream.rows) {
+      const label = parseHourLabel(r.hour);
+      if (label) upstreamByHour.set(label, r);
+    }
+  }
+
+  const hours = targetHours.map((hour) => {
+    const current = currentByHour.get(hour);
+    const upstreamRow = upstreamByHour.get(hour);
+    let ok = false;
+    if (hasStatus && current) {
+      ok = rowHourStatus(current) === true;
+    } else if (hasStatus && !current) {
+      ok = false;
+    } else {
+      // Presence in the filtered box means OK when no status field exists.
+      ok = !!current;
+    }
+    const hoverRow = current || upstreamRow;
+    return {
+      hour,
+      ok,
+      hover: hoverRow ? hourHoverPill(hoverRow) : undefined,
+    };
+  });
+
+  const okCount = hours.filter((h) => h.ok).length;
+  const n = hours.length;
+  const summary =
+    okCount === n
+      ? n === 1
+        ? "1 hour OK"
+        : `All ${n} hours OK`
+      : okCount === 0
+        ? `0 of ${n} hours OK`
+        : `${okCount} of ${n} hours OK`;
+
+  return { kind: "hour_status", summary, hours };
+}
+
 /** Daytime hour strip for comfort-window style selections (07:00–20:00). */
 export function arrayAsHourStrip(
   rows: unknown[],
   box?: BoxNode,
+  allBoxes: BoxNode[] = [],
+  edges: Edge[] = [],
+  pubs: Publication[] = [],
 ): HourStripSurface | null {
   if (!rows.length) return null;
   const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
@@ -1274,6 +2068,12 @@ export function arrayAsHourStrip(
   const nameHint = /comfort|window/i.test(box?.name || "");
   if (box?.app_id === "fetch_data") return null;
   if (!isTransform && !nameHint && contiguous) return null;
+
+  // Targeted hour checks (small upstream set or explicit status) use hour_status.
+  if (box && (allBoxes.length || edges.length)) {
+    const status = arrayAsHourStatus(rows, box, allBoxes, edges, pubs);
+    if (status) return null;
+  }
 
   const first = unique[0];
   const last = unique[unique.length - 1];
@@ -1333,11 +2133,201 @@ export function arrayAsAllocation(rows: unknown[]): AllocationSurface | null {
   return { kind: "allocation", items, totalLabel };
 }
 
+function inferArraySurface(
+  content: unknown[],
+  box: BoxNode,
+  pubs: Publication[],
+  allBoxes: BoxNode[],
+  edges: Edge[],
+): SurfaceCore | null {
+  const hourStatus = arrayAsHourStatus(content, box, allBoxes, edges, pubs);
+  if (hourStatus) return hourStatus;
+  const strip = arrayAsHourStrip(content, box, allBoxes, edges, pubs);
+  if (strip) return strip;
+  const allocation = arrayAsAllocation(content);
+  if (allocation) return allocation;
+  const targetMark = arrayAsTargetMark(content, box);
+  if (targetMark) return targetMark;
+  const series = arrayAsSeries(content);
+  if (series) return series;
+  const listTotal = arrayAsListTotal(content, box);
+  if (listTotal) return listTotal;
+  const metric = asMetricSurface(content, box);
+  if (metric) return metric;
+  const bars = arrayAsBars(content);
+  if (bars) return bars;
+  const links = arrayAsLinks(content);
+  if (links) return links;
+  const gauges = arrayAsGauges(content);
+  if (gauges) return enrichStationLabels(gauges, box, allBoxes);
+  const table = arrayAsTable(content);
+  if (table) return table;
+  return null;
+}
+
+function firstArrayPayload(content: unknown): unknown[] | null {
+  if (Array.isArray(content)) return content;
+  if (isPlainObject(content)) {
+    for (const v of Object.values(content)) {
+      if (Array.isArray(v) && v.length) return v;
+    }
+  }
+  return null;
+}
+
+function forcedMetricFromRows(rows: unknown[], box: BoxNode): MetricSurface | null {
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (!objects.length || objects.length !== rows.length) return null;
+  const amountKey =
+    pickNumberField(objects[0], MONEY_AMOUNT_KEYS)?.key ||
+    Object.keys(objects[0]).find((k) => typeof objects[0][k] === "number");
+  if (!amountKey) return null;
+  let sum = 0;
+  let n = 0;
+  for (const r of objects) {
+    const v = r[amountKey];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      sum += v;
+      n += 1;
+    }
+  }
+  if (!n) return null;
+  return {
+    kind: "metric",
+    headline: formatMetricNumber(sum, {
+      key: amountKey,
+      title: box.name || "",
+    }),
+    subtitle: n === 1 ? "1 item" : `${n} items`,
+  };
+}
+
+/**
+ * Honor an explicit config.display mode when the payload can render it.
+ * Returns null when the mode is auto or the data cannot support the mode.
+ */
+export function surfaceFromDisplayMode(
+  mode: DisplayMode,
+  content: unknown,
+  box: BoxNode,
+  pubs: Publication[],
+  allBoxes: BoxNode[],
+  edges: Edge[],
+): SurfaceCore | null {
+  if (mode === "auto") return null;
+
+  const rows = firstArrayPayload(content);
+
+  switch (mode) {
+    case "metric": {
+      const direct = asMetricSurface(content, box);
+      if (direct) return direct;
+      if (rows) return forcedMetricFromRows(rows, box);
+      return null;
+    }
+    case "list_total":
+      return rows ? arrayAsListTotal(rows, box, { forced: true }) : null;
+    case "hour_status":
+      return rows
+        ? arrayAsHourStatus(rows, box, allBoxes, edges, pubs, { forced: true })
+        : null;
+    case "target_gauge":
+      return rows ? arrayAsTargetMark(rows, box, { forced: true }) : null;
+    case "allocation":
+      return rows ? arrayAsAllocation(rows) : null;
+    case "sparkline":
+      return rows ? arrayAsSeries(rows, { forced: true }) : null;
+    case "prose":
+      return asProse(content, box, { forced: true });
+    case "table": {
+      if (rows) return arrayAsTable(rows);
+      if (isPlainObject(content)) return stringMapAsTable(content);
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+function inferSurface(
+  content: unknown,
+  box: BoxNode,
+  pubs: Publication[],
+  allBoxes: BoxNode[],
+  edges: Edge[],
+): SurfaceCore {
+  const prose = asProse(content, box);
+  if (prose) return prose;
+
+  if (Array.isArray(content)) {
+    const inferred = inferArraySurface(content, box, pubs, allBoxes, edges);
+    if (inferred) return inferred;
+    return {
+      kind: "text",
+      preview: content
+        .slice(0, 3)
+        .map((x) => (typeof x === "string" ? x : JSON.stringify(x)))
+        .join("\n"),
+      itemCount: content.length,
+    };
+  }
+
+  if (isPlainObject(content)) {
+    const metricObj = asMetricSurface(content, box);
+    if (metricObj) return metricObj;
+
+    const asTable = stringMapAsTable(content);
+    if (asTable) return asTable;
+
+    for (const v of Object.values(content)) {
+      if (Array.isArray(v) && v.length) {
+        const inferred = inferArraySurface(v, box, pubs, allBoxes, edges);
+        if (inferred) return inferred;
+      }
+      if (isPlainObject(v)) {
+        const nestedMetric = asMetricSurface(v, box);
+        if (nestedMetric) return nestedMetric;
+        const nested = stringMapAsTable(v);
+        if (nested) return nested;
+      }
+    }
+
+    const keys = Object.keys(content);
+    return {
+      kind: "text",
+      preview: keys
+        .slice(0, 4)
+        .map((k) => `${k}: ${formatCell(content[k])}`)
+        .join("\n"),
+      itemCount: keys.length,
+    };
+  }
+
+  if (typeof content === "number" || typeof content === "boolean") {
+    const metric = asMetricSurface(content, box);
+    if (metric) return metric;
+  }
+
+  if (typeof content === "string") {
+    return {
+      kind: "prose",
+      text: content.slice(0, 280),
+    };
+  }
+
+  return {
+    kind: "text",
+    preview: String(content),
+    itemCount: 1,
+  };
+}
+
 /** Visual surface for a box card — never blank when data exists. */
 export function boxSurface(
   box: BoxNode,
   pubs: Publication[],
   allBoxes: BoxNode[] = [],
+  edges: Edge[] = [],
 ): BoxSurface {
   const content = primaryContent(box, pubs);
 
@@ -1360,90 +2350,23 @@ export function boxSurface(
   const form = asFormSurface(box, content);
   if (form && form.fields.length) return form;
 
-  const prose = asProse(content, box);
-  if (prose) return prose;
-
-  if (Array.isArray(content)) {
-    const strip = arrayAsHourStrip(content, box);
-    if (strip) return strip;
-    const allocation = arrayAsAllocation(content);
-    if (allocation) return allocation;
-    const series = arrayAsSeries(content);
-    if (series) return series;
-    const bars = arrayAsBars(content);
-    if (bars) return bars;
-    const links = arrayAsLinks(content);
-    if (links) return links;
-    const gauges = arrayAsGauges(content);
-    if (gauges) {
-      return enrichStationLabels(gauges, box, allBoxes);
-    }
-    const table = arrayAsTable(content);
-    if (table) return table;
-    return {
-      kind: "text",
-      preview: content
-        .slice(0, 3)
-        .map((x) => (typeof x === "string" ? x : JSON.stringify(x)))
-        .join("\n"),
-      itemCount: content.length,
-    };
+  const mode = displayModeOf(box);
+  if (mode !== "auto") {
+    const forced = surfaceFromDisplayMode(
+      mode,
+      content,
+      box,
+      pubs,
+      allBoxes,
+      edges,
+    );
+    if (forced) return forced;
+    // Explicit mode that cannot render: quiet mismatch note above fallback.
+    const fallback = inferSurface(content, box, pubs, allBoxes, edges);
+    return withDisplayNote(fallback, displayMismatchNote(mode));
   }
 
-  if (isPlainObject(content)) {
-    // Form-like object already handled above for input_form.
-    // String maps → table
-    const asTable = stringMapAsTable(content);
-    if (asTable) return asTable;
-
-    // Object of arrays? take first array
-    for (const v of Object.values(content)) {
-      if (Array.isArray(v) && v.length) {
-        const strip = arrayAsHourStrip(v, box);
-        if (strip) return strip;
-        const allocation = arrayAsAllocation(v);
-        if (allocation) return allocation;
-        const series = arrayAsSeries(v);
-        if (series) return series;
-        const bars = arrayAsBars(v);
-        if (bars) return bars;
-        const links = arrayAsLinks(v);
-        if (links) return links;
-        const gauges = arrayAsGauges(v);
-        if (gauges) return enrichStationLabels(gauges, box, allBoxes);
-        const table = arrayAsTable(v);
-        if (table) return table;
-      }
-      if (isPlainObject(v)) {
-        const nested = stringMapAsTable(v);
-        if (nested) return nested;
-      }
-    }
-
-    // Structured config-ish object → calm text preview
-    const keys = Object.keys(content);
-    return {
-      kind: "text",
-      preview: keys
-        .slice(0, 4)
-        .map((k) => `${k}: ${formatCell(content[k])}`)
-        .join("\n"),
-      itemCount: keys.length,
-    };
-  }
-
-  if (typeof content === "string") {
-    return {
-      kind: "prose",
-      text: content.slice(0, 280),
-    };
-  }
-
-  return {
-    kind: "text",
-    preview: String(content),
-    itemCount: 1,
-  };
+  return inferSurface(content, box, pubs, allBoxes, edges);
 }
 
 /** Compact cue when intermediary is zoomed out. */
@@ -1453,7 +2376,11 @@ export function compactCue(box: BoxNode, pubs: Publication[], surface: BoxSurfac
   if (surface.kind === "gauges" && surface.items[0]) return surface.items[0].value;
   if (surface.kind === "series") return surface.current;
   if (surface.kind === "hour_strip") return `${surface.windowLabel} · ${surface.summary}`;
+  if (surface.kind === "hour_status") return surface.summary;
   if (surface.kind === "allocation") return surface.totalLabel;
+  if (surface.kind === "metric") return surface.headline;
+  if (surface.kind === "list_total") return `${surface.total} · ${surface.countLabel}`;
+  if (surface.kind === "target_mark") return surface.summary;
   if (surface.kind === "bars" && surface.items[0]) return surface.items[0].value;
   if (surface.kind === "links") return `${surface.totalItems} stories`;
   if (surface.kind === "prose") {
