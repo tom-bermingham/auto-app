@@ -1,4 +1,4 @@
-/// Built-in sample graphs (river-levels) and box helpers.
+/// Built-in sample graphs (river-levels, northeast) and box helpers.
 namespace auto.apps
 
 const STATIONS_JSON: str = "{\"103\":\"North Weir\",\"207\":\"Mill Bridge\",\"321\":\"Lock 12\"}"
@@ -6,6 +6,11 @@ const CONVERT_EXPR: str = ".names[\"stations.json\"] as $$names | [.levels[\"rea
 const FIXTURE_RESPONSES: str = "[[{\"station\":\"103\",\"cm\":61},{\"station\":\"207\",\"cm\":92}],[{\"station\":\"103\",\"cm\":64},{\"station\":\"207\",\"cm\":\"offline\"}],[{\"station\":\"103\",\"cm\":63},{\"station\":\"207\",\"cm\":96}]]"
 
 const RIVER_BRIEF: str = "These are sample readings saved on this computer. Run Gauge readings three times, waiting for each result. Mill Bridge should show 0.92 m, hold that publication through an offline reading and recover to 0.96 m. Inspect the middle failure on the time ruler."
+
+const LEASES_JSON: str = "[{\"id\":\"1\",\"model\":\"QX60\",\"market\":\"NYC\",\"status\":\"active\",\"monthly\":499,\"expires_at\":\"2026-12-18\"},{\"id\":\"2\",\"model\":\"QX65\",\"market\":\"NYC\",\"status\":\"active\",\"monthly\":559,\"expires_at\":\"2026-12-28\"},{\"id\":\"3\",\"model\":\"QX80\",\"market\":\"Albany\",\"status\":\"active\",\"monthly\":799,\"expires_at\":\"2027-01-10\"},{\"id\":\"4\",\"model\":\"QX60\",\"market\":\"Newark\",\"status\":\"active\",\"monthly\":529,\"expires_at\":\"2026-12-28\"},{\"id\":\"5\",\"model\":\"QX65\",\"market\":\"NYC\",\"status\":\"expired\",\"monthly\":549,\"expires_at\":\"2026-12-01\"},{\"id\":\"6\",\"model\":\"QX80\",\"market\":\"unknown\",\"status\":\"active\",\"monthly\":749,\"expires_at\":\"2027-01-15\"}]"
+
+const NE_FILTER: str = "(market == NYC or market == Albany) and status == active"
+const NE_BRIEF: str = "Use the sample leases. New York means the state. Keep active NYC and Albany offers. Hold unknown markets for investigation. Expect IDs 1, 2 and 3. Run New York leases, then inspect offers.json. The weekday timer stores its schedule and can be run manually."
 
 pub fn seed_example(move project: auto.model.Project, example: str) -> auto.model.Project
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
@@ -15,10 +20,13 @@ pub fn seed_example(move project: auto.model.Project, example: str) -> auto.mode
         let _ = auto.store.append_event(project.id, "project.created", "", "Created project")?
         return project
     }
-    if example != "river-levels" {
-        fail auto.model.err("not_found", "unknown example '$example'")
+    if example == "river-levels" {
+        return seed_river_levels(project)?
     }
-    seed_river_levels(project)?
+    if example == "northeast" {
+        return seed_northeast(project)?
+    }
+    fail auto.model.err("not_found", "unknown example '$example'")
 }
 
 pub fn seed_example_quiet(move project: auto.model.Project, example: str) -> auto.model.Project
@@ -29,10 +37,13 @@ pub fn seed_example_quiet(move project: auto.model.Project, example: str) -> aut
         let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Created project")?
         return project
     }
-    if example != "river-levels" {
-        fail auto.model.err("not_found", "unknown example '$example'")
+    if example == "river-levels" {
+        return seed_river_levels_quiet(project)?
     }
-    seed_river_levels_quiet(project)?
+    if example == "northeast" {
+        return seed_northeast_quiet(project)?
+    }
+    fail auto.model.err("not_found", "unknown example '$example'")
 }
 
 priv fn stations_config() -> std.json.Value {
@@ -60,6 +71,34 @@ priv fn publish_config() -> std.json.Value {
     std.json.Value.parse("{\"mode\":\"stable\",\"slots\":[{\"slot_name\":\"river.json\",\"source_filter\":\"levels.json\"}],\"require_review\":false,\"display\":{\"row_key\":\"name\",\"row_id\":\"Mill Bridge\",\"field\":\"m\",\"label\":\"Mill Bridge\"}}") ?? .Null
 }
 
+priv fn leases_config() -> std.json.Value {
+    std.json.Value.parse("{\"rows\":[]}") ?? .Null
+}
+
+priv fn ny_leases_config() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("filter", .Str { value: NE_FILTER.clone() })
+    obj.push("fields", std.json.Value.parse("[\"id\",\"model\",\"market\",\"monthly\",\"expires_at\"]") ?? .Null)
+    obj.push("sort", .Str { value: "id" })
+    obj.push("output_filename", .Str { value: "offers.json" })
+    obj.push("mode", .Str { value: "collection" })
+    obj.finish()
+}
+
+priv fn offers_publish_config() -> std.json.Value {
+    std.json.Value.parse("{\"mode\":\"stable\",\"slots\":[{\"slot_name\":\"offers.json\",\"source_filter\":\"offers.json\"}],\"require_review\":false}") ?? .Null
+}
+
+priv fn timer_config() -> std.json.Value {
+    std.json.Value.parse("{\"label\":\"Weekdays at eight\",\"calendar\":{\"zone\":\"America/New_York\",\"time\":\"08:00:00\",\"weekdays\":[1,2,3,4,5]}}") ?? .Null
+}
+
+priv fn set_brief(project_id: str, brief: str) needs { sql.Db } fails { sql.Error } {
+    let pid = project_id.clone()
+    let text = brief.clone()
+    let _ = sql"UPDATE projects SET brief = $text WHERE id = $pid".exec()?
+}
+
 priv fn seed_river_levels(move project: auto.model.Project) -> auto.model.Project
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
     fails { sql.Error, std.os.Errno, auto.model.Error }
@@ -75,10 +114,7 @@ priv fn seed_river_levels(move project: auto.model.Project) -> auto.model.Projec
     let outputs = auto.engine.outputs_with(std.json.object().finish(), "stations.json", stations_doc)
     auto.store.set_box_outputs(project.id, stations.id, outputs.clone())?
     auto.store.set_box_execution(project.id, stations.id, "succeeded", "", outputs, false)?
-    // Update brief on the project row.
-    let brief = RIVER_BRIEF.clone()
-    let pid = project.id.clone()
-    let _ = sql"UPDATE projects SET brief = $brief WHERE id = $pid".exec()?
+    set_brief(project.id, RIVER_BRIEF)?
     let _ = auto.store.append_event(project.id, "project.created", "", "Seeded river-levels")?
     auto.store.get_project(project.id)? ?? project
 }
@@ -98,9 +134,42 @@ priv fn seed_river_levels_quiet(move project: auto.model.Project) -> auto.model.
     let outputs = auto.engine.outputs_with(std.json.object().finish(), "stations.json", stations_doc)
     auto.store.set_box_outputs(project.id, stations.id, outputs.clone())?
     auto.store.set_box_execution(project.id, stations.id, "succeeded", "", outputs, false)?
-    let brief = RIVER_BRIEF.clone()
-    let pid = project.id.clone()
-    let _ = sql"UPDATE projects SET brief = $brief WHERE id = $pid".exec()?
+    set_brief(project.id, RIVER_BRIEF)?
     let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Seeded river-levels")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn seed_northeast_graph(project_id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, auto.model.Error } {
+    let leases = auto.store.create_box(project_id, "Lease offers", "asset_table", -490.0, 0.0, leases_config())?
+    let filter = auto.store.create_box(project_id, "New York leases", "transform_data", -92.0, 0.0, ny_leases_config())?
+    let publish = auto.store.create_box(project_id, "Publish offers", "publish_files", 370.0, 0.0, offers_publish_config())?
+    let timer = auto.store.create_box(project_id, "Weekdays at eight", "timer", -490.0, -248.0, timer_config())?
+    let _ = auto.store.create_edge(project_id, leases.id, filter.id, "leases", "leases.json")?
+    let _ = auto.store.create_edge(project_id, filter.id, publish.id, "result", "offers.json")?
+    // Optional tick propagation: timer → New York leases (manual run fans out).
+    let _ = auto.store.create_edge(project_id, timer.id, filter.id, "tick", "tick.json")?
+    let leases_doc = std.json.Value.parse(LEASES_JSON) ?? .Null
+    let outputs = auto.engine.outputs_with(std.json.object().finish(), "leases.json", leases_doc)
+    auto.store.set_box_outputs(project_id, leases.id, outputs.clone())?
+    auto.store.set_box_execution(project_id, leases.id, "succeeded", "", outputs, false)?
+}
+
+priv fn seed_northeast(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_northeast_graph(project.id)?
+    set_brief(project.id, NE_BRIEF)?
+    let _ = auto.store.append_event(project.id, "project.created", "", "Seeded northeast")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn seed_northeast_quiet(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_northeast_graph(project.id)?
+    set_brief(project.id, NE_BRIEF)?
+    let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Seeded northeast")?
     auto.store.get_project(project.id)? ?? project
 }

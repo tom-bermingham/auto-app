@@ -1,0 +1,34 @@
+/// Swappable HTTP GET for `fetch_data`. Live uses `http.Client` (`ClientFetch` in
+/// production, `http.Client.Stub` in tests).
+namespace auto.fetch
+
+@derive(Show)
+pub struct Error {
+    pub message: str,
+}
+
+pub service Fetch {
+    fn get_json(url: str) -> std.json.Value fails { Error }
+    fn get_text(url: str) -> str fails { Error }
+}
+
+priv fn get_body(url: str) -> str needs { http.Client } fails { Error } {
+    let res = http.Client.get(url) catch {
+        e => fail Error { message: "fetch failed: $e" },
+    }
+    if res.status < 200 || res.status >= 300 {
+        fail Error { message: "fetch HTTP ${res.status}" }
+    }
+    res.text() catch { _ => fail Error { message: "fetch body was not UTF-8" } }
+}
+
+pub layer Fetch.Live: Fetch needs { http.Client } {
+    fn get_text(url: str) -> str fails { Error } {
+        get_body(url)?
+    }
+
+    fn get_json(url: str) -> std.json.Value fails { Error } {
+        let text = get_body(url)?
+        std.json.Value.parse(text) ?? fail Error { message: "fetch body was not JSON" }
+    }
+}

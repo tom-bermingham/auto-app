@@ -1,4 +1,4 @@
-/// DAG runner, transform interpreter, and app execution for Milestone 1.
+/// DAG runner, transform interpreter, and app execution for Milestone 2.
 namespace auto.engine
 
 @derive(Show)
@@ -13,6 +13,23 @@ priv fn run_err(message: str) -> RunError {
 priv fn cfg_str(config: std.json.Value, key: str, fallback: str) -> str {
     let v = config.get(key) catch { _ => return fallback.clone() }
     v.as_str() ?? fallback.clone()
+}
+
+priv fn cfg_i64(config: std.json.Value, key: str, fallback: i64) -> i64 {
+    let v = config.get(key) catch { _ => return fallback }
+    if v.as_i64() is .Some(n) { return n }
+    if v.as_f64() is .Some(n) { return n.to_i64() }
+    fallback
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        out.push(std.text.from_utf8([lower]) ?? "")
+    }
+    out
 }
 
 priv fn empty_object() -> std.json.Value {
@@ -40,7 +57,7 @@ pub fn outputs_with(files: std.json.Value, name: str, content: std.json.Value) -
     obj.finish()
 }
 
-/// Evaluate the river-levels Convert expression and a few simple transforms.
+/// Evaluate river-levels Convert, field access, and declarative filter/project/sort/limit.
 pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value fails { RunError } {
     let expr = expression.trim()
     if expr == "." {
@@ -60,7 +77,34 @@ pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value fail
     if expr.starts_with("filter:") {
         return simple_filter(expr[7..expr.len()].clone(), inputs)?
     }
+    // Declarative comparison expression over an array input (or first nested array).
+    if looks_like_filter_expr(expr) {
+        let rows = primary_array(inputs)?
+        return filter_rows(rows, expr)?
+    }
     fail run_err("unsupported transform expression")
+}
+
+/// Apply declarative pipeline: optional filter expression, field projection, sort, limit.
+pub fn transform_pipeline(config: std.json.Value, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    let expr = cfg_str(config, "expression", "")
+    if !expr.is_empty() && (is_river_convert(expr) || expr == "." || expr.starts_with(".") || expr.starts_with("filter:")) {
+        return transform(expr, inputs)?
+    }
+    let rows = if !expr.is_empty() && looks_like_filter_expr(expr) {
+        filter_rows(primary_array(inputs)?, expr)?
+    } else {
+        let filter = cfg_str(config, "filter", "")
+        let base = primary_array(inputs)?
+        if filter.is_empty() { base } else { filter_rows(base, filter)? }
+    }
+    let projected = project_rows(rows, config)?
+    let sorted = sort_rows(projected, config)?
+    limit_rows(sorted, config)?
+}
+
+priv fn looks_like_filter_expr(expr: str) -> bool {
+    expr.contains("==") || expr.contains("!=") || expr.contains(">=") || expr.contains("<=") || expr.contains(">") || expr.contains("<")
 }
 
 priv fn is_river_convert(expr: str) -> bool {
@@ -99,16 +143,267 @@ priv fn simple_filter(spec: str, inputs: std.json.Value) -> std.json.Value fails
     }
     let field = parts[0].clone()
     let want = parts[1].clone()
-    if !inputs.is_array() {
+    let rows = if inputs.is_array() { inputs.clone() } else { primary_array(inputs)? }
+    if !rows.is_array() {
         fail run_err("filter expects an array")
     }
     let items = std.buf.new<std.json.Value>()
-    for i in 0..inputs.len() {
-        let row = inputs.at(i) catch { _ => fail run_err("bad row") }
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { _ => fail run_err("bad row") }
         let got = (row.get(field) catch { _ => std.json.Value.Null }).as_str() ?? ""
         if got == want {
             items.push(row.clone())
         }
+    }
+    .List { items }
+}
+
+/// Find the primary row array: the value itself, a named file under an alias, or the first array leaf.
+pub fn primary_array(inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    if inputs.is_array() { return inputs.clone() }
+    if inputs.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let v = field.value.to_value()
+            if v.is_array() { return v }
+            if v.is_object() {
+                let inner = std.json.Doc.parse(std.json.Value.encode(v)) ?? std.json.Doc.new()
+                let iroot = inner.root()
+                let iit = iroot.fields()
+                loop {
+                    let .Some(f2) = iit.next(iroot) else { break }
+                    let v2 = f2.value.to_value()
+                    if v2.is_array() { return v2 }
+                }
+            }
+        }
+    }
+    fail run_err("transform expects an array input")
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        t[1..t.len() - 1].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn row_field(row: std.json.Value, field: str) -> std.json.Value {
+    row.get(field) catch { _ => .Null }
+}
+
+priv fn values_equal(left: std.json.Value, right_text: str) -> bool {
+    let want = strip_quotes(right_text)
+    if left.as_str() is .Some(s) {
+        return s == want
+    }
+    if left.as_f64() is .Some(n) {
+        let parsed = std.num.parse_f64(want) catch { _ => return false }
+        return std.f64.abs(n - parsed) < 0.0000001
+    }
+    if left.is_bool() {
+        let b = left.as_bool() ?? false
+        return (b && (want == "true" || want == "1")) || (!b && (want == "false" || want == "0"))
+    }
+    if left.is_null() {
+        return want == "null" || want.is_empty()
+    }
+    std.json.Value.encode(left) == want
+}
+
+priv fn compare_num(left: std.json.Value, right_text: str) -> Option<f64> {
+    let .Some(lv) = left.as_f64() else { return .None }
+    let rv = std.num.parse_f64(strip_quotes(right_text)) catch { _ => return .None }
+    .Some(lv - rv)
+}
+
+priv fn eval_clause(row: std.json.Value, clause: str) -> bool fails { RunError } {
+    let c = clause.trim()
+    if c.is_empty() { return true }
+    let ops: Vec<str> = ["==", "!=", ">=", "<=", ">", "<"]
+    for op in ops {
+        // Prefer longer ops first; list already ordered.
+        let parts = c.split(op)
+        if parts.len() == 2 {
+            let field = parts[0].clone().trim()
+            let raw = parts[1].clone().trim()
+            let left = row_field(row, field)
+            return match op.clone() {
+                "==" => values_equal(left, raw),
+                "!=" => !values_equal(left, raw),
+                ">=" => (compare_num(left, raw) ?? return false) >= 0.0,
+                "<=" => (compare_num(left, raw) ?? return false) <= 0.0,
+                ">" => (compare_num(left, raw) ?? return false) > 0.0,
+                "<" => (compare_num(left, raw) ?? return false) < 0.0,
+                _ => false,
+            }
+        }
+    }
+    fail run_err("bad filter clause '$c'")
+}
+
+/// Split on top-level ` or ` / ` and ` (no nested paren support beyond one level of grouping).
+priv fn eval_filter(row: std.json.Value, expr: str) -> bool fails { RunError } {
+    let e = expr.trim()
+    if e.starts_with("(") && e.ends_with(")") {
+        return eval_filter(row, e[1..e.len() - 1].clone())?
+    }
+    // Split OR at top level.
+    let or_parts = split_top(e, " or ")
+    if or_parts.len() > 1 {
+        for part in or_parts {
+            if eval_filter(row, part)? { return true }
+        }
+        return false
+    }
+    let and_parts = split_top(e, " and ")
+    if and_parts.len() > 1 {
+        for part in and_parts {
+            if !eval_filter(row, part)? { return false }
+        }
+        return true
+    }
+    eval_clause(row, e)?
+}
+
+priv fn split_top(text: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let bytes = text.len()
+    while i < bytes {
+        let ch = text.byte(i)
+        if ch == '(' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if ch == ')' {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 0 && i + sep.len() <= bytes {
+            let slice = text[i..i + sep.len()].clone()
+            if slice == sep {
+                out.push(text[start..i].clone())
+                i += sep.len()
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(text[start..bytes].clone())
+    out
+}
+
+pub fn filter_rows(rows: std.json.Value, expr: str) -> std.json.Value fails { RunError } {
+    if !rows.is_array() { fail run_err("filter expects an array") }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { _ => fail run_err("bad row") }
+        if eval_filter(row, expr)? {
+            items.push(row.clone())
+        }
+    }
+    .List { items }
+}
+
+priv fn project_rows(rows: std.json.Value, config: std.json.Value) -> std.json.Value fails { RunError } {
+    let fields_val = config.get("fields") catch { _ => config.get("project") catch { _ => return rows.clone() } }
+    if !fields_val.is_array() || fields_val.len() == 0 {
+        return rows.clone()
+    }
+    if !rows.is_array() { fail run_err("project expects an array") }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { _ => fail run_err("bad row") }
+        let obj = std.json.object()
+        for f in 0..fields_val.len() {
+            let name = (fields_val.at(f) catch { _ => .Null }).as_str() ?? ""
+            if name.is_empty() { continue }
+            obj.push(name.clone(), row_field(row, name))
+        }
+        items.push(obj.finish())
+    }
+    .List { items }
+}
+
+priv fn sort_rows(rows: std.json.Value, config: std.json.Value) -> std.json.Value fails { RunError } {
+    let sort_key = cfg_str(config, "sort", "")
+    if sort_key.is_empty() { return rows.clone() }
+    if !rows.is_array() { fail run_err("sort expects an array") }
+    let desc = cfg_str(config, "sort_dir", "asc") == "desc"
+    // Simple insertion sort of indices by string/number key.
+    let n = rows.len()
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let a: u64 = 1
+    while a < n {
+        let b = a
+        while b > 0 {
+            let left = rows.at(order[b - 1]) catch { _ => break }
+            let right = rows.at(order[b]) catch { _ => break }
+            let lv = row_field(left, sort_key)
+            let rv = row_field(right, sort_key)
+            let cmp = cmp_values(lv, rv)
+            let swap = if desc { cmp < 0 } else { cmp > 0 }
+            if !swap { break }
+            let tmp = order[b - 1]
+            order[b - 1] = order[b]
+            order[b] = tmp
+            b -= 1
+        }
+        a += 1
+    }
+    let items = std.buf.new<std.json.Value>()
+    for idx in order {
+        let row = rows.at(idx) catch { _ => fail run_err("bad row") }
+        items.push(row.clone())
+    }
+    .List { items }
+}
+
+priv fn cmp_values(a: std.json.Value, b: std.json.Value) -> i64 {
+    if a.as_f64() is .Some(x) {
+        if b.as_f64() is .Some(y) {
+            if x < y { return -1 }
+            if x > y { return 1 }
+            return 0
+        }
+    }
+    let as_ = a.as_str() ?? std.json.Value.encode(a)
+    let bs = b.as_str() ?? std.json.Value.encode(b)
+    cmp_str(as_, bs)
+}
+
+priv fn cmp_str(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+priv fn limit_rows(rows: std.json.Value, config: std.json.Value) -> std.json.Value fails { RunError } {
+    let lim = cfg_i64(config, "limit", 0)
+    if lim <= 0 { return rows.clone() }
+    if !rows.is_array() { fail run_err("limit expects an array") }
+    let n = if lim.to_u64() < rows.len() { lim.to_u64() } else { rows.len() }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..n {
+        let row = rows.at(i) catch { _ => fail run_err("bad row") }
+        items.push(row.clone())
     }
     .List { items }
 }
@@ -147,8 +442,39 @@ priv fn downstream(project_id: str, box_id: str) -> Vec<str> needs { sql.Db } fa
 }
 
 priv fn run_asset_table(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
-    // Outputs are already staged at seed time; mark success.
     auto.store.set_box_execution(project_id, state.id, "succeeded", "", state.outputs.clone(), false)?
+}
+
+priv fn run_input_form(project_id: str, state: auto.store.BoxState, payload: std.json.Value)
+    needs { sql.Db }
+    fails { sql.Error, RunError }
+{
+    let filename = cfg_str(state.config, "output_filename", "input.json")
+    let body = if payload.is_null() { empty_object() } else { payload.clone() }
+    let outputs = outputs_with(empty_object(), filename, body.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", body, false)?
+}
+
+priv fn run_fetch(project_id: str, state: auto.store.BoxState) -> std.json.Value
+    needs { sql.Db, auto.fetch.Fetch }
+    fails { sql.Error, RunError }
+{
+    let url = cfg_str(state.config, "url", "")
+    if url == "fixture:readings" || url.starts_with("fixture:") {
+        return run_fetch_fixture(project_id, state)?
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        fail run_err("fetch_data url must be fixture:… or http(s)://")
+    }
+    let payload = auto.fetch.Fetch.get_json(url) catch {
+        auto.fetch.Error { message } => fail run_err(message),
+    }
+    let filename = cfg_str(state.config, "output_filename", "data.json")
+    let outputs = outputs_with(empty_object(), filename, payload.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs.clone())?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", payload.clone(), true)?
+    outputs
 }
 
 priv fn run_fetch_fixture(project_id: str, state: auto.store.BoxState) -> std.json.Value
@@ -169,13 +495,159 @@ priv fn run_fetch_fixture(project_id: str, state: auto.store.BoxState) -> std.js
 }
 
 priv fn run_transform(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
-    let expr = cfg_str(state.config, "expression", ".")
     let inputs = collection_inputs(project_id, state.id)?
-    let result = transform(expr, inputs)?
+    let result = transform_pipeline(state.config, inputs)?
     let filename = cfg_str(state.config, "output_filename", "output.json")
     let outputs = outputs_with(empty_object(), filename, result.clone())
     auto.store.set_box_outputs(project_id, state.id, outputs)?
     auto.store.set_box_execution(project_id, state.id, "succeeded", "", result, false)?
+}
+
+priv fn render_template(template: str, inputs: std.json.Value) -> str {
+    let out = template.clone()
+    // Replace {{inputs}} with encoded JSON.
+    if out.contains("{{inputs}}") {
+        out = out.replace("{{inputs}}", std.json.Value.encode(inputs))
+    }
+    // Replace {{key}} with string field from flattened first-level objects when possible.
+    if inputs.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let key = field.key_str()
+            let token = "{{$key}}"
+            if out.contains(token) {
+                let v = field.value.to_value()
+                let text = v.as_str() ?? std.json.Value.encode(v)
+                out = out.replace(token, text)
+            }
+            // Also {{alias.file}} style for nested file maps.
+            let nested = field.value.to_value()
+            if nested.is_object() {
+                let ndoc = std.json.Doc.parse(std.json.Value.encode(nested)) ?? std.json.Doc.new()
+                let nroot = ndoc.root()
+                let nit = nroot.fields()
+                loop {
+                    let .Some(nf) = nit.next(nroot) else { break }
+                    let nkey = nf.key_str()
+                    let ntoken = "{{$key.$nkey}}"
+                    if out.contains(ntoken) {
+                        let nv = nf.value.to_value()
+                        let text = nv.as_str() ?? std.json.Value.encode(nv)
+                        out = out.replace(ntoken, text)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn run_ai_prompt(project_id: str, state: auto.store.BoxState)
+    needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, RunError }
+{
+    let tpl = cfg_str(state.config, "user_prompt_template", "")
+    if tpl.trim().is_empty() {
+        fail run_err("ai_prompt requires user_prompt_template")
+    }
+    let system = cfg_str(state.config, "system_prompt", "You are a precise assistant.")
+    let model = cfg_str(state.config, "model", "openrouter/auto")
+    let inputs = collection_inputs(project_id, state.id)?
+    let user = render_template(tpl, inputs)
+    let key = auto.openrouter.api_key() ?? ""
+    let reply = auto.openrouter.chat(model, system, user, key) catch {
+        auto.openrouter.Error { message } => fail run_err(message),
+        _ => fail run_err("OpenRouter request failed"),
+    }
+    let filename = cfg_str(state.config, "output_filename", "output.md")
+    let content = std.json.Value.Str { value: reply.clone() }
+    let outputs = outputs_with(empty_object(), filename, content.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", content, false)?
+}
+
+priv fn local_search(rows: std.json.Value, query: str) -> std.json.Value {
+    let q = ascii_lower(query.trim())
+    let items = std.buf.new<std.json.Value>()
+    if !rows.is_array() || q.is_empty() {
+        return .List { items }
+    }
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { _ => continue }
+        let hay = ascii_lower(std.json.Value.encode(row))
+        if hay.contains(q) {
+            items.push(row.clone())
+        }
+    }
+    .List { items }
+}
+
+priv fn run_ai_search(project_id: str, state: auto.store.BoxState)
+    needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, RunError }
+{
+    let tpl = cfg_str(state.config, "query_template", "")
+    if tpl.trim().is_empty() {
+        fail run_err("ai_search requires query_template")
+    }
+    let inputs = collection_inputs(project_id, state.id)?
+    let query = render_template(tpl, inputs)
+    let key = auto.openrouter.api_key() ?? ""
+    let filename = cfg_str(state.config, "output_filename", "result.json")
+    let result = if key.is_empty() {
+        // Deterministic local substring/field fallback when no API key is configured.
+        let rows = primary_array(inputs) catch { _ => std.json.Value.List { items: std.buf.new() } }
+        let hits = local_search(rows, query)
+        let obj = std.json.object()
+        obj.push("query", .Str { value: query.clone() })
+        obj.push("mode", .Str { value: "local" })
+        obj.push("hits", hits)
+        obj.finish()
+    } else {
+        let system = cfg_str(state.config, "system_prompt", "Return accurate, cited findings as JSON.")
+        let model = cfg_str(state.config, "model", "openrouter/auto")
+        let reply = auto.openrouter.chat(model, system, query, key) catch {
+            auto.openrouter.Error { message } => fail run_err(message),
+            _ => fail run_err("OpenRouter request failed"),
+        }
+        let parsed = std.json.Value.parse(reply) ?? std.json.Value.Str { value: reply.clone() }
+        let obj = std.json.object()
+        obj.push("query", .Str { value: query.clone() })
+        obj.push("mode", .Str { value: "openrouter" })
+        obj.push("result", parsed)
+        obj.finish()
+    }
+    let outputs = outputs_with(empty_object(), filename, result.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", result, false)?
+}
+
+priv fn run_timer(project_id: str, state: auto.store.BoxState)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, RunError }
+{
+    let interval = cfg_i64(state.config, "interval_sec", 0)
+    let label = cfg_str(state.config, "label", "")
+    let tick = std.json.object()
+    tick.push("at_ms", std.json.Value.from_i64(auto.store.now_ms()))
+    if interval > 0 {
+        tick.push("interval_sec", std.json.Value.from_i64(interval))
+    }
+    if !label.is_empty() {
+        tick.push("label", .Str { value: label.clone() })
+    }
+    // Preserve calendar config echo for northeast seed.
+    let cal = state.config.get("calendar") catch { _ => .Null }
+    if !cal.is_null() {
+        tick.push("calendar", cal)
+    }
+    let body = tick.finish()
+    let outputs = outputs_with(empty_object(), "tick.json", body.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", body, false)?
 }
 
 priv fn run_publish(project_id: str, state: auto.store.BoxState)
@@ -183,7 +655,6 @@ priv fn run_publish(project_id: str, state: auto.store.BoxState)
     fails { sql.Error, RunError }
 {
     let inputs = collection_inputs(project_id, state.id)?
-    // First alias's first file becomes the publication content.
     let slots = state.config.get("slots") catch { _ => .List { items: std.buf.new() } }
     if !slots.is_array() || slots.len() == 0 {
         fail run_err("publish_files needs slots")
@@ -191,7 +662,6 @@ priv fn run_publish(project_id: str, state: auto.store.BoxState)
     let slot0 = slots.at(0) catch { _ => fail run_err("bad slot") }
     let slot_name = cfg_str(slot0, "slot_name", "out.json")
     let source_filter = cfg_str(slot0, "source_filter", "")
-    // Find content under any alias matching source_filter.
     let content = std.json.Value.Null
     let found = false
     if inputs.is_object() {
@@ -218,9 +688,28 @@ priv fn run_publish(project_id: str, state: auto.store.BoxState)
     auto.store.set_box_execution(project_id, state.id, "succeeded", "", content, false)?
 }
 
-/// Run one box, then propagate along outbound data edges (BFS).
-pub fn run_box(project_id: str, box_id: str) -> auto.model.BoxNode
-    needs { sql.Db, std.sys.Clock, http.SseHub }
+priv fn execute_app(project_id: str, state: auto.store.BoxState, payload: std.json.Value)
+    needs { sql.Db, std.sys.Clock, http.Client, auto.fetch.Fetch, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, RunError }
+{
+    match state.app_id.clone() {
+        "asset_table" => run_asset_table(project_id, state)?,
+        "input_form" => run_input_form(project_id, state, payload)?,
+        "fetch_data" => {
+            let _ = run_fetch(project_id, state)?
+        },
+        "transform_data" => run_transform(project_id, state)?,
+        "publish_files" => run_publish(project_id, state)?,
+        "ai_prompt" => run_ai_prompt(project_id, state)?,
+        "ai_search" => run_ai_search(project_id, state)?,
+        "timer" => run_timer(project_id, state)?,
+        other => fail run_err("unsupported app '$other'"),
+    }
+}
+
+/// Run one box (optional JSON payload for `input_form`), then propagate along outbound data edges (BFS).
+pub fn run_box(project_id: str, box_id: str, payload: std.json.Value = std.json.Value.Null) -> auto.model.BoxNode
+    needs { sql.Db, std.sys.Clock, http.SseHub, http.Client, auto.fetch.Fetch, std.sys.Env, std.sys.Fs }
     fails { sql.Error, RunError, auto.model.Error, std.os.Errno }
 {
     let queue: Vec<str> = [box_id.clone()]
@@ -233,16 +722,10 @@ pub fn run_box(project_id: str, box_id: str) -> auto.model.BoxNode
         }
         let box_name = state.name.clone()
         let app = state.app_id.clone()
+        let is_root = id == box_id
+        let body = if is_root { payload.clone() } else { std.json.Value.Null }
         let outcome = try {
-            match app.clone() {
-                "asset_table" => run_asset_table(project_id, state)?,
-                "fetch_data" => {
-                    let _ = run_fetch_fixture(project_id, state)?
-                },
-                "transform_data" => run_transform(project_id, state)?,
-                "publish_files" => run_publish(project_id, state)?,
-                other => fail run_err("unsupported app '$other'"),
-            }
+            execute_app(project_id, state, body)?
             true
         } catch {
             RunError { message } => {
@@ -254,6 +737,7 @@ pub fn run_box(project_id: str, box_id: str) -> auto.model.BoxNode
         }
         if outcome {
             let _ = auto.store.append_event(project_id, "box.ran", id, "Ran $box_name")?
+            // Timer tick propagation is optional: follow outbound edges when present.
             let next = downstream(project_id, id)?
             for dest in next {
                 if !queue.contains(dest) {
@@ -266,8 +750,8 @@ pub fn run_box(project_id: str, box_id: str) -> auto.model.BoxNode
 }
 
 /// Run without SSE fan-out (unit tests).
-pub fn run_box_quiet(project_id: str, box_id: str) -> auto.model.BoxNode
-    needs { sql.Db, std.sys.Clock }
+pub fn run_box_quiet(project_id: str, box_id: str, payload: std.json.Value = std.json.Value.Null) -> auto.model.BoxNode
+    needs { sql.Db, std.sys.Clock, http.Client, auto.fetch.Fetch, std.sys.Env, std.sys.Fs }
     fails { sql.Error, RunError, auto.model.Error, std.os.Errno }
 {
     let queue: Vec<str> = [box_id.clone()]
@@ -280,16 +764,10 @@ pub fn run_box_quiet(project_id: str, box_id: str) -> auto.model.BoxNode
         }
         let name = state.name.clone()
         let app = state.app_id.clone()
+        let is_root = id == box_id
+        let body = if is_root { payload.clone() } else { std.json.Value.Null }
         let outcome = try {
-            match app.clone() {
-                "asset_table" => run_asset_table(project_id, state)?,
-                "fetch_data" => {
-                    let _ = run_fetch_fixture(project_id, state)?
-                },
-                "transform_data" => run_transform(project_id, state)?,
-                "publish_files" => run_publish(project_id, state)?,
-                other => fail run_err("unsupported app '$other'"),
-            }
+            execute_app(project_id, state, body)?
             true
         } catch {
             RunError { message } => {

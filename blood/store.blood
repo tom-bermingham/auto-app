@@ -69,6 +69,19 @@ CREATE TABLE IF NOT EXISTS messages(
     FOREIGN KEY(thread_id) REFERENCES threads(id)
 );
 CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, created_at_ms);
+CREATE TABLE IF NOT EXISTS proposals(
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ready',
+    created_at_ms INTEGER NOT NULL,
+    applied_at_ms INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+CREATE INDEX IF NOT EXISTS proposals_by_project ON proposals(project_id, created_at_ms);
 """
 
 @derive(sql.Row)
@@ -154,6 +167,19 @@ priv struct SeqRow {
 @derive(sql.Row)
 priv struct CountRow {
     n: i64,
+}
+
+@derive(sql.Row)
+priv struct ProposalRow {
+    id: str,
+    project_id: str,
+    thread_id: str,
+    message_id: str,
+    kind: str,
+    payload_json: str,
+    status: str,
+    created_at_ms: i64,
+    applied_at_ms: i64,
 }
 
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
@@ -620,6 +646,158 @@ pub fn add_message(tid: str, role: str, content: str) -> auto.model.ThreadMessag
         content: content.clone(),
         created_at_ms: created,
     }
+}
+
+priv fn proposal_from(row: ProposalRow) -> auto.model.Proposal {
+    auto.model.Proposal {
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        kind: row.kind.clone(),
+        payload: parse_value(row.payload_json),
+        status: row.status.clone(),
+        thread_id: row.thread_id.clone(),
+        message_id: row.message_id.clone(),
+        created_at_ms: row.created_at_ms,
+        applied_at_ms: row.applied_at_ms,
+    }
+}
+
+/// Persist a typed assistant proposal (`add_box` | `update_box` | `add_edge`).
+pub fn create_proposal(project_id: str, kind: str, payload: std.json.Value, thread_id: str = "", message_id: str = "") -> auto.model.Proposal
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    if kind != "add_box" && kind != "update_box" && kind != "add_edge" {
+        fail auto.model.err("invalid_proposal", "proposal kind must be add_box, update_box, or add_edge")
+    }
+    let id = new_id()?
+    let created = now_ms()
+    let body = std.json.Value.encode(payload)
+    let status = "ready"
+    let applied: i64 = 0
+    let _ = sql"INSERT INTO proposals(id, project_id, thread_id, message_id, kind, payload_json, status, created_at_ms, applied_at_ms) VALUES($id, $project_id, $thread_id, $message_id, $kind, $body, $status, $created, $applied)".exec()?
+    auto.model.Proposal {
+        id,
+        project_id: project_id.clone(),
+        kind: kind.clone(),
+        payload: payload.clone(),
+        status: status.clone(),
+        thread_id: thread_id.clone(),
+        message_id: message_id.clone(),
+        created_at_ms: created,
+        applied_at_ms: 0,
+    }
+}
+
+pub fn get_proposal(project_id: str, proposal_id: str) -> Option<auto.model.Proposal> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT id, project_id, thread_id, message_id, kind, payload_json, status, created_at_ms, applied_at_ms FROM proposals WHERE project_id = $project_id AND id = $proposal_id".query_opt<ProposalRow>()? else {
+        return .None
+    }
+    .Some(proposal_from(row))
+}
+
+/// Apply a ready proposal atomically and mark it applied.
+pub fn apply_proposal(project_id: str, proposal_id: str) -> auto.model.Proposal
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    let .Some(proposal) = get_proposal(project_id, proposal_id)? else {
+        fail auto.model.err("not_found", "proposal not found")
+    }
+    if proposal.status != "ready" {
+        fail auto.model.err("proposal_stale", "proposal is not ready")
+    }
+    match proposal.kind.clone() {
+        "add_box" => {
+            let name = (proposal.payload.get("name") catch { _ => .Null }).as_str() ?? "Tool"
+            let app_id = (proposal.payload.get("app_id") catch { _ => .Null }).as_str() ?? "input_form"
+            let pos_x = (proposal.payload.get("pos_x") catch { _ => .Null }).as_f64() ?? 0.0
+            let pos_y = (proposal.payload.get("pos_y") catch { _ => .Null }).as_f64() ?? 0.0
+            let config = proposal.payload.get("config") catch { _ => std.json.object().finish() }
+            let _ = create_box(project_id, name, app_id, pos_x, pos_y, config)?
+        },
+        "update_box" => {
+            let box_id = (proposal.payload.get("box_id") catch { _ => .Null }).as_str() ?? ""
+            if box_id.is_empty() {
+                fail auto.model.err("invalid_proposal", "update_box needs box_id")
+            }
+            let config_opt = proposal.payload.get("config") catch { _ => .Null }
+            let patch = auto.model.PatchBox {
+                name: if (proposal.payload.get("name") catch { _ => .Null }).as_str() is .Some(n) { .Some(n.clone()) } else { .None },
+                pos_x: if (proposal.payload.get("pos_x") catch { _ => .Null }).as_f64() is .Some(x) { .Some(x) } else { .None },
+                pos_y: if (proposal.payload.get("pos_y") catch { _ => .Null }).as_f64() is .Some(y) { .Some(y) } else { .None },
+                config: if config_opt.is_null() { .None } else { .Some(config_opt) },
+            }
+            if patch_box(project_id, box_id, patch)?.is_none() {
+                fail auto.model.err("not_found", "box not found")
+            }
+        },
+        "add_edge" => {
+            let src = (proposal.payload.get("src_box_id") catch { _ => .Null }).as_str() ?? ""
+            let dst = (proposal.payload.get("dst_box_id") catch { _ => .Null }).as_str() ?? ""
+            let alias = (proposal.payload.get("alias") catch { _ => .Null }).as_str() ?? "in"
+            let filename = (proposal.payload.get("filename") catch { _ => .Null }).as_str() ?? ""
+            let _ = create_edge(project_id, src, dst, alias, filename)?
+        },
+        other => fail auto.model.err("invalid_proposal", "unknown kind '$other'"),
+    }
+    let applied = now_ms()
+    let status = "applied"
+    let _ = sql"UPDATE proposals SET status = $status, applied_at_ms = $applied WHERE project_id = $project_id AND id = $proposal_id".exec()?
+    let _ = append_event(project_id, "proposal.applied", "", "Applied proposal ${proposal.kind}")?
+    get_proposal(project_id, proposal_id)? ?? fail auto.model.err("not_found", "proposal not found")
+}
+
+/// Quiet apply for unit tests (no SSE).
+pub fn apply_proposal_quiet(project_id: str, proposal_id: str) -> auto.model.Proposal
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    let .Some(proposal) = get_proposal(project_id, proposal_id)? else {
+        fail auto.model.err("not_found", "proposal not found")
+    }
+    if proposal.status != "ready" {
+        fail auto.model.err("proposal_stale", "proposal is not ready")
+    }
+    match proposal.kind.clone() {
+        "add_box" => {
+            let name = (proposal.payload.get("name") catch { _ => .Null }).as_str() ?? "Tool"
+            let app_id = (proposal.payload.get("app_id") catch { _ => .Null }).as_str() ?? "input_form"
+            let pos_x = (proposal.payload.get("pos_x") catch { _ => .Null }).as_f64() ?? 0.0
+            let pos_y = (proposal.payload.get("pos_y") catch { _ => .Null }).as_f64() ?? 0.0
+            let config = proposal.payload.get("config") catch { _ => std.json.object().finish() }
+            let _ = create_box(project_id, name, app_id, pos_x, pos_y, config)?
+        },
+        "update_box" => {
+            let box_id = (proposal.payload.get("box_id") catch { _ => .Null }).as_str() ?? ""
+            if box_id.is_empty() {
+                fail auto.model.err("invalid_proposal", "update_box needs box_id")
+            }
+            let config_opt = proposal.payload.get("config") catch { _ => .Null }
+            let patch = auto.model.PatchBox {
+                name: if (proposal.payload.get("name") catch { _ => .Null }).as_str() is .Some(n) { .Some(n.clone()) } else { .None },
+                pos_x: if (proposal.payload.get("pos_x") catch { _ => .Null }).as_f64() is .Some(x) { .Some(x) } else { .None },
+                pos_y: if (proposal.payload.get("pos_y") catch { _ => .Null }).as_f64() is .Some(y) { .Some(y) } else { .None },
+                config: if config_opt.is_null() { .None } else { .Some(config_opt) },
+            }
+            if patch_box(project_id, box_id, patch)?.is_none() {
+                fail auto.model.err("not_found", "box not found")
+            }
+        },
+        "add_edge" => {
+            let src = (proposal.payload.get("src_box_id") catch { _ => .Null }).as_str() ?? ""
+            let dst = (proposal.payload.get("dst_box_id") catch { _ => .Null }).as_str() ?? ""
+            let alias = (proposal.payload.get("alias") catch { _ => .Null }).as_str() ?? "in"
+            let filename = (proposal.payload.get("filename") catch { _ => .Null }).as_str() ?? ""
+            let _ = create_edge(project_id, src, dst, alias, filename)?
+        },
+        other => fail auto.model.err("invalid_proposal", "unknown kind '$other'"),
+    }
+    let applied = now_ms()
+    let status = "applied"
+    let _ = sql"UPDATE proposals SET status = $status, applied_at_ms = $applied WHERE project_id = $project_id AND id = $proposal_id".exec()?
+    let _ = append_event_quiet(project_id, "proposal.applied", "", "Applied proposal ${proposal.kind}")?
+    get_proposal(project_id, proposal_id)? ?? fail auto.model.err("not_found", "proposal not found")
 }
 
 /// Expose BoxRow fields for the engine without leaking the private struct widely.

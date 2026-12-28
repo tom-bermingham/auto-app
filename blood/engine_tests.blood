@@ -1,4 +1,4 @@
-/// Engine + river-levels progression tests (in-memory SQLite, no HTTP).
+/// Engine + sample progression tests (in-memory SQLite).
 namespace auto.engine_tests
 
 priv fn mill_bridge_m(pub_val: std.json.Value) -> Option<f64> {
@@ -20,7 +20,12 @@ priv fn near(a: f64, b: f64) -> bool {
 }
 
 test "river-levels three gauge runs preserve publication on failure" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+    } {
         auto.store.migrate()?
         let project = auto.store.create_project("River levels", "")?
         let seeded = auto.apps.seed_example_quiet(move project, "river-levels")?
@@ -112,4 +117,170 @@ test "river convert transform" {
         ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]",
         bad.finish(),
     )).is_err()
+}
+
+test "transform filter project sort limit" {
+    let rows = std.json.Value.parse("[{\"id\":\"1\",\"market\":\"NYC\",\"status\":\"active\",\"monthly\":499},{\"id\":\"2\",\"market\":\"Albany\",\"status\":\"active\",\"monthly\":799},{\"id\":\"3\",\"market\":\"Newark\",\"status\":\"active\",\"monthly\":529},{\"id\":\"4\",\"market\":\"NYC\",\"status\":\"expired\",\"monthly\":100}]")?
+    let filtered = auto.engine.filter_rows(rows, "(market == NYC or market == Albany) and status == active")?
+    assert filtered.len() == 2
+    let cfg = std.json.object()
+    cfg.push("filter", .Str { value: "(market == NYC or market == Albany) and status == active" })
+    cfg.push("fields", std.json.Value.parse("[\"id\",\"market\",\"monthly\"]")?)
+    cfg.push("sort", .Str { value: "monthly" })
+    cfg.push("limit", std.json.Value.from_i64(1))
+    let wrap = std.json.object()
+    wrap.push("leases", rows)
+    let out = auto.engine.transform_pipeline(cfg.finish(), wrap.finish())?
+    assert out.is_array() && out.len() == 1
+    let row0 = out.at(0)?
+    assert ((row0.get("id") catch { _ => .Null }).as_str() ?? "") == "1"
+    assert ((row0.get("monthly") catch { _ => .Null }).as_f64() ?? 0.0) == 499.0
+}
+
+test "input_form fetch_data ai tools timer and northeast" {
+    let stub_body = auto.openrouter.stub_completion_json("Summary: two active NYC leases.")
+    let fetch_body = "[{\"ok\":true,\"n\":2}]"
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/api/v1/chat/completions" },
+            200,
+            stub_body,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/readings.json" },
+            200,
+            fetch_body,
+        ))
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(move config),
+        auto.fetch.Fetch.Live,
+    } {
+        auto.store.migrate()?
+
+        // input_form payload
+        let p1 = auto.store.create_project("Form", "")?
+        let _ = auto.store.append_event_quiet(p1.id, "project.created", "", "Created")?
+        let form = auto.store.create_box(p1.id, "Intake", "input_form", 0.0, 0.0, std.json.Value.parse("{\"title\":\"Intake\",\"output_filename\":\"input.json\"}") ?? .Null)?
+        let sink = auto.store.create_box(p1.id, "Echo", "transform_data", 100.0, 0.0, std.json.Value.parse("{\"expression\":\".\",\"output_filename\":\"out.json\"}") ?? .Null)?
+        let _ = auto.store.create_edge(p1.id, form.id, sink.id, "in", "input.json")?
+        let payload = std.json.Value.parse("{\"query\":\"hello\",\"count\":3}")?
+        let _ = auto.engine.run_box_quiet(p1.id, form.id, payload)?
+        let .Some(form_node) = auto.store.get_box_node(p1.id, form.id)? else { assert false; return }
+        let got = form_node.outputs.get("input.json")?
+        assert ((got.get("query") catch { _ => .Null }).as_str() ?? "") == "hello"
+        let .Some(echo) = auto.store.get_box_node(p1.id, sink.id)? else { assert false; return }
+        assert echo.execution.status == "succeeded"
+
+        // fetch_data HTTP via stub
+        let p2 = auto.store.create_project("Fetch", "")?
+        let _ = auto.store.append_event_quiet(p2.id, "project.created", "", "Created")?
+        let fetch = auto.store.create_box(
+            p2.id,
+            "HTTP",
+            "fetch_data",
+            0.0,
+            0.0,
+            std.json.Value.parse("{\"url\":\"http://example.test/readings.json\",\"output_filename\":\"data.json\"}") ?? .Null,
+        )?
+        let _ = auto.engine.run_box_quiet(p2.id, fetch.id)?
+        let .Some(fetched) = auto.store.get_box_node(p2.id, fetch.id)? else { assert false; return }
+        assert fetched.execution.status == "succeeded"
+        let data = fetched.outputs.get("data.json")?
+        assert data.is_array() && data.len() == 1
+
+        // ai_prompt + ai_search (local fallback without key still works; stub covers keyed path for prompt)
+        let p3 = auto.store.create_project("AI", "")?
+        let _ = auto.store.append_event_quiet(p3.id, "project.created", "", "Created")?
+        let src = auto.store.create_box(p3.id, "Rows", "asset_table", 0.0, 0.0, std.json.object().finish())?
+        let rows = std.json.Value.parse("[{\"name\":\"Mill Bridge\",\"m\":0.92},{\"name\":\"Lock 12\",\"m\":1.1}]")?
+        auto.store.set_box_outputs(p3.id, src.id, auto.engine.outputs_with(std.json.object().finish(), "rows.json", rows))?
+        auto.store.set_box_execution(p3.id, src.id, "succeeded", "", rows, false)?
+        let prompt = auto.store.create_box(
+            p3.id,
+            "Prompt",
+            "ai_prompt",
+            100.0,
+            0.0,
+            std.json.Value.parse("{\"user_prompt_template\":\"Summarize {{inputs}}\",\"system_prompt\":\"Be brief\",\"output_filename\":\"out.md\"}") ?? .Null,
+        )?
+        let _ = auto.store.create_edge(p3.id, src.id, prompt.id, "in", "rows.json")?
+        // Without OPENROUTER_API_KEY, prompt fails unless stub matches — provide key via env is hard;
+        // Client stub answers chat completions regardless of bearer.
+        let _ = auto.engine.run_box_quiet(p3.id, prompt.id)?
+        let .Some(prompt_node) = auto.store.get_box_node(p3.id, prompt.id)? else { assert false; return }
+        assert prompt_node.execution.status == "succeeded"
+
+        let search = auto.store.create_box(
+            p3.id,
+            "Search",
+            "ai_search",
+            200.0,
+            0.0,
+            std.json.Value.parse("{\"query_template\":\"Mill Bridge\",\"output_filename\":\"result.json\"}") ?? .Null,
+        )?
+        let _ = auto.store.create_edge(p3.id, src.id, search.id, "in", "rows.json")?
+        let _ = auto.engine.run_box_quiet(p3.id, search.id)?
+        let .Some(search_node) = auto.store.get_box_node(p3.id, search.id)? else { assert false; return }
+        assert search_node.execution.status == "succeeded"
+        let result = search_node.outputs.get("result.json")?
+        // Local fallback when no API key.
+        let mode = (result.get("mode") catch { _ => .Null }).as_str() ?? ""
+        assert mode == "local" || mode == "openrouter"
+        if mode == "local" {
+            let hits = result.get("hits")?
+            assert hits.is_array() && hits.len() >= 1
+        }
+
+        // timer
+        let p4 = auto.store.create_project("Timer", "")?
+        let _ = auto.store.append_event_quiet(p4.id, "project.created", "", "Created")?
+        let timer = auto.store.create_box(
+            p4.id,
+            "Tick",
+            "timer",
+            0.0,
+            0.0,
+            std.json.Value.parse("{\"interval_sec\":60,\"label\":\"minute\"}") ?? .Null,
+        )?
+        let _ = auto.engine.run_box_quiet(p4.id, timer.id)?
+        let .Some(timer_node) = auto.store.get_box_node(p4.id, timer.id)? else { assert false; return }
+        assert timer_node.execution.status == "succeeded"
+        let tick = timer_node.outputs.get("tick.json")?
+        assert ((tick.get("interval_sec") catch { _ => .Null }).as_i64() ?? 0) == 60
+
+        // northeast seed end-to-end
+        let p5 = auto.store.create_project("Northeast", "")?
+        let seeded = auto.apps.seed_example_quiet(move p5, "northeast")?
+        let .Some(ny) = auto.store.find_box_by_name(seeded.id, "New York leases")? else { assert false; return }
+        let _ = auto.engine.run_box_quiet(seeded.id, ny.id)?
+        let .Some(pub_offers) = auto.store.get_publication(seeded.id, "offers.json")? else { assert false; return }
+        assert pub_offers.content.is_array()
+        assert pub_offers.content.len() == 3
+        let ids = ""
+        for i in 0..pub_offers.content.len() {
+            let row = pub_offers.content.at(i)?
+            let id = (row.get("id") catch { _ => .Null }).as_str() ?? ""
+            ids.push(id)
+        }
+        assert ids.contains("1") && ids.contains("2") && ids.contains("3")
+        assert !ids.contains("4") && !ids.contains("5")
+
+        // proposal apply
+        let payload = std.json.Value.parse("{\"kind\":\"add_box\",\"name\":\"Note\",\"app_id\":\"input_form\",\"pos_x\":1.0,\"pos_y\":2.0,\"config\":{\"title\":\"Note\"}}")?
+        let prop = auto.store.create_proposal(seeded.id, "add_box", payload)?
+        let applied = auto.store.apply_proposal_quiet(seeded.id, prop.id)?
+        assert applied.status == "applied"
+        let .Some(note) = auto.store.find_box_by_name(seeded.id, "Note")? else { assert false; return }
+        assert note.app_id == "input_form"
+        let hist = auto.store.list_history(seeded.id)?
+        let saw = false
+        for ev in hist {
+            if ev.kind == "proposal.applied" { saw = true }
+        }
+        assert saw
+    }
 }
