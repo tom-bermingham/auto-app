@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import type { HistoryEvent } from "../api/types";
-import { quietTime } from "./display";
+import { humanizeEventMessage, quietTime } from "./display";
 
 function seqOf(cursor: string): number {
   const m = /^main@(\d+)$/.exec(cursor);
@@ -9,24 +9,7 @@ function seqOf(cursor: string): number {
 
 function humanEventNote(ev: HistoryEvent | undefined): string {
   if (!ev) return "Earlier";
-  let msg = (ev.message || "").replace(/\s+/g, " ").trim();
-  if (!msg) {
-    msg = (ev.kind || "").replace(/[._]/g, " ").replace(/\s+/g, " ").trim();
-  }
-  if (/non-numeric|offline/i.test(msg)) {
-    msg = "Convert failed";
-  } else if (ev.kind === "box.failed") {
-    msg = "Convert failed";
-  } else if (/^Ran\s+/i.test(msg)) {
-    const target = msg.replace(/^Ran\s+/i, "").trim();
-    if (/river\s*feed/i.test(target)) msg = "River feed updated";
-    else if (/gauge/i.test(target)) msg = "Gauge readings updated";
-    else if (/convert/i.test(target)) msg = "Convert updated";
-    else msg = `${target} updated`;
-  } else if (/publish|river feed/i.test(msg)) {
-    msg = "River feed updated";
-  }
-  return msg || "Earlier";
+  return humanizeEventMessage(ev.message || "", ev.kind || "");
 }
 
 function liveNote(events: HistoryEvent[]): string {

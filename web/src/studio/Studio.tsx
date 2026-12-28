@@ -32,6 +32,7 @@ import {
   exactView,
   execTone,
   formFieldValues,
+  humanizeBoxTitle,
   purposeOf,
   roleDetail,
   transformSummary,
@@ -801,7 +802,7 @@ export default function Studio() {
                     <button
                       type="button"
                       className={`node-run${isRunning ? " is-pulse" : ""}`}
-                      aria-label={`Run ${box.name}`}
+                      aria-label={`Run ${humanizeBoxTitle(box.name)}`}
                       title="Run"
                       disabled={isScrubbing || isRunning}
                       onPointerDown={(e) => e.stopPropagation()}
@@ -818,7 +819,7 @@ export default function Studio() {
                     <button
                       type="button"
                       className="node-data"
-                      aria-label={`Data for ${box.name}`}
+                      aria-label={`Data for ${humanizeBoxTitle(box.name)}`}
                       title="Data"
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
@@ -838,7 +839,7 @@ export default function Studio() {
                     </div>
                     {note && <span className="node-note">{note}</span>}
                   </div>
-                  <h2 className="node-name">{box.name}</h2>
+                  <h2 className="node-name">{humanizeBoxTitle(box.name)}</h2>
 
                   <div className="node-compact-cue" aria-hidden={detail > 0.55}>
                     <span className="reading-value">{cue}</span>

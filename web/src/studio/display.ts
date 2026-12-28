@@ -1,5 +1,5 @@
-import type { BoxNode, Edge, Publication, PurposeDef } from "../api/types";
-import { APP_CATALOG } from "../api/types";
+import type { BoxNode, Edge, ExampleId, Publication, PurposeDef } from "../api/types";
+import { APP_CATALOG, exampleLabel } from "../api/types";
 
 export const NODE_W = 248;
 export const NODE_H = 148;
@@ -10,6 +10,141 @@ export const ZOOM_COMPRESS = 0.85;
 export const ZOOM_EXPAND = 1.05;
 
 export type BoxRole = "input" | "output" | "intermediary";
+
+/** Short tokens that should stay uppercase in display titles. */
+const TITLE_ACRONYMS = new Set(["hn", "ai", "fx", "usd", "api", "id"]);
+
+/**
+ * Display title for a box card / sheet header.
+ * Keeps user-typed spaces and capitalization intact; sentence-cases raw
+ * snake_case / kebab-case / lowercase identifiers (hourly_feed → Hourly feed).
+ */
+export function humanizeBoxTitle(name: string): string {
+  const trimmed = (name || "").trim();
+  if (!trimmed) return trimmed;
+  // Preserve intentional human copy (spaces or capitals already present).
+  if (/\s/.test(trimmed) || /[A-Z]/.test(trimmed)) return trimmed;
+
+  const parts = trimmed.split(/[_-]+/).filter(Boolean);
+  if (!parts.length) return trimmed;
+
+  return parts
+    .map((part, i) => {
+      if (TITLE_ACRONYMS.has(part)) return part.toUpperCase();
+      if (i === 0) return part.charAt(0).toUpperCase() + part.slice(1);
+      return part;
+    })
+    .join(" ");
+}
+
+const FIELD_LABELS: Record<string, string> = {
+  location: "Location",
+  min_temp_c: "Min temp (°C)",
+  max_temp_c: "Max temp (°C)",
+  temp_c: "Temp (°C)",
+  max_wind_kmh: "Max wind (km/h)",
+  min_wind_kmh: "Min wind (km/h)",
+  wind_kmh: "Wind (km/h)",
+  max_rain_mm: "Max rain (mm)",
+  min_rain_mm: "Min rain (mm)",
+  rain_mm: "Rain (mm)",
+};
+
+/**
+ * Display label for an input_form field key.
+ * Underlying keys stay unchanged in payloads and Raw JSON.
+ */
+export function humanizeFieldLabel(key: string): string {
+  const raw = (key || "").trim();
+  if (!raw) return raw;
+  if (FIELD_LABELS[raw]) return FIELD_LABELS[raw];
+  // Preserve intentional labels.
+  if (/\s/.test(raw) || /[A-Z]/.test(raw)) return raw;
+
+  // Generic unit suffix cleanup: foo_bar_c → Foo bar (°C)
+  const unitMatch = raw.match(
+    /^(.*?)_(c|cm|m|mm|kmh|km_h|pct|usd|eur|ms|sec|s)$/i,
+  );
+  if (unitMatch) {
+    const base = humanizeBoxTitle(unitMatch[1]);
+    const unit = unitMatch[2].toLowerCase();
+    const unitLabel =
+      unit === "c"
+        ? "°C"
+        : unit === "kmh" || unit === "km_h"
+          ? "km/h"
+          : unit === "pct"
+            ? "%"
+            : unit === "usd"
+              ? "USD"
+              : unit === "eur"
+                ? "EUR"
+                : unit === "sec" || unit === "s"
+                  ? "s"
+                  : unit === "ms"
+                    ? "ms"
+                    : unit;
+    return `${base} (${unitLabel})`;
+  }
+
+  return humanizeBoxTitle(raw);
+}
+
+/** Known living-example slugs → calm editorial titles. */
+function humanizeExampleSlug(slug: string): string | null {
+  const id = slug.trim().toLowerCase() as ExampleId;
+  const known = ["coast-weather", "portfolio-pulse", "culture-radar", "river-levels", "northeast"];
+  if (!known.includes(id)) return null;
+  return exampleLabel(id);
+}
+
+/**
+ * Calm copy for history / time-ruler messages.
+ * Never leaks hyphenated example slugs or snake_case box ids as UI text.
+ */
+export function humanizeEventMessage(message: string, kind = ""): string {
+  let msg = (message || "").replace(/\s+/g, " ").trim();
+  if (!msg) {
+    msg = (kind || "").replace(/[._]/g, " ").replace(/\s+/g, " ").trim();
+  }
+  if (!msg) return "Earlier";
+
+  if (/non-numeric|offline/i.test(msg)) return "Convert failed";
+  if (kind === "box.failed") return "Convert failed";
+
+  const seeded = /^Seeded\s+(.+)$/i.exec(msg);
+  if (seeded) {
+    const slug = seeded[1].trim();
+    const example = humanizeExampleSlug(slug);
+    if (example) return `Started ${example}`;
+    return `Started ${humanizeBoxTitle(slug)}`;
+  }
+
+  const started = /^Started\s+(.+)$/i.exec(msg);
+  if (started) {
+    const rest = started[1].trim();
+    const example = humanizeExampleSlug(rest);
+    if (example) return `Started ${example}`;
+    if (/\s/.test(rest) || /[A-Z]/.test(rest)) return `Started ${rest}`;
+    return `Started ${humanizeBoxTitle(rest)}`;
+  }
+
+  if (/^Ran\s+/i.test(msg)) {
+    const target = msg.replace(/^Ran\s+/i, "").trim();
+    if (/river\s*feed/i.test(target)) return "River feed updated";
+    if (/gauge/i.test(target)) return "Gauge readings updated";
+    if (/convert/i.test(target)) return "Convert updated";
+    return `${humanizeBoxTitle(target)} updated`;
+  }
+
+  if (/publish|river feed/i.test(msg)) return "River feed updated";
+
+  // Soft scrub: replace leftover snake_case / kebab tokens in free text.
+  return msg.replace(/\b[a-z][a-z0-9]*(?:[_-][a-z0-9]+)+\b/g, (token) => {
+    const example = humanizeExampleSlug(token);
+    return example || humanizeBoxTitle(token);
+  });
+}
 
 export function appLabel(appId: string): string {
   if (appId === "data_table") return "Table";
@@ -878,7 +1013,7 @@ export function exactView(box: BoxNode, pubs: Publication[]): ExactView {
   }
 
   return {
-    title: box.name,
+    title: humanizeBoxTitle(box.name),
     itemCount,
     table,
     json: JSON.stringify(jsonSource, null, 2),

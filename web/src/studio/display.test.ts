@@ -8,6 +8,9 @@ import {
   exactView,
   execTone,
   formFieldValues,
+  humanizeBoxTitle,
+  humanizeEventMessage,
+  humanizeFieldLabel,
   intermediaryDetail,
   primaryContent,
   primaryReading,
@@ -310,5 +313,51 @@ describe("display helpers", () => {
       proposalPlainLanguage("add_box", { name: "Intake", app_id: "input_form" }),
     ).toBe('Add form “Intake”');
     expect(proposalPlainLanguage("add_edge", {})).toBe("Connect boxes");
+  });
+
+  it("humanizes snake_case box titles while preserving intentional copy", () => {
+    expect(humanizeBoxTitle("hourly_feed")).toBe("Hourly feed");
+    expect(humanizeBoxTitle("comfort_windows")).toBe("Comfort windows");
+    expect(humanizeBoxTitle("forecast_brief")).toBe("Forecast brief");
+    expect(humanizeBoxTitle("live_quotes")).toBe("Live quotes");
+    expect(humanizeBoxTitle("pulse_brief")).toBe("Pulse brief");
+    expect(humanizeBoxTitle("hn_feed")).toBe("HN feed");
+    expect(humanizeBoxTitle("top_picks")).toBe("Top picks");
+    expect(humanizeBoxTitle("editorial_folio")).toBe("Editorial folio");
+    expect(humanizeBoxTitle("thresholds")).toBe("Thresholds");
+    expect(humanizeBoxTitle("holdings")).toBe("Holdings");
+    expect(humanizeBoxTitle("Coast Weather")).toBe("Coast Weather");
+    expect(humanizeBoxTitle("My Custom Box")).toBe("My Custom Box");
+    expect(humanizeBoxTitle("HourlyFeed")).toBe("HourlyFeed");
+  });
+
+  it("humanizes input_form field labels with clean units", () => {
+    expect(humanizeFieldLabel("location")).toBe("Location");
+    expect(humanizeFieldLabel("min_temp_c")).toBe("Min temp (°C)");
+    expect(humanizeFieldLabel("max_wind_kmh")).toBe("Max wind (km/h)");
+    expect(humanizeFieldLabel("max_rain_mm")).toBe("Max rain (mm)");
+  });
+
+  it("humanizes seed and run history messages for the time ruler", () => {
+    expect(humanizeEventMessage("Seeded coast-weather")).toBe("Started Coast & Weather");
+    expect(humanizeEventMessage("Seeded portfolio-pulse")).toBe("Started Portfolio Pulse");
+    expect(humanizeEventMessage("Seeded culture-radar")).toBe(
+      "Started Reading & Culture Radar",
+    );
+    expect(humanizeEventMessage("Ran hourly_feed")).toBe("Hourly feed updated");
+    expect(humanizeEventMessage("Ran thresholds")).toBe("Thresholds updated");
+  });
+
+  it("uses a humanized title in Exact Data while keeping raw keys in JSON", () => {
+    const view = exactView(
+      box({
+        name: "hourly_feed",
+        value: [{ hour: "10:00", temp_c: 15.4 }],
+      }),
+      [],
+    );
+    expect(view.title).toBe("Hourly feed");
+    expect(view.json).toContain("temp_c");
+    expect(view.json).not.toContain("Hourly feed");
   });
 });

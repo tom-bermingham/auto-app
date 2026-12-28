@@ -657,7 +657,6 @@ textarea {
 
 .form-preview-name {
   color: var(--mute);
-  text-transform: lowercase;
 }
 
 .form-preview-value {
