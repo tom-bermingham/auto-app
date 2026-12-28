@@ -1,10 +1,44 @@
-# AUTO Blood `/api/v2` contract (Milestone 2)
+# AUTO Blood `/api/v2` contract (Milestone 3)
 
 Blood package under `blood/`, pinned to toolchain **0.0.25**. No multi-user auth, vault crypto, capability links, or WebSockets. Projects start active. OpenRouter assistant turns stream over SSE without egress confirmation modals.
 
 Base URL: `http://127.0.0.1:$AUTO_PORT` (default `8080`). Database: `AUTO_DB` (default `auto.db`), SQLite WAL via `sql.sqlite`.
 
-Milestone 2 is **additive** on Milestone 1: existing `/api/v2` and SSE shapes below remain unchanged unless marked *extension*.
+Milestone 3 is **additive** on Milestone 2: living example catalog, rich initial box values / `last_good_value`, `fetch_data` `extract_path`, and single-box Run returning inspect + SSE `box.updated` / `run.finished`.
+
+## Examples
+
+### `GET /api/v2/examples`
+
+```json
+{
+  "examples": [
+    {
+      "id": "coast-weather",
+      "name": "Coast & Weather",
+      "tagline": "Live coastal hourly weather & comfort window from Open-Meteo",
+      "description": "...",
+      "box_count": 4
+    },
+    {
+      "id": "portfolio-pulse",
+      "name": "Portfolio Pulse",
+      "tagline": "Holdings table + live public FX/market quotes → allocation & AI brief",
+      "description": "...",
+      "box_count": 4
+    },
+    {
+      "id": "culture-radar",
+      "name": "Reading & Culture Radar",
+      "tagline": "Live Hacker News front-page JSON → filtered shortlist → daily editorial folio",
+      "description": "...",
+      "box_count": 3
+    }
+  ]
+}
+```
+
+Order is fixed: **coast-weather**, **portfolio-pulse**, **culture-radar**.
 
 ## Projects
 
@@ -19,10 +53,21 @@ Milestone 2 is **additive** on Milestone 1: existing `/api/v2` and SSE shapes be
 Request:
 
 ```json
-{ "name": "River levels", "example": "river-levels" }
+{ "name": "Coast & Weather", "example": "coast-weather" }
 ```
 
-`example` may be `""` (blank project), `"river-levels"` (Stations → Gauge readings → Convert → River feed), or `"northeast"` (*extension*: Lease offers → New York leases → Publish offers, plus a weekday timer).
+`example` may be:
+
+| id | Notes |
+|---|---|
+| `""` | Blank project |
+| `coast-weather` | thresholds → hourly_feed → comfort_windows → forecast_brief (Open-Meteo) |
+| `portfolio-pulse` | holdings → live_quotes → allocation → pulse_brief (Frankfurter FX) |
+| `culture-radar` | hn_feed → top_picks → editorial_folio (Algolia HN) |
+| `river-levels` | Backward-compatible seed alias (Stations → Gauge → Convert → River feed) |
+| `northeast` | Backward-compatible seed alias (leases + weekday timer) |
+
+Living examples (`coast-weather`, `portfolio-pulse`, `culture-radar`) seed an **initial completed run**: every box has non-empty `value`, `last_good_value`, `outputs`, and `execution.status = "succeeded"`, plus a history entry so `GET .../inspect` is rich on first open.
 
 Response `201`: project object `{ id, name, slug, brief, created_at_ms }`.
 
@@ -38,24 +83,26 @@ Response `201`: project object `{ id, name, slug, brief, created_at_ms }`.
   "boxes": [
     {
       "id": "...",
-      "name": "Gauge readings",
+      "name": "hourly_feed",
       "app_id": "fetch_data",
-      "pos_x": -407.0,
-      "pos_y": 130.0,
+      "pos_x": -160.0,
+      "pos_y": 0.0,
       "config": { },
       "execution": { "status": "succeeded", "error": "", "summary": null },
-      "outputs": { "readings.json": [ ] }
+      "outputs": { "hourly.json": [ ] },
+      "value": [ ],
+      "last_good_value": [ ]
     }
   ],
   "edges": [
-    { "id": "...", "src_box_id": "...", "dst_box_id": "...", "alias": "levels", "filename": "readings.json" }
+    { "id": "...", "src_box_id": "...", "dst_box_id": "...", "alias": "hourly", "filename": "hourly.json" }
   ],
-  "publications": [
-    { "slot": "river.json", "content": [{ "name": "Mill Bridge", "m": 0.92 }], "box_id": "...", "updated_at_ms": 0 }
-  ],
-  "cursor": "main@3"
+  "publications": [],
+  "cursor": "main@1"
 }
 ```
+
+`value` is the primary current output (first output file). `last_good_value` is the last successful primary value and is preserved when a later run errors.
 
 `?at=main@{seq}` returns the inspect snapshot recorded with that history event (time-ruler scrubbing).
 
@@ -81,9 +128,30 @@ All fields optional.
 
 ### `POST /api/v2/projects/{id}/boxes/{box_id}/run`
 
-Runs the box and propagates along outbound DAG edges. Records `box.ran` / `box.failed` history events. Response: the updated box node.
+Optional JSON body:
 
-Optional JSON body (*extension*): for `input_form`, the body is persisted as `input.json` (or `config.output_filename`) and propagated downstream. Other apps ignore an empty/`{}` body.
+```json
+{ "propagate": true }
+```
+
+`propagate` defaults to `true`. When true, runs `box_id` then downstream dependents in BFS/topological order, reusing upstream values without re-running unrelated branches. When false, only `box_id` runs.
+
+For `input_form`, non-`propagate` fields in the body are persisted as `input.json` (or `config.output_filename`) and (when propagate is true) flow downstream.
+
+Response `200`:
+
+```json
+{
+  "run": { "id": "...", "name": "...", "app_id": "...", "execution": { "status": "succeeded" }, "value": ..., "last_good_value": ... },
+  "inspect": { "project": { }, "boxes": [ ], "edges": [ ], "publications": [ ], "cursor": "main@N" }
+}
+```
+
+`404` if the project or box does not exist.
+
+Emits durable history (`box.ran` / `box.failed`) and live SSE frames `box.updated` (per box) plus `run.finished` (final `RunResult`).
+
+On `fetch_data` / `ai_prompt` / `ai_search` network or parse failure: box `execution.status` is `"error"`, `error` carries a clean message, outputs and `last_good_value` are preserved (no server trap/exit).
 
 For `river-levels`, run **Gauge readings** three times:
 
@@ -105,18 +173,25 @@ For `northeast`, run **New York leases** once: publication `offers.json` contain
 
 `204` on success.
 
-## Built-in tools (*extension*)
+## Built-in tools
 
 | `app_id` | Config highlights | Behavior |
 |---|---|---|
-| `asset_table` | staged outputs | Seed/table source; run marks succeeded |
+| `asset_table` / `data_table` | staged outputs | Seed/table source; run marks succeeded |
 | `input_form` | `title`, `fields`, `output_filename` | Accepts run JSON payload → `input.json` |
-| `fetch_data` | `url`, `output_filename`, optional `responses` | `fixture:readings` cycles fixtures; `http://` / `https://` GET via `Fetch` (`ClientFetch` live, `http.Client.Stub` in tests) |
-| `transform_data` | `expression` **or** `filter` / `fields` / `sort` / `limit` | River convert expression; declarative `field == value`, `!=`, numeric compares, `and`/`or`, projection, sort, limit |
+| `fetch_data` | `url`, `output_filename`, optional `responses`, optional **`extract_path`** | `fixture:readings` cycles fixtures; `http(s)://` GET via `Fetch`; `extract_path` (e.g. `"hits"`, `"hourly"`, `"rates"`) normalizes nested JSON / columnar time-series / rate maps into row arrays |
+| `transform_data` | `expression` **or** `filter` / `fields` / `sort` / `sort_dir` / `limit`; `mode: "fx_allocation"` | River convert; declarative filters; FX holdings × rates → allocation rows |
 | `publish_files` | `slots[{slot_name,source_filter}]` | Writes publications |
-| `ai_prompt` | `user_prompt_template`, `system_prompt`, `model`, `output_filename` | Renders `{{inputs}}` / `{{alias}}` and calls OpenRouter |
+| `ai_prompt` | `user_prompt_template`, `system_prompt`, `model`, `output_filename` | Renders `{{inputs}}` / `{{alias}}` / `{{alias.file}}` and calls OpenRouter |
 | `ai_search` | `query_template`, `system_prompt`, `model` | OpenRouter when keyed; otherwise deterministic local substring/field search over upstream rows |
 | `timer` | `interval_sec` and/or `label`, optional `calendar` | Manual run emits `tick.json`; outbound edges optionally propagate |
+
+### `fetch_data` `extract_path`
+
+- `"hits"` — Algolia HN: use the `hits` array.
+- `"hourly"` — Open-Meteo columnar `hourly` object → row array with friendly keys (`hour`, `temp_c`, `wind_kmh`, `rain_mm`).
+- `"rates"` — Frankfurter `rates` map → `[{ "symbol", "rate" }, ...]`.
+- Dot paths are supported for nested objects. Arrays pass through; other JSON is returned as-is after the walk.
 
 ## History & events
 
@@ -129,22 +204,32 @@ For `northeast`, run **New York leases** once: publication `offers.json` contain
     "cursor": "main@1",
     "kind": "project.created",
     "box_id": "",
-    "message": "Seeded river-levels",
+    "message": "Seeded coast-weather",
     "recorded_at_ms": 0
   }
 ]
 ```
 
-History kinds also include `proposal.applied` (*extension*).
+History kinds also include `proposal.applied`.
 
 ### `GET /api/v2/projects/{id}/events?after={seq}`
 
-SSE (`Content-Type: text/event-stream`). Replays durable events with `seq > after`, then stays open for live `event` frames:
+SSE (`Content-Type: text/event-stream`). Replays durable events with `seq > after`, then stays open for live frames:
 
 ```
 event: event
 id: 3
-data: {"seq":3,"cursor":"main@3","kind":"box.ran","box_id":"...","message":"Ran Gauge readings","recorded_at_ms":0}
+data: {"seq":3,"cursor":"main@3","kind":"box.ran","box_id":"...","message":"Ran hourly_feed","recorded_at_ms":0}
+```
+
+Live run also publishes:
+
+```
+event: box.updated
+data: { /* BoxNode */ }
+
+event: run.finished
+data: { "run": { /* BoxNode */ }, "inspect": { /* Inspect */ } }
 ```
 
 ## Assistant threads
@@ -194,7 +279,7 @@ event: error
 data: {"message":"..."}
 ```
 
-*Extension:* when the model reply contains a line `PROPOSAL:{...}` with `kind` of `add_box`, `update_box`, or `add_edge`, the server persists the proposal and emits:
+When the model reply contains a line `PROPOSAL:{...}` with `kind` of `add_box`, `update_box`, or `add_edge`, the server persists the proposal and emits:
 
 ```
 event: proposal
@@ -205,7 +290,7 @@ data: {"proposal":{"id":"...","project_id":"...","kind":"add_box","payload":{...
 
 OpenRouter: `POST https://openrouter.ai/api/v1/chat/completions`. API key from `OPENROUTER_API_KEY` or `.env` (never committed).
 
-## Proposals (*extension*)
+## Proposals
 
 ### `GET /api/v2/projects/{id}/proposals/{pid}`
 

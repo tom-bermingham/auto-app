@@ -192,6 +192,84 @@ test "api northeast proposal apply and input_form run" {
     }
 }
 
+test "api examples catalog and living example run" {
+    let stub_body = auto.openrouter.stub_completion_json("Two calm sentences about the coast.")
+    let hn_body = "{\"hits\":[{\"title\":\"Live A\",\"points\":200,\"author\":\"a\",\"url\":\"https://example.com/a\"},{\"title\":\"Live B\",\"points\":90,\"author\":\"b\",\"url\":\"https://example.com/b\"},{\"title\":\"Skip\",\"points\":10,\"author\":\"c\",\"url\":\"https://example.com/c\"}]}"
+    let fx_body = "{\"base\":\"USD\",\"rates\":{\"EUR\":0.91,\"GBP\":0.78,\"JPY\":148.0,\"CHF\":0.87}}"
+    let meteo_body = "{\"hourly\":{\"time\":[\"2026-12-28T10:00\",\"2026-12-28T11:00\"],\"temperature_2m\":[15.0,16.0],\"wind_speed_10m\":[12.0,11.0],\"precipitation\":[0.0,0.0]}}"
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/v1/chat/completions" }, 200, stub_body))
+        .with_route(http.StubRoute.text(.Get, .Prefix { prefix: "/api/v1/search" }, 200, hn_body))
+        .with_route(http.StubRoute.text(.Get, .Prefix { prefix: "/v1/latest" }, 200, fx_body))
+        .with_route(http.StubRoute.text(.Get, .Prefix { prefix: "/v1/forecast" }, 200, meteo_body))
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(move config),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+
+        let examples = server.get("/api/v2/examples")
+        assert examples.status == 200
+        let catalog = std.json.decode<auto.model.ExamplesResponse>(std.text.from_utf8(examples.body) ?? "")?
+        assert catalog.examples.len() == 3
+        assert catalog.examples[0].id == "coast-weather"
+        assert catalog.examples[1].id == "portfolio-pulse"
+        assert catalog.examples[2].id == "culture-radar"
+
+        for id in ["coast-weather", "portfolio-pulse", "culture-radar"] {
+            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                name: id.clone(),
+                example: id.clone(),
+            })
+            assert created.status == 201
+            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+            let inspect = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+            assert inspect.boxes.len() >= 3
+            for node in inspect.boxes {
+                assert !node.value.is_null()
+                assert !node.last_good_value.is_null()
+                assert node.execution.status == "succeeded"
+            }
+        }
+
+        // culture-radar: run hn_feed with propagate and check RunResult shape
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            name: "Radar run",
+            example: "culture-radar",
+        })
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+        let .Some(feed) = auto.store.find_box_by_name(project.id, "hn_feed")? else { assert false; return }
+        let .Some(folio) = auto.store.find_box_by_name(project.id, "editorial_folio")? else { assert false; return }
+        let run = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${feed.id}/run",
+            std.json.Value.parse("{\"propagate\":true}")?,
+        )
+        assert run.status == 200
+        let result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(run.body) ?? "")?
+        assert result.run.id == feed.id
+        assert result.inspect.boxes.len() == 3
+        let .Some(picks) = auto.store.find_box_by_name(project.id, "top_picks")? else { assert false; return }
+        assert picks.execution.status == "succeeded"
+        let picks_val = picks.value
+        assert picks_val.is_array() && picks_val.len() == 2
+
+        // propagate false: only the requested box runs
+        auto.store.set_box_execution(project.id, folio.id, "idle", "", .Null, false)?
+        let solo = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${picks.id}/run",
+            std.json.Value.parse("{\"propagate\":false}")?,
+        )
+        assert solo.status == 200
+        let .Some(folio2) = auto.store.get_box_node(project.id, folio.id)? else { assert false; return }
+        assert folio2.execution.status == "idle"
+    }
+}
+
 test "events_after returns durable log" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         auto.store.migrate()?

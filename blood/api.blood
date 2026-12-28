@@ -22,6 +22,7 @@ const APPLY_PROPOSAL: u32 = 18
 const GET_PROPOSAL: u32 = 19
 const SPA_ASSETS: u32 = 20
 const SPA_CATCHALL: u32 = 21
+const LIST_EXAMPLES: u32 = 22
 
 const HEARTBEAT_MS: u64 = 15_000
 const WEB_DIST: str = "web/dist"
@@ -52,6 +53,10 @@ priv fn require_project(id: str) -> auto.model.Project needs { sql.Db } fails { 
 
 priv fn list_projects() -> http.Response needs { sql.Db, std.sys.Stdio } {
     try { http.Response.json(200, auto.store.list_projects()?) } catch { e => db_err(e) }
+}
+
+priv fn list_examples() -> http.Response {
+    http.Response.json(200, auto.apps.list_examples())
 }
 
 priv fn create_project(req: http.Request) -> http.Response
@@ -167,8 +172,8 @@ priv fn run_box(req: http.Request, project_id: str, box_id: str) -> http.Respons
     let payload = try { req.json<std.json.Value>()? } catch { http.Answered { .. } => std.json.object().finish() }
     try {
         let _ = require_project(project_id)?
-        let node = auto.engine.run_box(project_id, box_id, payload)?
-        http.Response.json(200, node)
+        let result = auto.engine.run_box(project_id, box_id, payload)?
+        http.Response.json(200, result)
     } catch {
         auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
         auto.engine.RunError { message } => refuse(400, "run_failed", message),
@@ -400,6 +405,7 @@ pub layer Api.Live: http.Exchange
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/v2/health", HEALTH)?
+        b.add(.Get, "/api/v2/examples", LIST_EXAMPLES)?
         b.add(.Get, "/api/v2/projects", LIST_PROJECTS)?
         b.add(.Post, "/api/v2/projects", CREATE_PROJECT)?
         b.add(.Get, "/api/v2/projects/{id}/inspect", INSPECT)?
@@ -428,6 +434,7 @@ pub layer Api.Live: http.Exchange
         if meta.route_id == HEALTH {
             return .Reply(http.Response.json(200, std.json.Value.parse("{\"ok\":true}") ?? .Null))
         }
+        if meta.route_id == LIST_EXAMPLES { return .Reply(list_examples()) }
         if meta.route_id == LIST_PROJECTS { return .Reply(list_projects()) }
         if meta.route_id == CREATE_PROJECT { return .Reply(create_project(req)) }
         let id = req.param(0) ?? ""

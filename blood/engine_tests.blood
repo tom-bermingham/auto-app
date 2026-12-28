@@ -137,6 +137,85 @@ test "transform filter project sort limit" {
     assert ((row0.get("monthly") catch { _ => .Null }).as_f64() ?? 0.0) == 499.0
 }
 
+test "extract_path hits and hourly columnar normalization" {
+    let hn = std.json.Value.parse("{\"hits\":[{\"title\":\"A\",\"points\":90},{\"title\":\"B\",\"points\":10}],\"nbHits\":2}")?
+    let hits = auto.engine.apply_extract_path(hn, "hits")?
+    assert hits.is_array() && hits.len() == 2
+    assert (((hits.at(0)?).get("title") catch { _ => .Null }).as_str() ?? "") == "A"
+
+    let meteo = std.json.Value.parse("{\"hourly\":{\"time\":[\"2026-12-28T08:00\",\"2026-12-28T09:00\"],\"temperature_2m\":[13.0,14.5],\"wind_speed_10m\":[18.0,12.0],\"precipitation\":[0.0,0.1]}}")?
+    let rows = auto.engine.apply_extract_path(meteo, "hourly")?
+    assert rows.is_array() && rows.len() == 2
+    let r0 = rows.at(0)?
+    assert ((r0.get("hour") catch { _ => .Null }).as_str() ?? "") == "08:00"
+    assert ((r0.get("temp_c") catch { _ => .Null }).as_f64() ?? 0.0) == 13.0
+    assert ((r0.get("wind_kmh") catch { _ => .Null }).as_f64() ?? 0.0) == 18.0
+
+    let rates = std.json.Value.parse("{\"EUR\":0.92,\"GBP\":0.79}")?
+    let fx = auto.engine.apply_extract_path(rates, "")?
+    assert fx.is_array() && fx.len() == 2
+}
+
+test "living examples seed rich non-empty values" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+    } {
+        auto.store.migrate()?
+        for id in ["coast-weather", "portfolio-pulse", "culture-radar"] {
+            let project = auto.store.create_project(id, "")?
+            let seeded = auto.apps.seed_example_quiet(move project, id)?
+            let inspect = auto.store.build_inspect(seeded.id)?
+            assert inspect.boxes.len() >= 3
+            for node in inspect.boxes {
+                assert !node.value.is_null()
+                assert !node.last_good_value.is_null()
+                assert node.execution.status == "succeeded"
+                assert node.outputs.is_object()
+            }
+        }
+    }
+}
+
+test "single-box run respects propagate false" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+    } {
+        auto.store.migrate()?
+        let project = auto.store.create_project("Radar", "")?
+        let seeded = auto.apps.seed_example_quiet(move project, "culture-radar")?
+        let .Some(feed) = auto.store.find_box_by_name(seeded.id, "hn_feed")? else { assert false; return }
+        let .Some(picks) = auto.store.find_box_by_name(seeded.id, "top_picks")? else { assert false; return }
+        // Force picks into a known dirty state, then run feed without propagate.
+        auto.store.set_box_execution(seeded.id, picks.id, "idle", "", .Null, false)?
+        let body = std.json.Value.parse("{\"propagate\":false}")?
+        // Offline URL will error; last_good must remain.
+        let bad = auto.store.create_box(
+            seeded.id,
+            "bad_fetch",
+            "fetch_data",
+            0.0,
+            100.0,
+            std.json.Value.parse("{\"url\":\"http://127.0.0.1:9/nope\",\"output_filename\":\"x.json\"}") ?? .Null,
+        )?
+        let seed_val = std.json.Value.parse("[{\"ok\":true}]")?
+        auto.store.seed_box_value(seeded.id, bad.id, auto.engine.outputs_with(std.json.object().finish(), "x.json", seed_val.clone()), seed_val)?
+        let _ = auto.engine.run_box_quiet(seeded.id, bad.id, body)?
+        let .Some(after) = auto.store.get_box_node(seeded.id, bad.id)? else { assert false; return }
+        assert after.execution.status == "error"
+        assert !after.last_good_value.is_null()
+        // Original feed still succeeded; picks left idle proves we didn't need feed for this assert.
+        let .Some(picks2) = auto.store.get_box_node(seeded.id, picks.id)? else { assert false; return }
+        assert picks2.execution.status == "idle"
+        let _ = feed
+    }
+}
+
 test "input_form fetch_data ai tools timer and northeast" {
     let stub_body = auto.openrouter.stub_completion_json("Summary: two active NYC leases.")
     let fetch_body = "[{\"ok\":true,\"n\":2}]"

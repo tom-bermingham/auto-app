@@ -55,3 +55,69 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood build -o /tmp/auto-blood
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.25 (macos-arm64)
+        run: |
+          curl -fsSL -o blood-0.0.25-macos-arm64.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf blood-0.0.25-macos-arm64.tar.gz -C "$HOME/.blood"
+          # tarball layouts vary; put `blood` on PATH
+          if [ -x "$HOME/.blood/bin/blood" ]; then
+            true
+          elif [ -x "$HOME/.blood/blood" ]; then
+            ln -sf "$HOME/.blood/blood" "$HOME/.blood/bin/blood"
+          else
+            found="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
+            test -n "$found"
+            ln -sf "$found" "$HOME/.blood/bin/blood"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Fetch packages
+        working-directory: blood
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+
+      - name: Build web/dist
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build macOS arm64 bundle
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          mkdir -p auto-macos-arm64/web
+          (
+            cd blood
+            blood build --release -o ../auto-macos-arm64/auto || blood build -o ../auto-macos-arm64/auto
+          )
+          cp -R web/dist auto-macos-arm64/web/dist
+          printf '%s\n' \
+            '#!/bin/bash' \
+            'set -euo pipefail' \
+            'ROOT="$(cd "$(dirname "$0")" && pwd)"' \
+            'cd "$ROOT"' \
+            'export AUTO_WEB_DIST="$ROOT/web/dist"' \
+            './auto &' \
+            'sleep 1' \
+            'open "http://127.0.0.1:8080"' \
+            'wait' \
+            > auto-macos-arm64/start-auto.command
+          chmod +x auto-macos-arm64/start-auto.command auto-macos-arm64/auto
+          ls -la auto-macos-arm64 auto-macos-arm64/web/dist | head
+
+      - name: Upload auto-macos-arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-macos-arm64
+          path: auto-macos-arm64

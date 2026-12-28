@@ -1,4 +1,4 @@
-/// DAG runner, transform interpreter, and app execution for Milestone 2.
+/// DAG runner, transform interpreter, and app execution for Milestone 3.
 namespace auto.engine
 
 @derive(Show)
@@ -87,6 +87,10 @@ pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value fail
 
 /// Apply declarative pipeline: optional filter expression, field projection, sort, limit.
 pub fn transform_pipeline(config: std.json.Value, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    let mode = cfg_str(config, "mode", "")
+    if mode == "fx_allocation" {
+        return fx_allocation(config, inputs)?
+    }
     let expr = cfg_str(config, "expression", "")
     if !expr.is_empty() && (is_river_convert(expr) || expr == "." || expr.starts_with(".") || expr.starts_with("filter:")) {
         return transform(expr, inputs)?
@@ -101,6 +105,187 @@ pub fn transform_pipeline(config: std.json.Value, inputs: std.json.Value) -> std
     let projected = project_rows(rows, config)?
     let sorted = sort_rows(projected, config)?
     limit_rows(sorted, config)?
+}
+
+/// Walk `path` (dot-separated) into `doc`. Columnar objects (parallel arrays) become row arrays;
+/// plain string→number maps (e.g. FX `rates`) become `[{key_field, value_field}, ...]`.
+pub fn apply_extract_path(doc: std.json.Value, path: str) -> std.json.Value fails { RunError } {
+    if path.trim().is_empty() {
+        return normalize_tabular(doc)?
+    }
+    let cur = doc.clone()
+    for part in path.split(".") {
+        let key = part.trim()
+        if key.is_empty() { continue }
+        cur = cur.get(key) catch { _ => fail run_err("extract_path missing '$path'") }
+    }
+    normalize_tabular(cur)?
+}
+
+/// Turn arrays, columnar time-series objects, or rate maps into a row array when possible.
+pub fn normalize_tabular(doc: std.json.Value) -> std.json.Value fails { RunError } {
+    if doc.is_array() {
+        return doc.clone()
+    }
+    if !doc.is_object() {
+        return doc.clone()
+    }
+    if columnar_to_rows(doc) is .Some(rows) {
+        return rows
+    }
+    if rate_map_to_rows(doc) is .Some(rows) {
+        return rows
+    }
+    doc.clone()
+}
+
+priv fn columnar_to_rows(obj: std.json.Value) -> Option<std.json.Value> {
+    if !obj.is_object() { return .None }
+    let doc = std.json.Doc.parse(std.json.Value.encode(obj)) ?? return .None
+    let root = doc.root()
+    let it = root.fields()
+    let keys: Vec<str> = []
+    let len: u64 = 0
+    let first = true
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        let v = field.value.to_value()
+        if !v.is_array() { return .None }
+        if first {
+            len = v.len()
+            first = false
+        } else if v.len() != len {
+            return .None
+        }
+        keys.push(field.key_str())
+    }
+    if keys.is_empty() { return .None }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..len {
+        let row = std.json.object()
+        for key in keys {
+            let col = obj.get(key) catch { _ => .Null }
+            let cell = col.at(i) catch { _ => .Null }
+            // Friendly aliases for Open-Meteo hourly feeds.
+            let out_key = match key.clone() {
+                "time" => "hour",
+                "temperature_2m" => "temp_c",
+                "wind_speed_10m" => "wind_kmh",
+                "precipitation" => "rain_mm",
+                other => other.clone(),
+            }
+            if out_key == "hour" {
+                let raw = cell.as_str() ?? std.json.Value.encode(cell)
+                let hour = if raw.contains("T") {
+                    let parts = raw.split("T")
+                    if parts.len() >= 2 { parts[1].clone() } else { raw.clone() }
+                } else {
+                    raw.clone()
+                }
+                row.push("hour", .Str { value: hour })
+            } else {
+                row.push(out_key, cell)
+            }
+        }
+        items.push(row.finish())
+    }
+    .Some(.List { items })
+}
+
+priv fn rate_map_to_rows(obj: std.json.Value) -> Option<std.json.Value> {
+    if !obj.is_object() { return .None }
+    let doc = std.json.Doc.parse(std.json.Value.encode(obj)) ?? return .None
+    let root = doc.root()
+    let it = root.fields()
+    let items = std.buf.new<std.json.Value>()
+    let n: u64 = 0
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        let v = field.value.to_value()
+        if v.is_array() || v.is_object() { return .None }
+        let row = std.json.object()
+        row.push("symbol", .Str { value: field.key_str() })
+        row.push("rate", v)
+        items.push(row.finish())
+        n += 1
+    }
+    if n == 0 { return .None }
+    .Some(.List { items })
+}
+
+/// Holdings × FX rates → allocation rows with value_usd + weight_pct.
+priv fn fx_allocation(config: std.json.Value, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    let holdings = primary_array_named(inputs, "holdings")?
+    let quotes = primary_array_named(inputs, "quotes") catch {
+        _ => primary_array_named(inputs, "live_quotes") catch { _ => primary_array(inputs)? }
+    }
+    // Build symbol → USD-per-unit rate. Frankfurter base=USD: foreign_per_usd; USD value = units / rate.
+    let rate_of = std.json.object()
+    rate_of.push("USD", std.json.Value.from_f64(1.0))
+    if quotes.is_array() {
+        for i in 0..quotes.len() {
+            let row = quotes.at(i) catch { _ => continue }
+            let sym = (row.get("symbol") catch { _ => .Null }).as_str() ?? ""
+            let rate = (row.get("rate") catch { _ => row.get("usd") catch { _ => .Null } }).as_f64() ?? 0.0
+            if !sym.is_empty() && rate > 0.0 {
+                rate_of.push(sym.clone(), std.json.Value.from_f64(rate))
+            }
+        }
+    }
+    let rates = rate_of.finish()
+    if !holdings.is_array() { fail run_err("fx_allocation expects holdings array") }
+    let items = std.buf.new<std.json.Value>()
+    let total = 0.0
+    let values: Vec<f64> = []
+    for i in 0..holdings.len() {
+        let row = holdings.at(i) catch { _ => fail run_err("bad holding") }
+        let units = (row.get("units") catch { _ => .Null }).as_f64() ?? 0.0
+        let sym = (row.get("symbol") catch { _ => .Null }).as_str() ?? "USD"
+        let fx = (rates.get(sym) catch { _ => .Null }).as_f64() ?? 0.0
+        let value_usd = if sym == "USD" {
+            units
+        } else if fx > 0.0 {
+            units / fx
+        } else {
+            (row.get("cost_usd") catch { _ => .Null }).as_f64() ?? 0.0
+        }
+        values.push(value_usd)
+        total += value_usd
+    }
+    for i in 0..holdings.len() {
+        let row = holdings.at(i) catch { _ => fail run_err("bad holding") }
+        let value_usd = values[i]
+        let weight = if total > 0.0 { (value_usd / total) * 100.0 } else { 0.0 }
+        let out = std.json.object()
+        out.push("asset", row.get("asset") catch { _ => .Str { value: "" } })
+        out.push("symbol", row.get("symbol") catch { _ => .Str { value: "" } })
+        out.push("units", row.get("units") catch { _ => std.json.Value.from_f64(0.0) })
+        out.push("cost_usd", row.get("cost_usd") catch { _ => std.json.Value.from_f64(0.0) })
+        out.push("category", row.get("category") catch { _ => .Str { value: "" } })
+        out.push("value_usd", std.json.Value.from_f64(value_usd))
+        out.push("weight_pct", std.json.Value.from_f64(weight))
+        items.push(out.finish())
+    }
+    let rows = std.json.Value.List { items }
+    let sorted = sort_rows(rows, config)?
+    limit_rows(sorted, config)?
+}
+
+priv fn primary_array_named(inputs: std.json.Value, alias: str) -> std.json.Value fails { RunError } {
+    if !inputs.is_object() { fail run_err("missing alias '$alias'") }
+    let wrap = inputs.get(alias) catch { _ => fail run_err("missing alias '$alias'") }
+    if wrap.is_array() { return wrap.clone() }
+    if wrap.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(wrap)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let v = field.value.to_value()
+            if v.is_array() { return v }
+        }
+    }
+    fail run_err("alias '$alias' has no array")
 }
 
 priv fn looks_like_filter_expr(expr: str) -> bool {
@@ -442,7 +627,22 @@ priv fn downstream(project_id: str, box_id: str) -> Vec<str> needs { sql.Db } fa
 }
 
 priv fn run_asset_table(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
-    auto.store.set_box_execution(project_id, state.id, "succeeded", "", state.outputs.clone(), false)?
+    let summary = primary_from_outputs(state.outputs)
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", summary, false)?
+}
+
+priv fn primary_from_outputs(outputs: std.json.Value) -> std.json.Value {
+    if outputs.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(outputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let v = field.value.to_value()
+            if !v.is_null() { return v }
+        }
+    }
+    outputs.clone()
 }
 
 priv fn run_input_form(project_id: str, state: auto.store.BoxState, payload: std.json.Value)
@@ -467,9 +667,11 @@ priv fn run_fetch(project_id: str, state: auto.store.BoxState) -> std.json.Value
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         fail run_err("fetch_data url must be fixture:… or http(s)://")
     }
-    let payload = auto.fetch.Fetch.get_json(url) catch {
+    let raw = auto.fetch.Fetch.get_json(url) catch {
         auto.fetch.Error { message } => fail run_err(message),
     }
+    let path = cfg_str(state.config, "extract_path", "")
+    let payload = apply_extract_path(raw, path)?
     let filename = cfg_str(state.config, "output_filename", "data.json")
     let outputs = outputs_with(empty_object(), filename, payload.clone())
     auto.store.set_box_outputs(project_id, state.id, outputs.clone())?
@@ -694,6 +896,7 @@ priv fn execute_app(project_id: str, state: auto.store.BoxState, payload: std.js
 {
     match state.app_id.clone() {
         "asset_table" => run_asset_table(project_id, state)?,
+        "data_table" => run_asset_table(project_id, state)?,
         "input_form" => run_input_form(project_id, state, payload)?,
         "fetch_data" => {
             let _ = run_fetch(project_id, state)?
@@ -707,11 +910,69 @@ priv fn execute_app(project_id: str, state: auto.store.BoxState, payload: std.js
     }
 }
 
-/// Run one box (optional JSON payload for `input_form`), then propagate along outbound data edges (BFS).
-pub fn run_box(project_id: str, box_id: str, payload: std.json.Value = std.json.Value.Null) -> auto.model.BoxNode
+/// Parse optional `propagate` (default true) from a run body; return (propagate, form_payload).
+pub fn parse_run_payload(payload: std.json.Value) -> (bool, std.json.Value) {
+    if !payload.is_object() {
+        return (true, payload.clone())
+    }
+    let propagate = true
+    let form = std.json.object()
+    let doc = std.json.Doc.parse(std.json.Value.encode(payload)) ?? std.json.Doc.new()
+    let root = doc.root()
+    let it = root.fields()
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        let key = field.key_str()
+        let v = field.value.to_value()
+        if key == "propagate" {
+            propagate = v.as_bool() ?? true
+        } else {
+            form.push(key.clone(), v)
+        }
+    }
+    (propagate, form.finish())
+}
+
+priv fn error_status_for(app: str) -> str {
+    if app == "fetch_data" || app == "ai_prompt" || app == "ai_search" { "error" } else { "failed" }
+}
+
+priv fn mark_run_error(project_id: str, id: str, app: str, message: str)
+    needs { sql.Db, std.sys.Clock, http.SseHub }
+    fails { sql.Error, auto.model.Error }
+{
+    // fetch_data / ai_* network failures → status "error"; preserve outputs + last_good_value.
+    let status = error_status_for(app)
+    let bump = app == "fetch_data"
+    auto.store.set_box_execution(project_id, id, status, message.clone(), .Null, bump)?
+    let _ = auto.store.append_event(project_id, "box.failed", id, message)?
+}
+
+priv fn mark_run_error_quiet(project_id: str, id: str, app: str, message: str)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, auto.model.Error }
+{
+    let status = error_status_for(app)
+    let bump = app == "fetch_data"
+    auto.store.set_box_execution(project_id, id, status, message.clone(), .Null, bump)?
+    let _ = auto.store.append_event_quiet(project_id, "box.failed", id, message)?
+}
+
+priv fn emit_box_updated(project_id: str, box_id: str) needs { sql.Db, http.SseHub } fails { sql.Error } {
+    let .Some(node) = auto.store.get_box_node(project_id, box_id)? else { return }
+    let _ = http.SseHub.publish(auto.store.project_topic(project_id), http.SseFrame {
+        event: "box.updated",
+        id: box_id.clone(),
+        data: std.json.encode(node),
+    })
+}
+
+/// Run one box (optional JSON payload for `input_form` / `propagate`), then optionally propagate downstream (BFS).
+pub fn run_box(project_id: str, box_id: str, payload: std.json.Value = std.json.Value.Null) -> auto.model.RunResult
     needs { sql.Db, std.sys.Clock, http.SseHub, http.Client, auto.fetch.Fetch, std.sys.Env, std.sys.Fs }
     fails { sql.Error, RunError, auto.model.Error, std.os.Errno }
 {
+    let (propagate, form_payload) = parse_run_payload(payload)
     let queue: Vec<str> = [box_id.clone()]
     let i: u64 = 0
     while i < queue.len() {
@@ -723,37 +984,48 @@ pub fn run_box(project_id: str, box_id: str, payload: std.json.Value = std.json.
         let box_name = state.name.clone()
         let app = state.app_id.clone()
         let is_root = id == box_id
-        let body = if is_root { payload.clone() } else { std.json.Value.Null }
+        let body = if is_root { form_payload.clone() } else { std.json.Value.Null }
         let outcome = try {
             execute_app(project_id, state, body)?
             true
         } catch {
             RunError { message } => {
-                auto.store.set_box_execution(project_id, id, "failed", message.clone(), .Null, app == "fetch_data")?
-                let _ = auto.store.append_event(project_id, "box.failed", id, message)?
+                mark_run_error(project_id, id, app, message)?
+                emit_box_updated(project_id, id)?
                 false
             }
             other => fail other,
         }
         if outcome {
             let _ = auto.store.append_event(project_id, "box.ran", id, "Ran $box_name")?
-            // Timer tick propagation is optional: follow outbound edges when present.
-            let next = downstream(project_id, id)?
-            for dest in next {
-                if !queue.contains(dest) {
-                    queue.push(dest.clone())
+            emit_box_updated(project_id, id)?
+            if propagate {
+                let next = downstream(project_id, id)?
+                for dest in next {
+                    if !queue.contains(dest) {
+                        queue.push(dest.clone())
+                    }
                 }
             }
         }
     }
-    auto.store.get_box_node(project_id, box_id)? ?? fail auto.model.err("not_found", "box not found")
+    let run = auto.store.get_box_node(project_id, box_id)? ?? fail auto.model.err("not_found", "box not found")
+    let inspect = auto.store.build_inspect(project_id)?
+    let result = auto.model.RunResult { run, inspect }
+    let _ = http.SseHub.publish(auto.store.project_topic(project_id), http.SseFrame {
+        event: "run.finished",
+        id: box_id.clone(),
+        data: std.json.encode(result),
+    })
+    result
 }
 
-/// Run without SSE fan-out (unit tests).
+/// Run without SSE fan-out (unit tests). Returns the updated box node (legacy shape).
 pub fn run_box_quiet(project_id: str, box_id: str, payload: std.json.Value = std.json.Value.Null) -> auto.model.BoxNode
     needs { sql.Db, std.sys.Clock, http.Client, auto.fetch.Fetch, std.sys.Env, std.sys.Fs }
     fails { sql.Error, RunError, auto.model.Error, std.os.Errno }
 {
+    let (propagate, form_payload) = parse_run_payload(payload)
     let queue: Vec<str> = [box_id.clone()]
     let i: u64 = 0
     while i < queue.len() {
@@ -765,24 +1037,25 @@ pub fn run_box_quiet(project_id: str, box_id: str, payload: std.json.Value = std
         let name = state.name.clone()
         let app = state.app_id.clone()
         let is_root = id == box_id
-        let body = if is_root { payload.clone() } else { std.json.Value.Null }
+        let body = if is_root { form_payload.clone() } else { std.json.Value.Null }
         let outcome = try {
             execute_app(project_id, state, body)?
             true
         } catch {
             RunError { message } => {
-                auto.store.set_box_execution(project_id, id, "failed", message.clone(), .Null, app == "fetch_data")?
-                let _ = auto.store.append_event_quiet(project_id, "box.failed", id, message)?
+                mark_run_error_quiet(project_id, id, app, message)?
                 false
             }
             other => fail other,
         }
         if outcome {
             let _ = auto.store.append_event_quiet(project_id, "box.ran", id, "Ran $name")?
-            let next = downstream(project_id, id)?
-            for dest in next {
-                if !queue.contains(dest) {
-                    queue.push(dest.clone())
+            if propagate {
+                let next = downstream(project_id, id)?
+                for dest in next {
+                    if !queue.contains(dest) {
+                        queue.push(dest.clone())
+                    }
                 }
             }
         }
