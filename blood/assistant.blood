@@ -1,0 +1,84 @@
+/// Project assistant threads: OpenRouter turns streamed as SSE JSON events.
+namespace auto.assistant
+
+@derive(std.Json)
+pub struct TurnEvent {
+    pub id: str,
+    pub role: str = "assistant",
+}
+
+@derive(std.Json)
+pub struct DeltaEvent {
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct DoneEvent {
+    pub id: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct ErrorEvent {
+    pub message: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadDetail {
+    pub thread: auto.model.Thread,
+    pub messages: Vec<auto.model.ThreadMessage>,
+}
+
+priv fn system_prompt(inspect: auto.model.Inspect) -> str {
+    let names = ""
+    for b in inspect.boxes {
+        if !names.is_empty() { names.push(", ") }
+        names.push(b.name.clone())
+    }
+    "You are AUTO, a concise assistant for a personal dataflow project named ${inspect.project.name}. Boxes: $names. Answer briefly."
+}
+
+/// Format one SSE frame (`event` + `data`).
+pub fn sse_frame(event: str, data: str) -> str {
+    "event: $event\ndata: $data\n\n"
+}
+
+/// Run one assistant turn and return a complete SSE body (turn/delta/done or error).
+pub fn post_message_sse(project_id: str, tid: str, message: str, model: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    if auto.store.get_thread(project_id, tid)?.is_none() {
+        fail auto.model.err("not_found", "thread not found")
+    }
+    let user = auto.store.add_message(tid, "user", message)?
+    let inspect = auto.store.build_inspect(project_id)?
+    let turn_id = auto.store.new_id()?
+    let out = ""
+    out.push(sse_frame("turn", std.json.encode(TurnEvent { id: turn_id.clone() })))
+    let key = auto.openrouter.api_key() ?? ""
+    let reply = try {
+        auto.openrouter.chat(model, system_prompt(inspect), message, key)?
+    } catch {
+        auto.openrouter.Error { message: msg } => {
+            out.push(sse_frame("error", std.json.encode(ErrorEvent { message: msg.clone() })))
+            return out
+        }
+        _ => {
+            out.push(sse_frame("error", std.json.encode(ErrorEvent { message: "OpenRouter request failed" })))
+            return out
+        }
+    }
+    // Emit the reply as a single delta for Milestone 1 (stubs return full text).
+    out.push(sse_frame("delta", std.json.encode(DeltaEvent { text: reply.clone() })))
+    let saved = auto.store.add_message(tid, "assistant", reply)?
+    out.push(sse_frame("done", std.json.encode(DoneEvent { id: saved.id.clone(), content: reply.clone() })))
+    let _ = user
+    let _ = turn_id
+    out
+}
+
+pub fn thread_detail(project_id: str, tid: str) -> Option<ThreadDetail> needs { sql.Db } fails { sql.Error } {
+    let .Some(thread) = auto.store.get_thread(project_id, tid)? else { return .None }
+    .Some(ThreadDetail { thread, messages: auto.store.list_messages(tid)? })
+}

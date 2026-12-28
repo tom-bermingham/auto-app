@@ -1,0 +1,126 @@
+/// HTTP `/api/v2` tests via `http.TestServer`, plus OpenRouter stub coverage.
+namespace auto.api_tests
+
+priv fn memory_api() {
+    // marker so tests share a common provide shape in comments
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001
+}
+
+priv fn mill_m(inspect: auto.model.Inspect) -> f64 {
+    for p in inspect.publications {
+        if p.slot == "river.json" && p.content.is_array() {
+            for i in 0..p.content.len() {
+                let row = p.content.at(i) catch { _ => continue }
+                let name_v = row.get("name") catch { _ => continue }
+                let .Some(name) = name_v.as_str() else { continue }
+                if name == "Mill Bridge" {
+                    let m = row.get("m") catch { _ => return 0.0 }
+                    return m.as_f64() ?? 0.0
+                }
+            }
+        }
+    }
+    0.0
+}
+
+test "api river-levels inspect history and openrouter stub" {
+    let stub_body = auto.openrouter.stub_completion_json("Mill Bridge is at **0.92 m**.")
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        .Post,
+        .Exact { path: "/api/v1/chat/completions" },
+        200,
+        stub_body,
+    ))
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(move config),
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([1u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            name: "River levels",
+            example: "river-levels",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+
+        let inspect0 = server.get("/api/v2/projects/${project.id}/inspect")
+        assert inspect0.status == 200
+        let snap0 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(inspect0.body) ?? "")?
+        let .Some(gauge) = auto.store.find_box_by_name(project.id, "Gauge readings")? else { assert false; return }
+
+        let run1 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
+        assert run1.status == 200
+        let after1 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+        assert near(mill_m(after1), 0.92)
+
+        let run2 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
+        assert run2.status == 200
+        let after2 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+        assert near(mill_m(after2), 0.92)
+
+        let run3 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
+        assert run3.status == 200
+        let after3 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+        assert near(mill_m(after3), 0.96)
+
+        let hist = server.get("/api/v2/projects/${project.id}/history")
+        assert hist.status == 200
+        let events = std.json.decode<Vec<auto.model.HistoryEvent>>(std.text.from_utf8(hist.body) ?? "")?
+        assert events.len() >= 3
+        let fail_seq = 0
+        for ev in events {
+            if ev.kind == "box.failed" { fail_seq = ev.seq }
+        }
+        assert fail_seq > 0
+        let past = server.get("/api/v2/projects/${project.id}/inspect?at=main@$fail_seq")
+        assert past.status == 200
+        let past_snap = std.json.decode<auto.model.Inspect>(std.text.from_utf8(past.body) ?? "")?
+        assert near(mill_m(past_snap), 0.92)
+
+        // SSE backlog endpoint returns an open stream (TestServer captures headers).
+        let ev = server.get("/api/v2/projects/${project.id}/events?after=0")
+        assert ev.status == 200
+        let ct = ""
+        for h in ev.headers {
+            if h.0 == "Content-Type" || h.0 == "content-type" { ct = h.1.clone() }
+        }
+        assert ct.contains("text/event-stream")
+
+        let thread = server.post_json("/api/v2/projects/${project.id}/threads", auto.model.CreateThread { title: "Ask" })
+        assert thread.status == 201
+        let th = std.json.decode<auto.model.Thread>(std.text.from_utf8(thread.body) ?? "")?
+        let msg = server.post_json(
+            "/api/v2/projects/${project.id}/threads/${th.id}/messages",
+            auto.model.PostMessage { message: "How high is Mill Bridge?", model: "stub" },
+        )
+        assert msg.status == 200
+        let body = std.text.from_utf8(msg.body) ?? ""
+        assert body.contains("event: turn")
+        assert body.contains("event: delta")
+        assert body.contains("0.92")
+        assert body.contains("event: done")
+
+        let _ = snap0
+    }
+}
+
+test "events_after returns durable log" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        auto.store.migrate()?
+        let project = auto.store.create_project("E", "")?
+        let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Created")?
+        let _ = auto.store.append_event_quiet(project.id, "note", "", "Hello")?
+        let after0 = auto.store.events_after(project.id, 0)?
+        assert after0.len() == 2
+        let after1 = auto.store.events_after(project.id, 1)?
+        assert after1.len() == 1 && after1[0].message == "Hello"
+    }
+}

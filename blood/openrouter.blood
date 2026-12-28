@@ -1,0 +1,107 @@
+/// OpenRouter chat completions client.
+/// Production `main` provides `http.ClientFetch` (live HTTPS without `Tasks`);
+/// tests provide `http.Client.Stub`.
+namespace auto.openrouter
+
+const DEFAULT_URL: str = "https://openrouter.ai/api/v1/chat/completions"
+const DEFAULT_MODEL: str = "openrouter/auto"
+
+@derive(Show)
+pub struct Error {
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct ChatMessage {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct ChatRequest {
+    model: str,
+    messages: Vec<ChatMessage>,
+    stream: bool = false,
+}
+
+@derive(std.Json)
+priv struct ChatChoiceMessage {
+    role: str = "assistant",
+    content: str = "",
+}
+
+@derive(std.Json)
+priv struct ChatChoice {
+    message: ChatChoiceMessage = ChatChoiceMessage {},
+    finish_reason: str = "",
+}
+
+@derive(std.Json)
+priv struct ChatResponse {
+    choices: Vec<ChatChoice> = [],
+}
+
+/// Read `OPENROUTER_API_KEY` from the process environment or a local `.env` file.
+pub fn api_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OPENROUTER_API_KEY") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t.clone()) }
+    }
+    let text = std.sys.Fs.read_text(".env") catch { _ => return .None }
+    for line in text.lines() {
+        let row = line.trim()
+        if row.starts_with("OPENROUTER_API_KEY=") {
+            let val = row[19..row.len()].clone().trim()
+            if val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2 {
+                return .Some(val[1..val.len() - 1].clone())
+            }
+            if !val.is_empty() { return .Some(val.clone()) }
+        }
+    }
+    .None
+}
+
+/// Non-streaming chat completion. Tests provide `http.Client.Stub`.
+/// Authorization is optional: pass `bearer` (from `api_key()` at the call site) or leave empty.
+pub fn chat(model: str, system: str, user: str, bearer: str = "") -> str
+    needs { http.Client }
+    fails { Error, http.ClientError }
+{
+    let messages: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: system.clone() },
+        ChatMessage { role: "user", content: user.clone() },
+    ]
+    let body = ChatRequest {
+        model: if model.is_empty() { DEFAULT_MODEL.clone() } else { model.clone() },
+        messages,
+        stream: false,
+    }
+    let req0 = http.ClientRequest.post(DEFAULT_URL).with_json(body)
+    let req = if bearer.is_empty() {
+        req0
+    } else {
+        req0.with_bearer(bearer) catch { _ => http.ClientRequest.post(DEFAULT_URL) }
+    }
+    let res = http.Client.execute(req)?
+    if res.status < 200 || res.status >= 300 {
+        fail Error { message: "OpenRouter HTTP ${res.status}" }
+    }
+    let text = res.text() catch { _ => fail Error { message: "OpenRouter response was not UTF-8" } }
+    let parsed = std.json.decode<ChatResponse>(text) catch {
+        _ => fail Error { message: "OpenRouter response was not chat JSON" },
+    }
+    if parsed.choices.is_empty() {
+        fail Error { message: "OpenRouter returned no choices" }
+    }
+    parsed.choices[0].message.content.clone()
+}
+
+/// Build a stub reply body for tests.
+pub fn stub_completion_json(content: str) -> str {
+    std.json.encode(ChatResponse {
+        choices: [ChatChoice {
+            message: ChatChoiceMessage { role: "assistant", content: content.clone() },
+            finish_reason: "stop",
+        }],
+    })
+}

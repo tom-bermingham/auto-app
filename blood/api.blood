@@ -1,0 +1,330 @@
+/// HTTP `/api/v2` surface plus SPA static fallback.
+namespace auto.api
+
+const LIST_PROJECTS: u32 = 1
+const CREATE_PROJECT: u32 = 2
+const INSPECT: u32 = 3
+const CREATE_BOX: u32 = 4
+const PATCH_BOX: u32 = 5
+const DELETE_BOX: u32 = 6
+const CREATE_EDGE: u32 = 7
+const DELETE_EDGE: u32 = 8
+const RUN_BOX: u32 = 9
+const HISTORY: u32 = 10
+const EVENTS: u32 = 11
+const LIST_THREADS: u32 = 12
+const CREATE_THREAD: u32 = 13
+const GET_THREAD: u32 = 14
+const POST_MESSAGE: u32 = 15
+const HEALTH: u32 = 16
+const SPA: u32 = 17
+
+const HEARTBEAT_MS: u64 = 15_000
+const WEB_DIST: str = "web/dist"
+
+priv fn refuse(status: u16, code: str, message: str) -> http.Response {
+    http.Response.error_json(status, code, message)
+}
+
+priv fn db_err(e: sql.Error) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("auto: database error: $e")
+    http.Response.error_json(500, "store_error", "database error")
+}
+
+priv fn model_err(e: auto.model.Error) -> http.Response {
+    let status: u16 = if e.code == "not_found" { 404 } else if e.code == "invalid_name" { 400 } else { 400 }
+    http.Response.error_json(status, e.code.clone(), e.message.clone())
+}
+
+priv fn query_param(req: http.Request, key: str) -> Option<str> {
+    let q = std.bytes.to_str(req.query()) ?? ""
+    let form = http.Form.parse(q)
+    http.Form.get_cloned(form, key)
+}
+
+priv fn require_project(id: str) -> auto.model.Project needs { sql.Db } fails { sql.Error, auto.model.Error } {
+    auto.store.get_project(id)? ?? fail auto.model.err("not_found", "project not found")
+}
+
+priv fn list_projects() -> http.Response needs { sql.Db, std.sys.Stdio } {
+    try { http.Response.json(200, auto.store.list_projects()?) } catch { e => db_err(e) }
+}
+
+priv fn create_project(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
+{
+    let draft = try { req.json<auto.model.CreateProject>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    try {
+        let project = auto.store.create_project(draft.name, "")?
+        let seeded = auto.apps.seed_example(move project, draft.example)?
+        http.Response.json(201, seeded)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn inspect(req: http.Request, project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    try {
+        let _ = require_project(project_id)?
+        let at = query_param(req, "at")
+        http.Response.json(200, auto.store.inspect_at(project_id, at)?)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn create_box(req: http.Request, project_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
+{
+    let draft = try { req.json<auto.model.CreateBox>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    try {
+        let _ = require_project(project_id)?
+        let node = auto.store.create_box(project_id, draft.name, draft.app_id, draft.pos_x, draft.pos_y, draft.config)?
+        let _ = auto.store.append_event(project_id, "box.created", node.id, "Created ${node.name}")?
+        http.Response.json(201, node)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn patch_box(req: http.Request, project_id: str, box_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio }
+{
+    let draft = try { req.json<auto.model.PatchBox>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    try {
+        let _ = require_project(project_id)?
+        let .Some(node) = auto.store.patch_box(project_id, box_id, draft)? else {
+            return refuse(404, "not_found", "box not found")
+        }
+        let _ = auto.store.append_event(project_id, "box.patched", box_id, "Updated ${node.name}")?
+        http.Response.json(200, node)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn delete_box(project_id: str, box_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio }
+{
+    try {
+        let _ = require_project(project_id)?
+        if !auto.store.delete_box(project_id, box_id)? {
+            return refuse(404, "not_found", "box not found")
+        }
+        let _ = auto.store.append_event(project_id, "box.deleted", box_id, "Deleted box")?
+        http.Response.no_content()
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn create_edge(req: http.Request, project_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
+{
+    let draft = try { req.json<auto.model.CreateEdge>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    try {
+        let _ = require_project(project_id)?
+        let edge = auto.store.create_edge(project_id, draft.src_box_id, draft.dst_box_id, draft.alias, draft.filename)?
+        let _ = auto.store.append_event(project_id, "edge.created", "", "Connected ${edge.alias}")?
+        http.Response.json(201, edge)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn delete_edge(project_id: str, edge_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio }
+{
+    try {
+        let _ = require_project(project_id)?
+        if !auto.store.delete_edge(project_id, edge_id)? {
+            return refuse(404, "not_found", "edge not found")
+        }
+        let _ = auto.store.append_event(project_id, "edge.deleted", "", "Deleted edge")?
+        http.Response.no_content()
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn run_box(project_id: str, box_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio, std.sys.Random }
+{
+    try {
+        let _ = require_project(project_id)?
+        let node = auto.engine.run_box(project_id, box_id)?
+        http.Response.json(200, node)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.engine.RunError { message } => refuse(400, "run_failed", message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn history(project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    try {
+        let _ = require_project(project_id)?
+        http.Response.json(200, auto.store.list_history(project_id)?)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn list_threads(project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    try {
+        let _ = require_project(project_id)?
+        http.Response.json(200, auto.store.list_threads(project_id)?)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn create_thread(req: http.Request, project_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let draft = try { req.json<auto.model.CreateThread>()? } catch { http.Answered { .. } => auto.model.CreateThread { title: "" } }
+    try {
+        let _ = require_project(project_id)?
+        http.Response.json(201, auto.store.create_thread(project_id, draft.title)?)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn get_thread(project_id: str, tid: str) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    try {
+        let _ = require_project(project_id)?
+        let .Some(detail) = auto.assistant.thread_detail(project_id, tid)? else {
+            return refuse(404, "not_found", "thread not found")
+        }
+        http.Response.json(200, detail)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn post_message(req: http.Request, project_id: str, tid: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let draft = try { req.json<auto.model.PostMessage>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    try {
+        let _ = require_project(project_id)?
+        let body = auto.assistant.post_message_sse(project_id, tid, draft.message, draft.model)?
+        http.Response.text(200, body).with_content_type("text/event-stream")
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn spa_fallback(req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$WEB_DIST/index.html") ?? false) {
+        return http.Response.text(200, "AUTO Blood backend. Build web/dist for the studio UI.")
+    }
+    let raw = std.bytes.to_str(req.path()) ?? "/"
+    let rel = if raw == "/" || raw.is_empty() {
+        "index.html"
+    } else if raw.starts_with("/") {
+        raw[1..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let first = http.serve_file(std.path.OsPath.from_str(WEB_DIST), rel, req, http.FileOptions {})
+    if first.status == 404 {
+        http.serve_file(std.path.OsPath.from_str(WEB_DIST), "index.html", req, http.FileOptions {})
+    } else {
+        first
+    }
+}
+
+/// Live project event stream: replay durable events after `after`, then keep the SSE open.
+priv fn open_events(meta: http.RequestMeta, req: http.Request, project_id: str) -> http.Outcome
+    needs { sql.Db, http.SseHub, std.sys.Stdio }
+{
+    let project = try { require_project(project_id)? } catch {
+        auto.model.Error { code, message } => return .Reply(http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message)),
+        e => return .Reply(db_err(e)),
+    }
+    let after_text = query_param(req, "after") ?? "0"
+    let after = std.num.parse_i64(after_text) catch { _ => return .Reply(refuse(400, "invalid_after", "after must be an integer")) }
+    let backlog = try { auto.store.events_after(project.id, after)? } catch { e => return .Reply(db_err(e)) }
+    let topic = auto.store.project_topic(project.id)
+    if !http.SseHub.subscribe(meta.conn_id, topic) {
+        return .Reply(http.Response.status_json(503))
+    }
+    for ev in backlog {
+        let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+            event: "event",
+            id: "${ev.seq}",
+            data: std.json.encode(ev),
+        })
+    }
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } }
+}
+
+pub layer Api.Live: http.Exchange
+    needs { sql.Db, http.SseHub, http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/v2/health", HEALTH)?
+        b.add(.Get, "/api/v2/projects", LIST_PROJECTS)?
+        b.add(.Post, "/api/v2/projects", CREATE_PROJECT)?
+        b.add(.Get, "/api/v2/projects/{id}/inspect", INSPECT)?
+        b.add(.Post, "/api/v2/projects/{id}/boxes", CREATE_BOX)?
+        b.add(.Patch, "/api/v2/projects/{id}/boxes/{box_id}", PATCH_BOX)?
+        b.add(.Delete, "/api/v2/projects/{id}/boxes/{box_id}", DELETE_BOX)?
+        b.add(.Post, "/api/v2/projects/{id}/edges", CREATE_EDGE)?
+        b.add(.Delete, "/api/v2/projects/{id}/edges/{edge_id}", DELETE_EDGE)?
+        b.add(.Post, "/api/v2/projects/{id}/boxes/{box_id}/run", RUN_BOX)?
+        b.add(.Get, "/api/v2/projects/{id}/history", HISTORY)?
+        b.add_stream(.Get, "/api/v2/projects/{id}/events", EVENTS)?
+        b.add(.Get, "/api/v2/projects/{id}/threads", LIST_THREADS)?
+        b.add(.Post, "/api/v2/projects/{id}/threads", CREATE_THREAD)?
+        b.add(.Get, "/api/v2/projects/{id}/threads/{tid}", GET_THREAD)?
+        b.add(.Post, "/api/v2/projects/{id}/threads/{tid}/messages", POST_MESSAGE)?
+        b.add(.Get, "/", SPA)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        if meta.route_id == HEALTH {
+            return .Reply(http.Response.json(200, std.json.Value.parse("{\"ok\":true}") ?? .Null))
+        }
+        if meta.route_id == LIST_PROJECTS { return .Reply(list_projects()) }
+        if meta.route_id == CREATE_PROJECT { return .Reply(create_project(req)) }
+        let id = req.param(0) ?? ""
+        if meta.route_id == INSPECT { return .Reply(inspect(req, id)) }
+        if meta.route_id == CREATE_BOX { return .Reply(create_box(req, id)) }
+        if meta.route_id == CREATE_EDGE { return .Reply(create_edge(req, id)) }
+        if meta.route_id == HISTORY { return .Reply(history(id)) }
+        if meta.route_id == LIST_THREADS { return .Reply(list_threads(id)) }
+        if meta.route_id == CREATE_THREAD { return .Reply(create_thread(req, id)) }
+        if meta.route_id == EVENTS { return open_events(meta, req, id) }
+        let second = req.param(1) ?? ""
+        if meta.route_id == PATCH_BOX { return .Reply(patch_box(req, id, second)) }
+        if meta.route_id == DELETE_BOX { return .Reply(delete_box(id, second)) }
+        if meta.route_id == DELETE_EDGE { return .Reply(delete_edge(id, second)) }
+        if meta.route_id == RUN_BOX { return .Reply(run_box(id, second)) }
+        if meta.route_id == GET_THREAD { return .Reply(get_thread(id, second)) }
+        if meta.route_id == POST_MESSAGE { return .Reply(post_message(req, id, second)) }
+        if meta.route_id == SPA { return .Reply(spa_fallback(req)) }
+        .Reply(refuse(404, "not_found", "route not found"))
+    }
+}

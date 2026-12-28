@@ -1,0 +1,115 @@
+/// Engine + river-levels progression tests (in-memory SQLite, no HTTP).
+namespace auto.engine_tests
+
+priv fn mill_bridge_m(pub_val: std.json.Value) -> Option<f64> {
+    if !pub_val.is_array() { return .None }
+    for i in 0..pub_val.len() {
+        let row = pub_val.at(i) catch { _ => return .None }
+        let name_v = row.get("name") catch { _ => return .None }
+        let .Some(name) = name_v.as_str() else { return .None }
+        if name == "Mill Bridge" {
+            let m = row.get("m") catch { _ => return .None }
+            return m.as_f64()
+        }
+    }
+    .None
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001
+}
+
+test "river-levels three gauge runs preserve publication on failure" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        auto.store.migrate()?
+        let project = auto.store.create_project("River levels", "")?
+        let seeded = auto.apps.seed_example_quiet(move project, "river-levels")?
+        let .Some(gauge) = auto.store.find_box_by_name(seeded.id, "Gauge readings")? else {
+            assert false
+            return
+        }
+
+        let _ = auto.engine.run_box_quiet(seeded.id, gauge.id)?
+        let .Some(pub1) = auto.store.get_publication(seeded.id, "river.json")? else { assert false; return }
+        assert near(mill_bridge_m(pub1.content) ?? 0.0, 0.92)
+
+        let _ = auto.engine.run_box_quiet(seeded.id, gauge.id)?
+        let .Some(pub2) = auto.store.get_publication(seeded.id, "river.json")? else { assert false; return }
+        assert near(mill_bridge_m(pub2.content) ?? 0.0, 0.92)
+        let .Some(convert) = auto.store.find_box_by_name(seeded.id, "Convert")? else { assert false; return }
+        assert convert.execution.status == "failed"
+
+        let _ = auto.engine.run_box_quiet(seeded.id, gauge.id)?
+        let .Some(pub3) = auto.store.get_publication(seeded.id, "river.json")? else { assert false; return }
+        assert near(mill_bridge_m(pub3.content) ?? 0.0, 0.96)
+
+        let history = auto.store.list_history(seeded.id)?
+        assert history.len() >= 3
+        let fail_seq = 0
+        for ev in history {
+            if ev.kind == "box.failed" {
+                fail_seq = ev.seq
+            }
+        }
+        assert fail_seq > 0
+        let past = auto.store.inspect_at(seeded.id, .Some("main@$fail_seq"))?
+        assert past.cursor == "main@$fail_seq"
+        let past_pub = std.json.Value.Null
+        for p in past.publications {
+            if p.slot == "river.json" { past_pub = p.content.clone() }
+        }
+        assert near(mill_bridge_m(past_pub) ?? 0.0, 0.92)
+    }
+}
+
+test "box and edge CRUD" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        auto.store.migrate()?
+        let project = auto.store.create_project("Scratch", "")?
+        let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Created")?
+        let a = auto.store.create_box(project.id, "A", "asset_table", 1.0, 2.0, std.json.object().finish())?
+        let b = auto.store.create_box(project.id, "B", "transform_data", 3.0, 4.0, std.json.Value.parse("{\"expression\":\".\"}") ?? std.json.Value.Null)?
+        let edge = auto.store.create_edge(project.id, a.id, b.id, "in", "x.json")?
+        assert auto.store.list_edges(project.id)?.len() == 1
+        let .Some(patched) = auto.store.patch_box(project.id, a.id, auto.model.PatchBox {
+            name: .Some("A2"),
+            pos_x: .Some(9.0),
+            pos_y: .None,
+            config: .None,
+        })? else { assert false; return }
+        assert patched.name == "A2" && patched.pos_x == 9.0
+        assert auto.store.delete_edge(project.id, edge.id)?
+        assert auto.store.delete_box(project.id, b.id)?
+        assert auto.store.list_boxes(project.id)?.len() == 1
+    }
+}
+
+test "river convert transform" {
+    let names = std.json.Value.parse("{\"103\":\"North Weir\",\"207\":\"Mill Bridge\"}")?
+    let readings = std.json.Value.parse("[{\"station\":\"207\",\"cm\":92}]")?
+    let inputs = std.json.object()
+    let names_files = std.json.object()
+    names_files.push("stations.json", names)
+    let levels_files = std.json.object()
+    levels_files.push("readings.json", readings)
+    inputs.push("names", names_files.finish())
+    inputs.push("levels", levels_files.finish())
+    let out = auto.engine.transform(
+        ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]",
+        inputs.finish(),
+    )?
+    assert near(mill_bridge_m(out) ?? 0.0, 0.92)
+
+    let bad_readings = std.json.Value.parse("[{\"station\":\"207\",\"cm\":\"offline\"}]")?
+    let bad = std.json.object()
+    let nf = std.json.object()
+    nf.push("stations.json", std.json.Value.parse("{\"207\":\"Mill Bridge\"}")?)
+    let lf = std.json.object()
+    lf.push("readings.json", bad_readings)
+    bad.push("names", nf.finish())
+    bad.push("levels", lf.finish())
+    assert (try auto.engine.transform(
+        ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]",
+        bad.finish(),
+    )).is_err()
+}

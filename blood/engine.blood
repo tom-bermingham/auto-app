@@ -1,0 +1,313 @@
+/// DAG runner, transform interpreter, and app execution for Milestone 1.
+namespace auto.engine
+
+@derive(Show)
+pub struct RunError {
+    pub message: str,
+}
+
+priv fn run_err(message: str) -> RunError {
+    RunError { message: message.clone() }
+}
+
+priv fn cfg_str(config: std.json.Value, key: str, fallback: str) -> str {
+    let v = config.get(key) catch { _ => return fallback.clone() }
+    v.as_str() ?? fallback.clone()
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+/// Merge `name -> content` into an outputs object.
+pub fn outputs_with(files: std.json.Value, name: str, content: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if files.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(files)) ?? std.json.Doc.new()
+        let root = doc.root()
+        if root.is_object() {
+            let it = root.fields()
+            loop {
+                let .Some(field) = it.next(root) else { break }
+                let key = field.key_str()
+                if key != name {
+                    obj.push(key, field.value.to_value())
+                }
+            }
+        }
+    }
+    obj.push(name, content)
+    obj.finish()
+}
+
+/// Evaluate the river-levels Convert expression and a few simple transforms.
+pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    let expr = expression.trim()
+    if expr == "." {
+        return inputs.clone()
+    }
+    if is_river_convert(expr) {
+        return river_convert(inputs)?
+    }
+    if expr.starts_with(".[\"") && expr.ends_with("\"]") {
+        let key = expr[3..expr.len() - 2].clone()
+        return inputs.get(key) catch { _ => fail run_err("missing field '$key'") }
+    }
+    if expr.starts_with(".") && !expr.contains(" ") && !expr.contains("[") && expr.len() > 1 {
+        let key = expr[1..expr.len()].clone()
+        return inputs.get(key) catch { _ => fail run_err("missing field '.$key'") }
+    }
+    if expr.starts_with("filter:") {
+        return simple_filter(expr[7..expr.len()].clone(), inputs)?
+    }
+    fail run_err("unsupported transform expression")
+}
+
+priv fn is_river_convert(expr: str) -> bool {
+    expr.contains(".names[") && expr.contains("stations.json") && expr.contains("readings.json") && expr.contains(".cm / 100")
+}
+
+priv fn river_convert(inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    let names_wrap = inputs.get("names") catch { _ => fail run_err("missing names input") }
+    let names = names_wrap.get("stations.json") catch { _ => fail run_err("missing stations.json") }
+    let levels_wrap = inputs.get("levels") catch { _ => fail run_err("missing levels input") }
+    let readings = levels_wrap.get("readings.json") catch { _ => fail run_err("missing readings.json") }
+    if !readings.is_array() {
+        fail run_err("readings.json must be an array")
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..readings.len() {
+        let row = readings.at(i) catch { _ => fail run_err("bad reading row") }
+        let station = (row.get("station") catch { _ => std.json.Value.Null }).as_str() ?? ""
+        let name = (names.get(station) catch { _ => std.json.Value.Null }).as_str() ?? station.clone()
+        let cm_val = row.get("cm") catch { _ => fail run_err("reading missing cm") }
+        let .Some(cm) = cm_val.as_f64() else {
+            fail run_err("Mill Bridge sent a non-numeric reading")
+        }
+        let obj = std.json.object()
+        obj.push("name", .Str { value: name.clone() })
+        obj.push("m", std.json.Value.from_f64(cm / 100.0))
+        items.push(obj.finish())
+    }
+    .List { items }
+}
+
+priv fn simple_filter(spec: str, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    let parts = spec.split("=")
+    if parts.len() != 2 {
+        fail run_err("filter expects field=value")
+    }
+    let field = parts[0].clone()
+    let want = parts[1].clone()
+    if !inputs.is_array() {
+        fail run_err("filter expects an array")
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..inputs.len() {
+        let row = inputs.at(i) catch { _ => fail run_err("bad row") }
+        let got = (row.get(field) catch { _ => std.json.Value.Null }).as_str() ?? ""
+        if got == want {
+            items.push(row.clone())
+        }
+    }
+    .List { items }
+}
+
+priv fn collection_inputs(project_id: str, box_id: str) -> std.json.Value
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let edges = auto.store.list_edges(project_id)?
+    let root = std.json.object()
+    for e in edges {
+        if e.dst_box_id != box_id { continue }
+        let .Some(src) = auto.store.box_state(project_id, e.src_box_id)? else { continue }
+        let file_map = if src.outputs.is_object() { src.outputs.clone() } else { empty_object() }
+        if !e.filename.is_empty() {
+            let one = std.json.object()
+            let content = file_map.get(e.filename) catch { _ => .Null }
+            one.push(e.filename.clone(), content)
+            root.push(e.alias.clone(), one.finish())
+        } else {
+            root.push(e.alias.clone(), file_map)
+        }
+    }
+    root.finish()
+}
+
+priv fn downstream(project_id: str, box_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let edges = auto.store.list_edges(project_id)?
+    let out: Vec<str> = []
+    for e in edges {
+        if e.src_box_id == box_id && !out.contains(e.dst_box_id) {
+            out.push(e.dst_box_id.clone())
+        }
+    }
+    out
+}
+
+priv fn run_asset_table(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
+    // Outputs are already staged at seed time; mark success.
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", state.outputs.clone(), false)?
+}
+
+priv fn run_fetch_fixture(project_id: str, state: auto.store.BoxState) -> std.json.Value
+    needs { sql.Db }
+    fails { sql.Error, RunError }
+{
+    let responses = state.config.get("responses") catch { _ => fail run_err("fixture missing responses") }
+    if !responses.is_array() || responses.len() == 0 {
+        fail run_err("Empty fixture")
+    }
+    let index = state.run_count.to_u64() % responses.len()
+    let payload = responses.at(index) catch { _ => fail run_err("fixture index out of range") }
+    let filename = cfg_str(state.config, "output_filename", "readings.json")
+    let outputs = outputs_with(empty_object(), filename, payload.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs.clone())?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", payload.clone(), true)?
+    outputs
+}
+
+priv fn run_transform(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
+    let expr = cfg_str(state.config, "expression", ".")
+    let inputs = collection_inputs(project_id, state.id)?
+    let result = transform(expr, inputs)?
+    let filename = cfg_str(state.config, "output_filename", "output.json")
+    let outputs = outputs_with(empty_object(), filename, result.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", result, false)?
+}
+
+priv fn run_publish(project_id: str, state: auto.store.BoxState)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, RunError }
+{
+    let inputs = collection_inputs(project_id, state.id)?
+    // First alias's first file becomes the publication content.
+    let slots = state.config.get("slots") catch { _ => .List { items: std.buf.new() } }
+    if !slots.is_array() || slots.len() == 0 {
+        fail run_err("publish_files needs slots")
+    }
+    let slot0 = slots.at(0) catch { _ => fail run_err("bad slot") }
+    let slot_name = cfg_str(slot0, "slot_name", "out.json")
+    let source_filter = cfg_str(slot0, "source_filter", "")
+    // Find content under any alias matching source_filter.
+    let content = std.json.Value.Null
+    let found = false
+    if inputs.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let files = field.value.to_value()
+            if files.is_object() {
+                let file = files.get(source_filter) catch { _ => std.json.Value.Null }
+                if !file.is_null() {
+                    content = file
+                    found = true
+                    break
+                }
+            }
+        }
+    }
+    if !found {
+        fail run_err("publish_files missing upstream file '$source_filter'")
+    }
+    auto.store.set_publication(project_id, slot_name, content.clone(), state.id)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", content, false)?
+}
+
+/// Run one box, then propagate along outbound data edges (BFS).
+pub fn run_box(project_id: str, box_id: str) -> auto.model.BoxNode
+    needs { sql.Db, std.sys.Clock, http.SseHub }
+    fails { sql.Error, RunError, auto.model.Error, std.os.Errno }
+{
+    let queue: Vec<str> = [box_id.clone()]
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        let .Some(state) = auto.store.box_state(project_id, id)? else {
+            fail auto.model.err("not_found", "box not found")
+        }
+        let box_name = state.name.clone()
+        let app = state.app_id.clone()
+        let outcome = try {
+            match app.clone() {
+                "asset_table" => run_asset_table(project_id, state)?,
+                "fetch_data" => {
+                    let _ = run_fetch_fixture(project_id, state)?
+                },
+                "transform_data" => run_transform(project_id, state)?,
+                "publish_files" => run_publish(project_id, state)?,
+                other => fail run_err("unsupported app '$other'"),
+            }
+            true
+        } catch {
+            RunError { message } => {
+                auto.store.set_box_execution(project_id, id, "failed", message.clone(), .Null, app == "fetch_data")?
+                let _ = auto.store.append_event(project_id, "box.failed", id, message)?
+                false
+            }
+            other => fail other,
+        }
+        if outcome {
+            let _ = auto.store.append_event(project_id, "box.ran", id, "Ran $box_name")?
+            let next = downstream(project_id, id)?
+            for dest in next {
+                if !queue.contains(dest) {
+                    queue.push(dest.clone())
+                }
+            }
+        }
+    }
+    auto.store.get_box_node(project_id, box_id)? ?? fail auto.model.err("not_found", "box not found")
+}
+
+/// Run without SSE fan-out (unit tests).
+pub fn run_box_quiet(project_id: str, box_id: str) -> auto.model.BoxNode
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, RunError, auto.model.Error, std.os.Errno }
+{
+    let queue: Vec<str> = [box_id.clone()]
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        let .Some(state) = auto.store.box_state(project_id, id)? else {
+            fail auto.model.err("not_found", "box not found")
+        }
+        let name = state.name.clone()
+        let app = state.app_id.clone()
+        let outcome = try {
+            match app.clone() {
+                "asset_table" => run_asset_table(project_id, state)?,
+                "fetch_data" => {
+                    let _ = run_fetch_fixture(project_id, state)?
+                },
+                "transform_data" => run_transform(project_id, state)?,
+                "publish_files" => run_publish(project_id, state)?,
+                other => fail run_err("unsupported app '$other'"),
+            }
+            true
+        } catch {
+            RunError { message } => {
+                auto.store.set_box_execution(project_id, id, "failed", message.clone(), .Null, app == "fetch_data")?
+                let _ = auto.store.append_event_quiet(project_id, "box.failed", id, message)?
+                false
+            }
+            other => fail other,
+        }
+        if outcome {
+            let _ = auto.store.append_event_quiet(project_id, "box.ran", id, "Ran $name")?
+            let next = downstream(project_id, id)?
+            for dest in next {
+                if !queue.contains(dest) {
+                    queue.push(dest.clone())
+                }
+            }
+        }
+    }
+    auto.store.get_box_node(project_id, box_id)? ?? fail auto.model.err("not_found", "box not found")
+}

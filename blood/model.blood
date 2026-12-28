@@ -1,0 +1,143 @@
+/// Shared JSON shapes for `/api/v2` responses and the event-sourced store.
+namespace auto.model
+
+@derive(std.Json, Eq, Show)
+pub struct Project {
+    pub id: str,
+    pub name: str,
+    pub slug: str,
+    pub brief: str = "",
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectSummary {
+    pub id: str,
+    pub name: str,
+    pub slug: str,
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json)
+pub struct CreateProject {
+    pub name: str,
+    pub example: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoxExec {
+    pub status: str = "",
+    pub error: str = "",
+    pub summary: std.json.Value = .Null,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoxNode {
+    pub id: str,
+    pub name: str,
+    pub app_id: str,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub config: std.json.Value,
+    pub execution: BoxExec = BoxExec {},
+    pub outputs: std.json.Value = .Null,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Edge {
+    pub id: str,
+    pub src_box_id: str,
+    pub dst_box_id: str,
+    pub alias: str,
+    pub filename: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Publication {
+    pub slot: str,
+    pub content: std.json.Value,
+    pub box_id: str,
+    pub updated_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryEvent {
+    pub seq: i64,
+    pub cursor: str,
+    pub kind: str,
+    pub box_id: str = "",
+    pub message: str,
+    pub recorded_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Inspect {
+    pub project: Project,
+    pub boxes: Vec<BoxNode>,
+    pub edges: Vec<Edge>,
+    pub publications: Vec<Publication>,
+    pub cursor: str,
+}
+
+@derive(std.Json)
+pub struct CreateBox {
+    pub name: str,
+    pub app_id: str,
+    pub pos_x: f64 = 0.0,
+    pub pos_y: f64 = 0.0,
+    pub config: std.json.Value = .Null,
+}
+
+@derive(std.Json)
+pub struct PatchBox {
+    pub name: Option<str> = .None,
+    pub pos_x: Option<f64> = .None,
+    pub pos_y: Option<f64> = .None,
+    pub config: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct CreateEdge {
+    pub src_box_id: str,
+    pub dst_box_id: str,
+    pub alias: str,
+    pub filename: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Thread {
+    pub id: str,
+    pub project_id: str,
+    pub title: str = "",
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadMessage {
+    pub id: str,
+    pub thread_id: str,
+    pub role: str,
+    pub content: str,
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json)
+pub struct CreateThread {
+    pub title: str = "",
+}
+
+@derive(std.Json)
+pub struct PostMessage {
+    pub message: str,
+    pub model: str = "openrouter/auto",
+}
+
+@derive(Show)
+pub struct Error {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn err(code: str, message: str) -> Error {
+    Error { code: code.clone(), message: message.clone() }
+}

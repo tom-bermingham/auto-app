@@ -1,0 +1,18 @@
+/// Project event helpers (SSE topic + durable backlog).
+namespace auto.events
+
+pub fn topic(project_id: str) -> str {
+    auto.store.project_topic(project_id)
+}
+
+pub fn backlog(project_id: str, after: i64) -> Vec<auto.model.HistoryEvent> needs { sql.Db } fails { sql.Error } {
+    auto.store.events_after(project_id, after)?
+}
+
+pub fn publish(project_id: str, event: auto.model.HistoryEvent) -> u64 needs { http.SseHub } {
+    http.SseHub.publish(topic(project_id), http.SseFrame {
+        event: "event",
+        id: "${event.seq}",
+        data: std.json.encode(event),
+    })
+}
