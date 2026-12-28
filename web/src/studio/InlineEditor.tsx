@@ -6,11 +6,14 @@ import {
   exactView,
   formConfigWithValues,
   formFieldValues,
+  historySnapshotDiff,
+  historySnapshotFields,
   humanizeBoxTitle,
   humanizeFieldLabel,
   purposeOf,
   publicationLines,
   shortTime,
+  statusErrorPill,
   transformSummary,
   variationDelta,
 } from "./display";
@@ -254,39 +257,54 @@ function HistoryList({
   loading: boolean;
   err: string;
 }) {
+  const [openKey, setOpenKey] = useState<string | null>(null);
   if (loading) return <p className="sheet-summary">Loading history…</p>;
   if (err) return <div className="err">{err}</div>;
   if (!entries.length) return <p className="sheet-summary">No earlier snapshots yet.</p>;
   return (
     <ul className="box-history-list">
-      {entries.map((e) => {
-        const preview =
-          e.value == null
-            ? "—"
-            : typeof e.value === "string"
-              ? e.value.slice(0, 80)
-              : Array.isArray(e.value)
-                ? `${e.value.length} item${e.value.length === 1 ? "" : "s"}`
-                : typeof e.value === "object"
-                  ? `${Object.keys(e.value as object).length} fields`
-                  : String(e.value);
+      {entries.map((e, index) => {
+        const older = entries[index + 1]?.value;
+        const diff = e.error?.trim()
+          ? e.error.trim()
+          : historySnapshotDiff(e.value, older);
+        const fields = historySnapshotFields(e.value);
         const status =
           e.status === "succeeded" || e.status === "ok"
             ? "ok"
             : e.status === "error" || e.status === "failed"
               ? "fail"
               : "idle";
+        const key = `${e.seq}-${e.timestamp}`;
+        const expanded = openKey === key;
         return (
-          <li key={`${e.seq}-${e.timestamp}`} className={`box-history-item status-${status}`}>
-            <div className="box-history-meta">
-              <span className="box-history-time">
-                {e.timestamp ? shortTime(e.timestamp) : `seq ${e.seq}`}
-              </span>
-              <span className="box-history-status">
-                {status === "fail" ? "Couldn't update" : status === "ok" ? "Updated" : e.status}
-              </span>
-            </div>
-            <div className="box-history-preview">{e.error?.trim() || preview}</div>
+          <li key={key} className={`box-history-item status-${status}${expanded ? " is-open" : ""}`}>
+            <button
+              type="button"
+              className="box-history-row"
+              aria-expanded={expanded}
+              onClick={() => setOpenKey((cur) => (cur === key ? null : key))}
+            >
+              <div className="box-history-meta">
+                <span className="box-history-time">
+                  {e.timestamp ? shortTime(e.timestamp) : `seq ${e.seq}`}
+                </span>
+                <span className="box-history-status">
+                  {status === "fail" ? "Couldn't update" : status === "ok" ? "Updated" : e.status}
+                </span>
+              </div>
+              <div className="box-history-preview">{diff}</div>
+            </button>
+            {expanded && fields.length > 0 && (
+              <dl className="box-history-detail">
+                {fields.map((f) => (
+                  <div key={f.label} className="box-history-detail-row">
+                    <dt>{f.label}</dt>
+                    <dd>{f.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
           </li>
         );
       })}
@@ -514,27 +532,34 @@ export function InlineEditor({
           {summary && box.app_id !== "transform_data" && (
             <p className="sheet-summary">{summary}</p>
           )}
-          {box.stale && (
-            <button
-              type="button"
-              className="status-pill is-stale"
-              disabled={readOnly || busy}
-              onClick={() => {
-                setBusy(true);
-                void onRun({ propagate: true }).finally(() => setBusy(false));
-              }}
-            >
-              Out of date · Refresh
-            </button>
-          )}
-          {box.execution?.status === "error" && (
-            <div className="status-error-block">
-              <div className="status-pill is-error">Couldn&apos;t update</div>
-              {box.execution.error && (
-                <p className="status-error-detail">{box.execution.error}</p>
-              )}
-            </div>
-          )}
+          {(() => {
+            const errPill = statusErrorPill(box);
+            return (
+              <>
+                {errPill && (
+                  <div className="status-error-block">
+                    <div className="status-pill is-error">{errPill.pill}</div>
+                    {errPill.detail && (
+                      <p className="status-error-detail">{errPill.detail}</p>
+                    )}
+                  </div>
+                )}
+                {box.stale && (
+                  <button
+                    type="button"
+                    className="status-pill is-stale"
+                    disabled={readOnly || busy}
+                    onClick={() => {
+                      setBusy(true);
+                      void onRun({ propagate: true }).finally(() => setBusy(false));
+                    }}
+                  >
+                    Out of date · Refresh
+                  </button>
+                )}
+              </>
+            );
+          })()}
         </div>
 
         {isForm && (

@@ -78,7 +78,7 @@ export function focusBox(
   vh: number,
   targetZoom = 1.2,
 ): Camera {
-  const w = box.w ?? 248;
+  const w = box.w ?? 280;
   const h = box.h ?? 148;
   const zoom = clampZoom(targetZoom);
   const cx = box.pos_x + w / 2;

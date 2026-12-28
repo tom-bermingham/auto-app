@@ -9,6 +9,8 @@ import {
   exactView,
   execTone,
   formFieldValues,
+  historySnapshotDiff,
+  historySnapshotFields,
   humanizeBoxTitle,
   humanizeEventMessage,
   humanizeFieldLabel,
@@ -19,6 +21,7 @@ import {
   publicationLines,
   purposeOf,
   roleDetail,
+  statusErrorPill,
   variationDelta,
 } from "./display";
 import type { BoxNode, Edge, Publication } from "../api/types";
@@ -345,6 +348,102 @@ describe("display helpers", () => {
     expect(delta).toMatch(/Comfort windows/);
   });
 
+  it("compares form duplicates field-by-field instead of summing numbers", () => {
+    const fields = [
+      { name: "location", type: "text" },
+      { name: "min_temp_c", type: "number" },
+      { name: "max_wind_kmh", type: "number" },
+      { name: "max_rain_mm", type: "number" },
+    ];
+    const original = box({
+      id: "t1",
+      name: "thresholds",
+      app_id: "input_form",
+      config: { fields },
+      value: {
+        location: "Big Sur Coast",
+        min_temp_c: 17,
+        max_wind_kmh: 22,
+        max_rain_mm: 0.2,
+      },
+    });
+    const copy = box({
+      id: "t2",
+      name: "thresholds copy",
+      app_id: "input_form",
+      config: { fields },
+      value: {
+        location: "Big Sur Coast",
+        min_temp_c: 18,
+        max_wind_kmh: 22,
+        max_rain_mm: 0.2,
+      },
+    });
+    const delta = variationDelta(copy, [original, copy], []);
+    expect(delta).toBe("Min temp 17 → 18");
+    expect(delta).not.toMatch(/more than|fewer than|\d+\.\d+\s·/);
+
+    const same = box({
+      ...copy,
+      value: { ...original.value as object },
+    });
+    expect(variationDelta(same, [original, same], [])).toBe("Same as Thresholds");
+
+    const wind = box({
+      ...copy,
+      value: {
+        location: "Big Sur Coast",
+        min_temp_c: 14,
+        max_wind_kmh: 18,
+        max_rain_mm: 0.2,
+      },
+    });
+    const multi = variationDelta(wind, [original, wind], []);
+    expect(multi).toMatch(/Max wind 22 → 18/);
+    expect(multi).toMatch(/Min temp 17 → 14/);
+  });
+
+  it("diffs history snapshots in plain English and expands to fields", () => {
+    const older = {
+      location: "Big Sur Coast",
+      min_temp_c: 14,
+      max_wind_kmh: 22,
+      max_rain_mm: 0.2,
+    };
+    const newer = { ...older, min_temp_c: 17 };
+    expect(historySnapshotDiff(newer, older)).toBe("Min temp 14 → 17");
+    expect(historySnapshotDiff([1, 2, 3, 4, 5, 6], [1, 2])).toBe("2 → 6 items");
+    expect(historySnapshotDiff("Fresh brief", "Old brief")).toBe("Brief updated");
+    const fields = historySnapshotFields(newer);
+    expect(fields.some((f) => f.label.startsWith("Min temp"))).toBe(true);
+    expect(fields.find((f) => f.label.startsWith("Min temp"))?.value).toBe("17");
+  });
+
+  it("renders a calm AI-not-connected status pill", () => {
+    const missing = box({
+      execution: {
+        status: "error",
+        error: "OpenRouter API key not configured. Add OPENROUTER_API_KEY to your .env file and restart AUTO.",
+        summary: {
+          code: "ai_not_configured",
+          message: "OpenRouter API key not configured. Add OPENROUTER_API_KEY to your .env file and restart AUTO.",
+        },
+      },
+      last_good_value: "Late morning is calm on the coast.",
+      value: "Late morning is calm on the coast.",
+    });
+    expect(statusErrorPill(missing)?.pill).toBe(
+      "AI not connected · add OpenRouter key",
+    );
+    expect(primaryContent(missing, [])).toBe("Late morning is calm on the coast.");
+
+    const other = box({
+      execution: { status: "error", error: "network timeout", summary: null },
+    });
+    expect(statusErrorPill(other)?.pill).toBe("Couldn't update");
+    expect(statusErrorPill(other)?.detail).toMatch(/network timeout/);
+  });
+
   it("renders AI briefs as editorial prose, never raw JSON strings on the card", () => {
     const brief = box({
       name: "forecast_brief",
@@ -402,6 +501,8 @@ describe("display helpers", () => {
     expect(humanizeBoxTitle("HourlyFeed")).toBe("HourlyFeed");
     expect(humanizeBoxTitle("comfort_windows copy")).toBe("Comfort windows copy");
     expect(humanizeBoxTitle("Comfort windows (copy)")).toBe("Comfort windows copy");
+    expect(humanizeBoxTitle("thresholds copy copy")).toBe("Thresholds copy 2");
+    expect(humanizeBoxTitle("Thresholds copy 2")).toBe("Thresholds copy 2");
   });
 
   it("humanizes input_form field labels with clean units", () => {
