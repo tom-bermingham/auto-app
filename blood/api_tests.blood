@@ -30,82 +30,85 @@ test "api river-levels inspect history and openrouter stub" {
         200,
         stub_body,
     ))
-    provide {
-        std.sys.Host,
-        sql.sqlite.Memory,
-        http.Client.Stub(move config),
-        auto.fetch.Fetch.Live,
-        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([1u8; 16]), http.SseHubConfig {}),
-        auto.api.Api.Live,
-    } {
-        auto.store.migrate()?
-        let server = http.TestServer.new()?
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new().set("OPENROUTER_API_KEY", "test-key")?
+        provide {
+            std.sys.Env.Overlay(move patch),
+            sql.sqlite.Memory,
+            http.Client.Stub(move config),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([1u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
 
-        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
-            name: "River levels",
-            example: "river-levels",
-        })
-        assert created.status == 201
-        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                name: "River levels",
+                example: "river-levels",
+            })
+            assert created.status == 201
+            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
 
-        let inspect0 = server.get("/api/v2/projects/${project.id}/inspect")
-        assert inspect0.status == 200
-        let snap0 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(inspect0.body) ?? "")?
-        let .Some(gauge) = auto.store.find_box_by_name(project.id, "Gauge readings")? else { assert false; return }
+            let inspect0 = server.get("/api/v2/projects/${project.id}/inspect")
+            assert inspect0.status == 200
+            let snap0 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(inspect0.body) ?? "")?
+            let .Some(gauge) = auto.store.find_box_by_name(project.id, "Gauge readings")? else { assert false; return }
 
-        let run1 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
-        assert run1.status == 200
-        let after1 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
-        assert near(mill_m(after1), 0.92)
+            let run1 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
+            assert run1.status == 200
+            let after1 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+            assert near(mill_m(after1), 0.92)
 
-        let run2 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
-        assert run2.status == 200
-        let after2 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
-        assert near(mill_m(after2), 0.92)
+            let run2 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
+            assert run2.status == 200
+            let after2 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+            assert near(mill_m(after2), 0.92)
 
-        let run3 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
-        assert run3.status == 200
-        let after3 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
-        assert near(mill_m(after3), 0.96)
+            let run3 = server.post_json("/api/v2/projects/${project.id}/boxes/${gauge.id}/run", std.json.object().finish())
+            assert run3.status == 200
+            let after3 = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+            assert near(mill_m(after3), 0.96)
 
-        let hist = server.get("/api/v2/projects/${project.id}/history")
-        assert hist.status == 200
-        let events = std.json.decode<Vec<auto.model.HistoryEvent>>(std.text.from_utf8(hist.body) ?? "")?
-        assert events.len() >= 3
-        let fail_seq = 0
-        for ev in events {
-            if ev.kind == "box.failed" { fail_seq = ev.seq }
+            let hist = server.get("/api/v2/projects/${project.id}/history")
+            assert hist.status == 200
+            let events = std.json.decode<Vec<auto.model.HistoryEvent>>(std.text.from_utf8(hist.body) ?? "")?
+            assert events.len() >= 3
+            let fail_seq = 0
+            for ev in events {
+                if ev.kind == "box.failed" { fail_seq = ev.seq }
+            }
+            assert fail_seq > 0
+            let past = server.get("/api/v2/projects/${project.id}/inspect?at=main@$fail_seq")
+            assert past.status == 200
+            let past_snap = std.json.decode<auto.model.Inspect>(std.text.from_utf8(past.body) ?? "")?
+            assert near(mill_m(past_snap), 0.92)
+
+            // SSE backlog endpoint returns an open stream (TestServer captures headers).
+            let ev = server.get("/api/v2/projects/${project.id}/events?after=0")
+            assert ev.status == 200
+            let ct = ""
+            for h in ev.headers {
+                if h.0 == "Content-Type" || h.0 == "content-type" { ct = h.1.clone() }
+            }
+            assert ct.contains("text/event-stream")
+
+            let thread = server.post_json("/api/v2/projects/${project.id}/threads", auto.model.CreateThread { title: "Ask" })
+            assert thread.status == 201
+            let th = std.json.decode<auto.model.Thread>(std.text.from_utf8(thread.body) ?? "")?
+            let msg = server.post_json(
+                "/api/v2/projects/${project.id}/threads/${th.id}/messages",
+                auto.model.PostMessage { message: "How high is Mill Bridge?", model: "stub" },
+            )
+            assert msg.status == 200
+            let body = std.text.from_utf8(msg.body) ?? ""
+            assert body.contains("event: turn")
+            assert body.contains("event: delta")
+            assert body.contains("0.92")
+            assert body.contains("event: done")
+
+            let _ = snap0
         }
-        assert fail_seq > 0
-        let past = server.get("/api/v2/projects/${project.id}/inspect?at=main@$fail_seq")
-        assert past.status == 200
-        let past_snap = std.json.decode<auto.model.Inspect>(std.text.from_utf8(past.body) ?? "")?
-        assert near(mill_m(past_snap), 0.92)
-
-        // SSE backlog endpoint returns an open stream (TestServer captures headers).
-        let ev = server.get("/api/v2/projects/${project.id}/events?after=0")
-        assert ev.status == 200
-        let ct = ""
-        for h in ev.headers {
-            if h.0 == "Content-Type" || h.0 == "content-type" { ct = h.1.clone() }
-        }
-        assert ct.contains("text/event-stream")
-
-        let thread = server.post_json("/api/v2/projects/${project.id}/threads", auto.model.CreateThread { title: "Ask" })
-        assert thread.status == 201
-        let th = std.json.decode<auto.model.Thread>(std.text.from_utf8(thread.body) ?? "")?
-        let msg = server.post_json(
-            "/api/v2/projects/${project.id}/threads/${th.id}/messages",
-            auto.model.PostMessage { message: "How high is Mill Bridge?", model: "stub" },
-        )
-        assert msg.status == 200
-        let body = std.text.from_utf8(msg.body) ?? ""
-        assert body.contains("event: turn")
-        assert body.contains("event: delta")
-        assert body.contains("0.92")
-        assert body.contains("event: done")
-
-        let _ = snap0
     }
 }
 
@@ -118,77 +121,80 @@ test "api northeast proposal apply and input_form run" {
         200,
         stub_body,
     ))
-    provide {
-        std.sys.Host,
-        sql.sqlite.Memory,
-        http.Client.Stub(move config),
-        auto.fetch.Fetch.Live,
-        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([2u8; 16]), http.SseHubConfig {}),
-        auto.api.Api.Live,
-    } {
-        auto.store.migrate()?
-        let server = http.TestServer.new()?
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new().set("OPENROUTER_API_KEY", "test-key")?
+        provide {
+            std.sys.Env.Overlay(move patch),
+            sql.sqlite.Memory,
+            http.Client.Stub(move config),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([2u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
 
-        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
-            name: "Northeast leases",
-            example: "northeast",
-        })
-        assert created.status == 201
-        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
-        assert project.slug == "northeast-leases" || project.slug.starts_with("northeast")
+            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                name: "Northeast leases",
+                example: "northeast",
+            })
+            assert created.status == 201
+            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+            assert project.slug == "northeast-leases" || project.slug.starts_with("northeast")
 
-        let .Some(ny) = auto.store.find_box_by_name(project.id, "New York leases")? else { assert false; return }
-        let run = server.post_json("/api/v2/projects/${project.id}/boxes/${ny.id}/run", std.json.object().finish())
-        assert run.status == 200
-        let inspect = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
-        let offers_len = 0
-        for p in inspect.publications {
-            if p.slot == "offers.json" && p.content.is_array() {
-                offers_len = p.content.len()
+            let .Some(ny) = auto.store.find_box_by_name(project.id, "New York leases")? else { assert false; return }
+            let run = server.post_json("/api/v2/projects/${project.id}/boxes/${ny.id}/run", std.json.object().finish())
+            assert run.status == 200
+            let inspect = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+            let offers_len = 0
+            for p in inspect.publications {
+                if p.slot == "offers.json" && p.content.is_array() {
+                    offers_len = p.content.len()
+                }
             }
+            assert offers_len == 3
+
+            // Assistant emits typed proposal
+            let thread = server.post_json("/api/v2/projects/${project.id}/threads", auto.model.CreateThread { title: "Change" })
+            assert thread.status == 201
+            let th = std.json.decode<auto.model.Thread>(std.text.from_utf8(thread.body) ?? "")?
+            let msg = server.post_json(
+                "/api/v2/projects/${project.id}/threads/${th.id}/messages",
+                auto.model.PostMessage { message: "Add an intake form", model: "stub" },
+            )
+            assert msg.status == 200
+            let body = std.text.from_utf8(msg.body) ?? ""
+            assert body.contains("event: proposal")
+            assert body.contains("event: done")
+            assert body.contains("Intake")
+
+            // Pull proposal id from store (latest ready)
+            let boxes_before = auto.store.list_boxes(project.id)?.len()
+            // Parse proposal id from SSE is awkward; create+apply via known path:
+            // re-extract from assistant by listing — use store create for apply endpoint coverage.
+            let payload = std.json.Value.parse("{\"kind\":\"add_box\",\"name\":\"Review\",\"app_id\":\"input_form\",\"pos_x\":0.0,\"pos_y\":0.0,\"config\":{\"title\":\"Review\"}}")?
+            let prop = auto.store.create_proposal(project.id, "add_box", payload)?
+            let applied = server.post_json("/api/v2/projects/${project.id}/proposals/${prop.id}/apply", std.json.object().finish())
+            assert applied.status == 200
+            let applied_body = std.json.decode<auto.model.Proposal>(std.text.from_utf8(applied.body) ?? "")?
+            assert applied_body.status == "applied"
+            assert auto.store.list_boxes(project.id)?.len() == boxes_before + 1
+            let .Some(review) = auto.store.find_box_by_name(project.id, "Review")? else { assert false; return }
+
+            // input_form run with JSON payload
+            let form_run = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/${review.id}/run",
+                std.json.Value.parse("{\"approved\":true,\"note\":\"ok\"}")?,
+            )
+            assert form_run.status == 200
+            let .Some(review_node) = auto.store.get_box_node(project.id, review.id)? else { assert false; return }
+            assert review_node.execution.status == "succeeded"
+            let input = review_node.outputs.get("input.json")?
+            assert (input.get("approved") catch { _ => .Null }).as_bool() ?? false
+
+            let getp = server.get("/api/v2/projects/${project.id}/proposals/${prop.id}")
+            assert getp.status == 200
         }
-        assert offers_len == 3
-
-        // Assistant emits typed proposal
-        let thread = server.post_json("/api/v2/projects/${project.id}/threads", auto.model.CreateThread { title: "Change" })
-        assert thread.status == 201
-        let th = std.json.decode<auto.model.Thread>(std.text.from_utf8(thread.body) ?? "")?
-        let msg = server.post_json(
-            "/api/v2/projects/${project.id}/threads/${th.id}/messages",
-            auto.model.PostMessage { message: "Add an intake form", model: "stub" },
-        )
-        assert msg.status == 200
-        let body = std.text.from_utf8(msg.body) ?? ""
-        assert body.contains("event: proposal")
-        assert body.contains("event: done")
-        assert body.contains("Intake")
-
-        // Pull proposal id from store (latest ready)
-        let boxes_before = auto.store.list_boxes(project.id)?.len()
-        // Parse proposal id from SSE is awkward; create+apply via known path:
-        // re-extract from assistant by listing — use store create for apply endpoint coverage.
-        let payload = std.json.Value.parse("{\"kind\":\"add_box\",\"name\":\"Review\",\"app_id\":\"input_form\",\"pos_x\":0.0,\"pos_y\":0.0,\"config\":{\"title\":\"Review\"}}")?
-        let prop = auto.store.create_proposal(project.id, "add_box", payload)?
-        let applied = server.post_json("/api/v2/projects/${project.id}/proposals/${prop.id}/apply", std.json.object().finish())
-        assert applied.status == 200
-        let applied_body = std.json.decode<auto.model.Proposal>(std.text.from_utf8(applied.body) ?? "")?
-        assert applied_body.status == "applied"
-        assert auto.store.list_boxes(project.id)?.len() == boxes_before + 1
-        let .Some(review) = auto.store.find_box_by_name(project.id, "Review")? else { assert false; return }
-
-        // input_form run with JSON payload
-        let form_run = server.post_json(
-            "/api/v2/projects/${project.id}/boxes/${review.id}/run",
-            std.json.Value.parse("{\"approved\":true,\"note\":\"ok\"}")?,
-        )
-        assert form_run.status == 200
-        let .Some(review_node) = auto.store.get_box_node(project.id, review.id)? else { assert false; return }
-        assert review_node.execution.status == "succeeded"
-        let input = review_node.outputs.get("input.json")?
-        assert (input.get("approved") catch { _ => .Null }).as_bool() ?? false
-
-        let getp = server.get("/api/v2/projects/${project.id}/proposals/${prop.id}")
-        assert getp.status == 200
     }
 }
 
@@ -202,71 +208,74 @@ test "api examples catalog and living example run" {
         .with_route(http.StubRoute.text(.Get, .Prefix { prefix: "/api/v1/search" }, 200, hn_body))
         .with_route(http.StubRoute.text(.Get, .Prefix { prefix: "/v1/latest" }, 200, fx_body))
         .with_route(http.StubRoute.text(.Get, .Prefix { prefix: "/v1/forecast" }, 200, meteo_body))
-    provide {
-        std.sys.Host,
-        sql.sqlite.Memory,
-        http.Client.Stub(move config),
-        auto.fetch.Fetch.Live,
-        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}),
-        auto.api.Api.Live,
-    } {
-        auto.store.migrate()?
-        let server = http.TestServer.new()?
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new().set("OPENROUTER_API_KEY", "test-key")?
+        provide {
+            std.sys.Env.Overlay(move patch),
+            sql.sqlite.Memory,
+            http.Client.Stub(move config),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
 
-        let examples = server.get("/api/v2/examples")
-        assert examples.status == 200
-        let catalog = std.json.decode<auto.model.ExamplesResponse>(std.text.from_utf8(examples.body) ?? "")?
-        assert catalog.examples.len() == 3
-        assert catalog.examples[0].id == "coast-weather"
-        assert catalog.examples[1].id == "portfolio-pulse"
-        assert catalog.examples[2].id == "culture-radar"
+            let examples = server.get("/api/v2/examples")
+            assert examples.status == 200
+            let catalog = std.json.decode<auto.model.ExamplesResponse>(std.text.from_utf8(examples.body) ?? "")?
+            assert catalog.examples.len() == 3
+            assert catalog.examples[0].id == "coast-weather"
+            assert catalog.examples[1].id == "portfolio-pulse"
+            assert catalog.examples[2].id == "culture-radar"
 
-        for id in ["coast-weather", "portfolio-pulse", "culture-radar"] {
-            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
-                name: id.clone(),
-                example: id.clone(),
-            })
-            assert created.status == 201
-            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
-            let inspect = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
-            assert inspect.boxes.len() >= 3
-            for node in inspect.boxes {
-                assert !node.value.is_null()
-                assert !node.last_good_value.is_null()
-                assert node.execution.status == "succeeded"
+            for id in ["coast-weather", "portfolio-pulse", "culture-radar"] {
+                let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                    name: id.clone(),
+                    example: id.clone(),
+                })
+                assert created.status == 201
+                let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+                let inspect = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+                assert inspect.boxes.len() >= 3
+                for node in inspect.boxes {
+                    assert !node.value.is_null()
+                    assert !node.last_good_value.is_null()
+                    assert node.execution.status == "succeeded"
+                }
             }
+
+            // culture-radar: run hn_feed with propagate and check RunResult shape
+            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                name: "Radar run",
+                example: "culture-radar",
+            })
+            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+            let .Some(feed) = auto.store.find_box_by_name(project.id, "hn_feed")? else { assert false; return }
+            let .Some(folio) = auto.store.find_box_by_name(project.id, "editorial_folio")? else { assert false; return }
+            let run = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/${feed.id}/run",
+                std.json.Value.parse("{\"propagate\":true}")?,
+            )
+            assert run.status == 200
+            let result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(run.body) ?? "")?
+            assert result.run.id == feed.id
+            assert result.inspect.boxes.len() == 3
+            let .Some(picks) = auto.store.find_box_by_name(project.id, "top_picks")? else { assert false; return }
+            assert picks.execution.status == "succeeded"
+            let picks_val = picks.value
+            assert picks_val.is_array() && picks_val.len() == 2
+
+            // propagate false: only the requested box runs
+            auto.store.set_box_execution(project.id, folio.id, "idle", "", .Null, false)?
+            let solo = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/${picks.id}/run",
+                std.json.Value.parse("{\"propagate\":false}")?,
+            )
+            assert solo.status == 200
+            let .Some(folio2) = auto.store.get_box_node(project.id, folio.id)? else { assert false; return }
+            assert folio2.execution.status == "idle"
         }
-
-        // culture-radar: run hn_feed with propagate and check RunResult shape
-        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
-            name: "Radar run",
-            example: "culture-radar",
-        })
-        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
-        let .Some(feed) = auto.store.find_box_by_name(project.id, "hn_feed")? else { assert false; return }
-        let .Some(folio) = auto.store.find_box_by_name(project.id, "editorial_folio")? else { assert false; return }
-        let run = server.post_json(
-            "/api/v2/projects/${project.id}/boxes/${feed.id}/run",
-            std.json.Value.parse("{\"propagate\":true}")?,
-        )
-        assert run.status == 200
-        let result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(run.body) ?? "")?
-        assert result.run.id == feed.id
-        assert result.inspect.boxes.len() == 3
-        let .Some(picks) = auto.store.find_box_by_name(project.id, "top_picks")? else { assert false; return }
-        assert picks.execution.status == "succeeded"
-        let picks_val = picks.value
-        assert picks_val.is_array() && picks_val.len() == 2
-
-        // propagate false: only the requested box runs
-        auto.store.set_box_execution(project.id, folio.id, "idle", "", .Null, false)?
-        let solo = server.post_json(
-            "/api/v2/projects/${project.id}/boxes/${picks.id}/run",
-            std.json.Value.parse("{\"propagate\":false}")?,
-        )
-        assert solo.status == 200
-        let .Some(folio2) = auto.store.get_box_node(project.id, folio.id)? else { assert false; return }
-        assert folio2.execution.status == "idle"
     }
 }
 
@@ -347,6 +356,143 @@ test "spa assets content-type and index fallback" {
             // API still wins over the catch-all.
             let health = server.get("/api/v2/health")
             assert health.status == 200
+            let health_body = std.json.decode<auto.model.Health>(std.text.from_utf8(health.body) ?? "")?
+            assert health_body.ok
+            assert health_body.ai_provider == "openrouter"
+            // AUTO_WEB_DIST overlay does not set OPENROUTER_API_KEY → not configured.
+            assert !health_body.ai_configured
+        }
+    }
+}
+
+test "health ai_configured reflects OPENROUTER_API_KEY env" {
+    provide { std.sys.Host } {
+        let off = std.sys.EnvPatch.new().unset("OPENROUTER_API_KEY")
+        provide {
+            std.sys.Env.Overlay(move off),
+            sql.sqlite.Memory,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
+            let health = server.get("/api/v2/health")
+            assert health.status == 200
+            let body = std.json.decode<auto.model.Health>(std.text.from_utf8(health.body) ?? "")?
+            assert body.ok && !body.ai_configured && body.ai_provider == "openrouter"
+        }
+
+        let on = std.sys.EnvPatch.new().set("OPENROUTER_API_KEY", "sk-test")?
+        provide {
+            std.sys.Env.Overlay(move on),
+            sql.sqlite.Memory,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([6u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
+            let health = server.get("/api/v2/health")
+            assert health.status == 200
+            let body = std.json.decode<auto.model.Health>(std.text.from_utf8(health.body) ?? "")?
+            assert body.ok && body.ai_configured && body.ai_provider == "openrouter"
+        }
+    }
+}
+
+test "missing openrouter key returns ai_not_configured for ask and ai boxes" {
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new().unset("OPENROUTER_API_KEY")
+        provide {
+            std.sys.Env.Overlay(move patch),
+            sql.sqlite.Memory,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([7u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
+            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                example: "coast-weather",
+            })
+            assert created.status == 201
+            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+            assert project.name == "Coast & Weather"
+
+            let thread = server.post_json("/api/v2/projects/${project.id}/threads", auto.model.CreateThread { title: "Ask" })
+            assert thread.status == 201
+            let th = std.json.decode<auto.model.Thread>(std.text.from_utf8(thread.body) ?? "")?
+            let msg = server.post_json(
+                "/api/v2/projects/${project.id}/threads/${th.id}/messages",
+                auto.model.PostMessage { message: "hello", model: "stub" },
+            )
+            assert msg.status == 200
+            let body = std.text.from_utf8(msg.body) ?? ""
+            assert body.contains("event: error")
+            assert body.contains("ai_not_configured")
+            assert body.contains("OpenRouter API key not configured")
+
+            let .Some(brief) = auto.store.find_box_by_name(project.id, "forecast_brief")? else { assert false; return }
+            let run = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/${brief.id}/run",
+                std.json.Value.parse("{\"propagate\":false}")?,
+            )
+            assert run.status == 200
+            let result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(run.body) ?? "")?
+            assert result.run.execution.status == "error"
+            assert result.run.execution.error.contains("OpenRouter API key not configured")
+            assert ((result.run.execution.summary.get("code") catch { _ => .Null }).as_str() ?? "") == "ai_not_configured"
+
+            let search = auto.store.create_box(
+                project.id,
+                "Search",
+                "ai_search",
+                0.0,
+                0.0,
+                std.json.Value.parse("{\"query_template\":\"Mill\",\"output_filename\":\"result.json\"}") ?? .Null,
+            )?
+            let search_run = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/${search.id}/run",
+                std.json.Value.parse("{\"propagate\":false}")?,
+            )
+            assert search_run.status == 200
+            let search_result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(search_run.body) ?? "")?
+            assert search_result.run.execution.status == "error"
+            assert ((search_result.run.execution.summary.get("code") catch { _ => .Null }).as_str() ?? "") == "ai_not_configured"
+        }
+    }
+}
+
+test "example creation defaults name from example id" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([8u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let cases: Vec<(str, str)> = [
+            ("coast-weather", "Coast & Weather"),
+            ("portfolio-pulse", "Portfolio Pulse"),
+            ("culture-radar", "Reading & Culture Radar"),
+            ("river-levels", "River Levels"),
+            ("northeast", "Northeast"),
+        ]
+        for pair in cases {
+            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                name: "",
+                example: pair.0.clone(),
+            })
+            assert created.status == 201
+            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+            assert project.name == pair.1
         }
     }
 }

@@ -22,15 +22,6 @@ priv fn cfg_i64(config: std.json.Value, key: str, fallback: i64) -> i64 {
     fallback
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let out = ""
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
-        out.push(std.text.from_utf8([lower]) ?? "")
-    }
-    out
-}
 
 priv fn empty_object() -> std.json.Value {
     std.json.object().finish()
@@ -407,6 +398,19 @@ priv fn compare_num(left: std.json.Value, right_text: str) -> Option<f64> {
     .Some(lv - rv)
 }
 
+/// Numeric or lexicographic string compare (supports daytime `hour >= "07:00"` filters).
+/// Returns negative / zero / positive like `left - right`.
+priv fn compare_ord(left: std.json.Value, right_text: str) -> Option<f64> {
+    if compare_num(left, right_text) is .Some(d) {
+        return .Some(d)
+    }
+    let .Some(ls) = left.as_str() else { return .None }
+    let rs = strip_quotes(right_text)
+    if ls < rs { return .Some(-1.0) }
+    if ls > rs { return .Some(1.0) }
+    .Some(0.0)
+}
+
 priv fn eval_clause(row: std.json.Value, clause: str) -> bool fails { RunError } {
     let c = clause.trim()
     if c.is_empty() { return true }
@@ -421,10 +425,10 @@ priv fn eval_clause(row: std.json.Value, clause: str) -> bool fails { RunError }
             return match op.clone() {
                 "==" => values_equal(left, raw),
                 "!=" => !values_equal(left, raw),
-                ">=" => (compare_num(left, raw) ?? return false) >= 0.0,
-                "<=" => (compare_num(left, raw) ?? return false) <= 0.0,
-                ">" => (compare_num(left, raw) ?? return false) > 0.0,
-                "<" => (compare_num(left, raw) ?? return false) < 0.0,
+                ">=" => (compare_ord(left, raw) ?? return false) >= 0.0,
+                "<=" => (compare_ord(left, raw) ?? return false) <= 0.0,
+                ">" => (compare_ord(left, raw) ?? return false) > 0.0,
+                "<" => (compare_ord(left, raw) ?? return false) < 0.0,
                 _ => false,
             }
         }
@@ -747,6 +751,35 @@ priv fn render_template(template: str, inputs: std.json.Value) -> str {
     out
 }
 
+const AI_NOT_CONFIGURED: str = "ai_not_configured"
+
+priv fn require_openrouter_key() -> str needs { std.sys.Env, std.sys.Fs } fails { RunError } {
+    // Prefix `$code: $message` is parsed in mark_run_error into structured execution fields.
+    let .Some(key) = auto.openrouter.api_key() else {
+        fail run_err("$AI_NOT_CONFIGURED: ${auto.openrouter.not_configured_message()}")
+    }
+    key
+}
+
+/// Split optional `code: message` RunError payload into (code, human_message).
+priv fn split_run_error(message: str) -> (str, str) {
+    let prefix = "$AI_NOT_CONFIGURED: "
+    if message.starts_with(prefix) {
+        return (AI_NOT_CONFIGURED.clone(), message[prefix.len()..message.len()].clone())
+    }
+    ("", message.clone())
+}
+
+priv fn structured_error_summary(code: str, message: str) -> std.json.Value {
+    if code.is_empty() {
+        return .Null
+    }
+    let obj = std.json.object()
+    obj.push("code", .Str { value: code.clone() })
+    obj.push("message", .Str { value: message.clone() })
+    obj.finish()
+}
+
 priv fn run_ai_prompt(project_id: str, state: auto.store.BoxState)
     needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs }
     fails { sql.Error, RunError }
@@ -759,7 +792,7 @@ priv fn run_ai_prompt(project_id: str, state: auto.store.BoxState)
     let model = cfg_str(state.config, "model", "openrouter/auto")
     let inputs = collection_inputs(project_id, state.id)?
     let user = render_template(tpl, inputs)
-    let key = auto.openrouter.api_key() ?? ""
+    let key = require_openrouter_key()?
     let reply = auto.openrouter.chat(model, system, user, key) catch {
         auto.openrouter.Error { message } => fail run_err(message),
         _ => fail run_err("OpenRouter request failed"),
@@ -769,22 +802,6 @@ priv fn run_ai_prompt(project_id: str, state: auto.store.BoxState)
     let outputs = outputs_with(empty_object(), filename, content.clone())
     auto.store.set_box_outputs(project_id, state.id, outputs)?
     auto.store.set_box_execution(project_id, state.id, "succeeded", "", content, false)?
-}
-
-priv fn local_search(rows: std.json.Value, query: str) -> std.json.Value {
-    let q = ascii_lower(query.trim())
-    let items = std.buf.new<std.json.Value>()
-    if !rows.is_array() || q.is_empty() {
-        return .List { items }
-    }
-    for i in 0..rows.len() {
-        let row = rows.at(i) catch { _ => continue }
-        let hay = ascii_lower(std.json.Value.encode(row))
-        if hay.contains(q) {
-            items.push(row.clone())
-        }
-    }
-    .List { items }
 }
 
 priv fn run_ai_search(project_id: str, state: auto.store.BoxState)
@@ -797,31 +814,20 @@ priv fn run_ai_search(project_id: str, state: auto.store.BoxState)
     }
     let inputs = collection_inputs(project_id, state.id)?
     let query = render_template(tpl, inputs)
-    let key = auto.openrouter.api_key() ?? ""
+    let key = require_openrouter_key()?
     let filename = cfg_str(state.config, "output_filename", "result.json")
-    let result = if key.is_empty() {
-        // Deterministic local substring/field fallback when no API key is configured.
-        let rows = primary_array(inputs) catch { _ => std.json.Value.List { items: std.buf.new() } }
-        let hits = local_search(rows, query)
-        let obj = std.json.object()
-        obj.push("query", .Str { value: query.clone() })
-        obj.push("mode", .Str { value: "local" })
-        obj.push("hits", hits)
-        obj.finish()
-    } else {
-        let system = cfg_str(state.config, "system_prompt", "Return accurate, cited findings as JSON.")
-        let model = cfg_str(state.config, "model", "openrouter/auto")
-        let reply = auto.openrouter.chat(model, system, query, key) catch {
-            auto.openrouter.Error { message } => fail run_err(message),
-            _ => fail run_err("OpenRouter request failed"),
-        }
-        let parsed = std.json.Value.parse(reply) ?? std.json.Value.Str { value: reply.clone() }
-        let obj = std.json.object()
-        obj.push("query", .Str { value: query.clone() })
-        obj.push("mode", .Str { value: "openrouter" })
-        obj.push("result", parsed)
-        obj.finish()
+    let system = cfg_str(state.config, "system_prompt", "Return accurate, cited findings as JSON.")
+    let model = cfg_str(state.config, "model", "openrouter/auto")
+    let reply = auto.openrouter.chat(model, system, query, key) catch {
+        auto.openrouter.Error { message } => fail run_err(message),
+        _ => fail run_err("OpenRouter request failed"),
     }
+    let parsed = std.json.Value.parse(reply) ?? std.json.Value.Str { value: reply.clone() }
+    let obj = std.json.object()
+    obj.push("query", .Str { value: query.clone() })
+    obj.push("mode", .Str { value: "openrouter" })
+    obj.push("result", parsed)
+    let result = obj.finish()
     let outputs = outputs_with(empty_object(), filename, result.clone())
     auto.store.set_box_outputs(project_id, state.id, outputs)?
     auto.store.set_box_execution(project_id, state.id, "succeeded", "", result, false)?
@@ -944,8 +950,10 @@ priv fn mark_run_error(project_id: str, id: str, app: str, message: str)
     // fetch_data / ai_* network failures → status "error"; preserve outputs + last_good_value.
     let status = error_status_for(app)
     let bump = app == "fetch_data"
-    auto.store.set_box_execution(project_id, id, status, message.clone(), .Null, bump)?
-    let _ = auto.store.append_event(project_id, "box.failed", id, message)?
+    let (code, human) = split_run_error(message)
+    let summary = structured_error_summary(code, human)
+    auto.store.set_box_execution(project_id, id, status, human.clone(), summary, bump)?
+    let _ = auto.store.append_event(project_id, "box.failed", id, human)?
 }
 
 priv fn mark_run_error_quiet(project_id: str, id: str, app: str, message: str)
@@ -954,8 +962,10 @@ priv fn mark_run_error_quiet(project_id: str, id: str, app: str, message: str)
 {
     let status = error_status_for(app)
     let bump = app == "fetch_data"
-    auto.store.set_box_execution(project_id, id, status, message.clone(), .Null, bump)?
-    let _ = auto.store.append_event_quiet(project_id, "box.failed", id, message)?
+    let (code, human) = split_run_error(message)
+    let summary = structured_error_summary(code, human)
+    auto.store.set_box_execution(project_id, id, status, human.clone(), summary, bump)?
+    let _ = auto.store.append_event_quiet(project_id, "box.failed", id, human)?
 }
 
 priv fn emit_box_updated(project_id: str, box_id: str) needs { sql.Db, http.SseHub } fails { sql.Error } {

@@ -137,6 +137,34 @@ test "transform filter project sort limit" {
     assert ((row0.get("monthly") catch { _ => .Null }).as_f64() ?? 0.0) == 499.0
 }
 
+test "coast-weather comfort_windows filters overnight hours" {
+    let rows = std.json.Value.parse("[{\"hour\":\"00:00\",\"temp_c\":15.0,\"wind_kmh\":10.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"01:00\",\"temp_c\":14.5,\"wind_kmh\":9.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"06:00\",\"temp_c\":14.2,\"wind_kmh\":11.0,\"rain_mm\":0.0,\"sky\":\"haze\"},{\"hour\":\"07:00\",\"temp_c\":14.5,\"wind_kmh\":12.0,\"rain_mm\":0.0,\"sky\":\"bright\"},{\"hour\":\"12:00\",\"temp_c\":17.0,\"wind_kmh\":14.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"20:00\",\"temp_c\":15.0,\"wind_kmh\":16.0,\"rain_mm\":0.0,\"sky\":\"dusk\"},{\"hour\":\"21:00\",\"temp_c\":14.8,\"wind_kmh\":15.0,\"rain_mm\":0.0,\"sky\":\"night\"}]")?
+    let expr = "temp_c >= 14 and wind_kmh <= 22 and rain_mm <= 0.5 and hour >= \"07:00\" and hour <= \"20:00\""
+    let filtered = auto.engine.filter_rows(rows, expr)?
+    assert filtered.is_array() && filtered.len() == 3
+    for i in 0..filtered.len() {
+        let hour = ((filtered.at(i)?).get("hour") catch { _ => .Null }).as_str() ?? ""
+        assert hour >= "07:00" && hour <= "20:00"
+        assert hour != "00:00" && hour != "01:00" && hour != "06:00" && hour != "21:00"
+    }
+
+    // Seeded coast-weather comfort config includes the daytime hour bounds.
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+    } {
+        auto.store.migrate()?
+        let project = auto.store.create_project("Coast", "")?
+        let seeded = auto.apps.seed_example_quiet(move project, "coast-weather")?
+        let .Some(comfort) = auto.store.find_box_by_name(seeded.id, "comfort_windows")? else { assert false; return }
+        let filter = (comfort.config.get("filter") catch { _ => .Null }).as_str() ?? ""
+        assert filter.contains("hour >= \"07:00\"")
+        assert filter.contains("hour <= \"20:00\"")
+    }
+}
+
 test "extract_path hits and hourly columnar normalization" {
     let hn = std.json.Value.parse("{\"hits\":[{\"title\":\"A\",\"points\":90},{\"title\":\"B\",\"points\":10}],\"nbHits\":2}")?
     let hits = auto.engine.apply_extract_path(hn, "hits")?
@@ -232,12 +260,14 @@ test "input_form fetch_data ai tools timer and northeast" {
             200,
             fetch_body,
         ))
-    provide {
-        std.sys.Host,
-        sql.sqlite.Memory,
-        http.Client.Stub(move config),
-        auto.fetch.Fetch.Live,
-    } {
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new().unset("OPENROUTER_API_KEY")
+        provide {
+            std.sys.Env.Overlay(move patch),
+            sql.sqlite.Memory,
+            http.Client.Stub(move config),
+            auto.fetch.Fetch.Live,
+        } {
         auto.store.migrate()?
 
         // input_form payload
@@ -271,7 +301,7 @@ test "input_form fetch_data ai tools timer and northeast" {
         let data = fetched.outputs.get("data.json")?
         assert data.is_array() && data.len() == 1
 
-        // ai_prompt + ai_search (local fallback without key still works; stub covers keyed path for prompt)
+        // ai_prompt + ai_search require OPENROUTER_API_KEY (clear ai_not_configured without it).
         let p3 = auto.store.create_project("AI", "")?
         let _ = auto.store.append_event_quiet(p3.id, "project.created", "", "Created")?
         let src = auto.store.create_box(p3.id, "Rows", "asset_table", 0.0, 0.0, std.json.object().finish())?
@@ -287,11 +317,11 @@ test "input_form fetch_data ai tools timer and northeast" {
             std.json.Value.parse("{\"user_prompt_template\":\"Summarize {{inputs}}\",\"system_prompt\":\"Be brief\",\"output_filename\":\"out.md\"}") ?? .Null,
         )?
         let _ = auto.store.create_edge(p3.id, src.id, prompt.id, "in", "rows.json")?
-        // Without OPENROUTER_API_KEY, prompt fails unless stub matches — provide key via env is hard;
-        // Client stub answers chat completions regardless of bearer.
         let _ = auto.engine.run_box_quiet(p3.id, prompt.id)?
         let .Some(prompt_node) = auto.store.get_box_node(p3.id, prompt.id)? else { assert false; return }
-        assert prompt_node.execution.status == "succeeded"
+        assert prompt_node.execution.status == "error"
+        assert prompt_node.execution.error.contains("OpenRouter API key not configured")
+        assert ((prompt_node.execution.summary.get("code") catch { _ => .Null }).as_str() ?? "") == "ai_not_configured"
 
         let search = auto.store.create_box(
             p3.id,
@@ -304,15 +334,8 @@ test "input_form fetch_data ai tools timer and northeast" {
         let _ = auto.store.create_edge(p3.id, src.id, search.id, "in", "rows.json")?
         let _ = auto.engine.run_box_quiet(p3.id, search.id)?
         let .Some(search_node) = auto.store.get_box_node(p3.id, search.id)? else { assert false; return }
-        assert search_node.execution.status == "succeeded"
-        let result = search_node.outputs.get("result.json")?
-        // Local fallback when no API key.
-        let mode = (result.get("mode") catch { _ => .Null }).as_str() ?? ""
-        assert mode == "local" || mode == "openrouter"
-        if mode == "local" {
-            let hits = result.get("hits")?
-            assert hits.is_array() && hits.len() >= 1
-        }
+        assert search_node.execution.status == "error"
+        assert ((search_node.execution.summary.get("code") catch { _ => .Null }).as_str() ?? "") == "ai_not_configured"
 
         // timer
         let p4 = auto.store.create_project("Timer", "")?
@@ -361,5 +384,6 @@ test "input_form fetch_data ai tools timer and northeast" {
             if ev.kind == "proposal.applied" { saw = true }
         }
         assert saw
+        }
     }
 }

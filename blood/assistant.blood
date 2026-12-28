@@ -27,6 +27,7 @@ pub struct ProposalEvent {
 
 @derive(std.Json)
 pub struct ErrorEvent {
+    pub code: str = "",
     pub message: str,
 }
 
@@ -83,7 +84,13 @@ pub fn post_message_sse(project_id: str, tid: str, message: str, model: str) -> 
     let turn_id = auto.store.new_id()?
     let out = ""
     out.push(sse_frame("turn", std.json.encode(TurnEvent { id: turn_id.clone() })))
-    let key = auto.openrouter.api_key() ?? ""
+    let .Some(key) = auto.openrouter.api_key() else {
+        out.push(sse_frame("error", std.json.encode(ErrorEvent {
+            code: "ai_not_configured",
+            message: auto.openrouter.not_configured_message(),
+        })))
+        return out
+    }
     let reply = try {
         auto.openrouter.chat(model, system_prompt(inspect), message, key)?
     } catch {

@@ -20,8 +20,17 @@ pub struct ProjectSummary {
 
 @derive(std.Json)
 pub struct CreateProject {
-    pub name: str,
+    /// Optional when `example` is set; empty/omitted defaults to the example display name.
+    pub name: str = "",
     pub example: str = "",
+}
+
+/// `GET /api/v2/health` payload.
+@derive(std.Json, Eq, Show)
+pub struct Health {
+    pub ok: bool = true,
+    pub ai_configured: bool = false,
+    pub ai_provider: str = "openrouter",
 }
 
 @derive(std.Json, Eq, Show)
