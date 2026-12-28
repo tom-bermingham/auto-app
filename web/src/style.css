@@ -1922,7 +1922,56 @@ textarea {
   border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
 }
 
-/* ——— Zoom control ——— */
+/* ——— Blank canvas empty state ——— */
+
+.canvas-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  padding: 32px 24px 80px;
+  text-align: center;
+}
+
+.canvas-empty h2 {
+  margin: 0 0 12px;
+  font-family: var(--serif);
+  font-size: 28px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.canvas-empty p {
+  margin: 0;
+  max-width: 28em;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--mute);
+}
+
+.canvas-empty-add {
+  pointer-events: auto;
+  margin-top: 22px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface-solid) 82%, transparent);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+
+.canvas-empty-add:hover {
+  background: var(--surface-solid);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
 
 .zoom-control {
   position: absolute;

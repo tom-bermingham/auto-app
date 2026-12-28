@@ -1,8 +1,13 @@
-# AUTO 2.5
+# AUTO
 
-Open a local project, bring in a file and build tools around it. One program hosts the editor, command line, HTTP API and saved history. Closing the browser leaves the host running.
+**AUTO: a local canvas where your data and the steps that shape it sit side by side.**
 
-This is a development build based on the 2.3 source at 1dd1cec7a90aee576eb2d480e42e2fc1f3d77f2a. Read [what was tested](docs/VALIDATION.md) for platform coverage and known gaps. [SPEC.md](SPEC.md) describes the target product.
+Your data and the steps that shape it live in the same place. Every box shows what it holds right now, so you change something and watch what happens. Like a spreadsheet cell, each box is both a value and how it got there. Most automation tools keep the data out of sight in logs. AUTO keeps it on the canvas, keeps the last good value when a step fails, and lets you look back at earlier moments.
+
+Things people use it for:
+- **Coast & Weather:** set your comfort limits (temperature, wind, rain) and see which daytime hours on the Big Sur coast suit an outing, plus a two-sentence note on when to go.
+- **Portfolio Pulse:** keep your holdings in a table, pull in live exchange rates, and see each holding's current value and share, with a short written summary.
+- **Reading & Culture Radar:** take today's Hacker News front page, keep the top five stories by points, and get a calm daily reading list.
 
 ![Home on a clean installation](docs/screens/home.png)
 

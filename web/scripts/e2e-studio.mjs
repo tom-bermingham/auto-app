@@ -151,7 +151,7 @@ await thresholds.locator(".node-data").click();
 await page.waitForSelector(".exact-overlay", { timeout: 5000 });
 await page.waitForTimeout(250);
 const exactText = await page.locator(".exact-panel").innerText();
-if (!/exact view|items/i.test(exactText)) {
+if (!/\d+\s+items?/i.test(exactText)) {
   throw new Error(`exact data missing count:\n${exactText.slice(0, 400)}`);
 }
 await page.getByRole("button", { name: "Raw JSON" }).click();
@@ -173,9 +173,9 @@ if ((await formInputs.count()) > 0) {
   if (await wind.count()) {
     await wind.fill("20");
   }
-  await page.locator(".side-sheet button.primary", { hasText: "Run" }).click();
+  await page.locator(".side-sheet button.primary", { hasText: "Refresh" }).click();
   await page.waitForTimeout(1200);
-  console.log("ran thresholds form with propagate");
+  console.log("refreshed thresholds form with propagate");
 }
 
 await page.screenshot({
@@ -275,7 +275,7 @@ await page.screenshot({
 console.log("shot studio-m3-culture-radar.png");
 
 // Purpose picker includes Search + Timer
-await page.getByRole("button", { name: "New instrument" }).click();
+await page.getByRole("button", { name: "Add a box" }).click();
 await page.waitForSelector(".purpose-picker", { timeout: 5000 });
 const pickerText = await page.locator(".purpose-picker").innerText();
 for (const label of ["Table", "Form", "Fetch", "Transform", "AI", "Search", "Timer", "Publish"]) {

@@ -186,9 +186,9 @@ export const APP_CATALOG: PurposeDef[] = [
   { id: "asset_table", label: "Table", hint: "Named rows you keep on hand", icon: "table" },
   { id: "input_form", label: "Form", hint: "Collect a small set of fields", icon: "form" },
   { id: "fetch_data", label: "Fetch", hint: "Bring in remote or sample readings", icon: "fetch" },
-  { id: "transform_data", label: "Transform", hint: "Reshape what flows through", icon: "transform" },
+  { id: "transform_data", label: "Transform", hint: "Filter, sort, or reshape what comes in", icon: "transform" },
   { id: "ai_prompt", label: "AI", hint: "Ask a model over your inputs", icon: "ai" },
-  { id: "ai_search", label: "Search", hint: "Search across upstream rows", icon: "search" },
+  { id: "ai_search", label: "Search", hint: "Search the rows that feed this box", icon: "search" },
   { id: "timer", label: "Timer", hint: "Tick on a quiet schedule", icon: "timer" },
   { id: "publish_files", label: "Publish", hint: "Share a stable living result", icon: "publish" },
 ];

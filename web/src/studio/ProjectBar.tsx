@@ -71,7 +71,7 @@ export function ProjectSwitcher({
           )}
           {examples.length > 0 && (
             <div className="menu-section">
-              <p className="menu-label">Living examples</p>
+              <p className="menu-label">Examples</p>
               {examples.map((ex) => (
                 <button
                   key={ex.id}
