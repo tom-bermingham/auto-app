@@ -1,0 +1,106 @@
+/// Built-in sample graphs (river-levels) and box helpers.
+namespace auto.apps
+
+const STATIONS_JSON: str = "{\"103\":\"North Weir\",\"207\":\"Mill Bridge\",\"321\":\"Lock 12\"}"
+const CONVERT_EXPR: str = ".names[\"stations.json\"] as $$names | [.levels[\"readings.json\"][] | {name:$$names[.station], m:(.cm / 100)}]"
+const FIXTURE_RESPONSES: str = "[[{\"station\":\"103\",\"cm\":61},{\"station\":\"207\",\"cm\":92}],[{\"station\":\"103\",\"cm\":64},{\"station\":\"207\",\"cm\":\"offline\"}],[{\"station\":\"103\",\"cm\":63},{\"station\":\"207\",\"cm\":96}]]"
+
+const RIVER_BRIEF: str = "These are sample readings saved on this computer. Run Gauge readings three times, waiting for each result. Mill Bridge should show 0.92 m, hold that publication through an offline reading and recover to 0.96 m. Inspect the middle failure on the time ruler."
+
+pub fn seed_example(move project: auto.model.Project, example: str) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    if example.is_empty() {
+        let _ = auto.store.append_event(project.id, "project.created", "", "Created project")?
+        return project
+    }
+    if example != "river-levels" {
+        fail auto.model.err("not_found", "unknown example '$example'")
+    }
+    seed_river_levels(project)?
+}
+
+pub fn seed_example_quiet(move project: auto.model.Project, example: str) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    if example.is_empty() {
+        let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Created project")?
+        return project
+    }
+    if example != "river-levels" {
+        fail auto.model.err("not_found", "unknown example '$example'")
+    }
+    seed_river_levels_quiet(project)?
+}
+
+priv fn stations_config() -> std.json.Value {
+    std.json.Value.parse("{\"rows\":[]}") ?? .Null
+}
+
+priv fn gauge_config() -> std.json.Value {
+    let body = "{\"display\":{\"row_key\":\"station\",\"row_id\":\"207\",\"field\":\"cm\",\"label\":\"Mill Bridge\"},\"url\":\"fixture:readings\",\"output_filename\":\"readings.json\",\"responses\":"
+    body.push(FIXTURE_RESPONSES)
+    body.push("}")
+    std.json.Value.parse(body) ?? .Null
+}
+
+priv fn convert_config() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("display", std.json.Value.parse("{\"row_key\":\"name\",\"row_id\":\"Mill Bridge\",\"field\":\"m\",\"label\":\"Mill Bridge\"}") ?? .Null)
+    obj.push("expression", .Str { value: CONVERT_EXPR.clone() })
+    obj.push("mode", .Str { value: "collection" })
+    obj.push("output_filename", .Str { value: "levels.json" })
+    obj.push("inputs", std.json.Value.parse("{\"names\":{\"trigger\":\"reference\"}}") ?? .Null)
+    obj.finish()
+}
+
+priv fn publish_config() -> std.json.Value {
+    std.json.Value.parse("{\"mode\":\"stable\",\"slots\":[{\"slot_name\":\"river.json\",\"source_filter\":\"levels.json\"}],\"require_review\":false,\"display\":{\"row_key\":\"name\",\"row_id\":\"Mill Bridge\",\"field\":\"m\",\"label\":\"Mill Bridge\"}}") ?? .Null
+}
+
+priv fn seed_river_levels(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    let stations = auto.store.create_box(project.id, "Stations", "asset_table", -407.0, -160.0, stations_config())?
+    let gauge = auto.store.create_box(project.id, "Gauge readings", "fetch_data", -407.0, 130.0, gauge_config())?
+    let convert = auto.store.create_box(project.id, "Convert", "transform_data", -20.0, 0.0, convert_config())?
+    let feed = auto.store.create_box(project.id, "River feed", "publish_files", 370.0, 0.0, publish_config())?
+    let _ = auto.store.create_edge(project.id, stations.id, convert.id, "names", "stations.json")?
+    let _ = auto.store.create_edge(project.id, gauge.id, convert.id, "levels", "readings.json")?
+    let _ = auto.store.create_edge(project.id, convert.id, feed.id, "result", "levels.json")?
+    let stations_doc = std.json.Value.parse(STATIONS_JSON) ?? .Null
+    let outputs = auto.engine.outputs_with(std.json.object().finish(), "stations.json", stations_doc)
+    auto.store.set_box_outputs(project.id, stations.id, outputs.clone())?
+    auto.store.set_box_execution(project.id, stations.id, "succeeded", "", outputs, false)?
+    // Update brief on the project row.
+    let brief = RIVER_BRIEF.clone()
+    let pid = project.id.clone()
+    let _ = sql"UPDATE projects SET brief = $brief WHERE id = $pid".exec()?
+    let _ = auto.store.append_event(project.id, "project.created", "", "Seeded river-levels")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn seed_river_levels_quiet(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    let stations = auto.store.create_box(project.id, "Stations", "asset_table", -407.0, -160.0, stations_config())?
+    let gauge = auto.store.create_box(project.id, "Gauge readings", "fetch_data", -407.0, 130.0, gauge_config())?
+    let convert = auto.store.create_box(project.id, "Convert", "transform_data", -20.0, 0.0, convert_config())?
+    let feed = auto.store.create_box(project.id, "River feed", "publish_files", 370.0, 0.0, publish_config())?
+    let _ = auto.store.create_edge(project.id, stations.id, convert.id, "names", "stations.json")?
+    let _ = auto.store.create_edge(project.id, gauge.id, convert.id, "levels", "readings.json")?
+    let _ = auto.store.create_edge(project.id, convert.id, feed.id, "result", "levels.json")?
+    let stations_doc = std.json.Value.parse(STATIONS_JSON) ?? .Null
+    let outputs = auto.engine.outputs_with(std.json.object().finish(), "stations.json", stations_doc)
+    auto.store.set_box_outputs(project.id, stations.id, outputs.clone())?
+    auto.store.set_box_execution(project.id, stations.id, "succeeded", "", outputs, false)?
+    let brief = RIVER_BRIEF.clone()
+    let pid = project.id.clone()
+    let _ = sql"UPDATE projects SET brief = $brief WHERE id = $pid".exec()?
+    let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Seeded river-levels")?
+    auto.store.get_project(project.id)? ?? project
+}

@@ -1,0 +1,65 @@
+/// AUTO Blood server entrypoint.
+namespace auto
+
+const DEFAULT_PORT: u16 = 8080
+const DEFAULT_DB: str = "auto.db"
+
+@derive(Copy)
+priv struct BadPort {}
+
+priv fn port_from(text: Option<str>) -> u16 fails { BadPort } {
+    let .Some(raw) = text else { return DEFAULT_PORT }
+    let n = std.num.parse_u64(raw) catch { _ => fail BadPort {} }
+    if n == 0 || n > 65_535 { fail BadPort {} }
+    n.to_u16()
+}
+
+@derive(Copy)
+priv struct RoutesConflict {}
+
+priv fn serve(port: u16, db_path: str)
+    needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, RoutesConflict }
+{
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("AUTO: http://127.0.0.1:$port (database: $db_path)")
+    // `run_on_signals` stays on Poll; keep lanes None so Exchange stays lean.
+    provide { http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+        try { server.run_on_signals(signals)? } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            _ => fail RoutesConflict {},
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let problem = try {
+            let port = port_from(std.sys.Env.var("AUTO_PORT"))?
+            let path = std.sys.Env.var("AUTO_DB") ?? DEFAULT_DB.clone()
+            // `ClientFetch` provides a live `http.Client` without `std.tasks.Tasks`,
+            // which avoids Exchange io_uring `worker_violation` with `Client.Live`/`PoolTasks`.
+            provide {
+                sql.sqlite.Open(path, .{}),
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig.default()),
+                http.SseHub.Memory(http.SseHubConfig {}),
+                auto.api.Api.Live,
+            } {
+                auto.store.migrate()?
+                serve(port, path)?
+            }
+            return 0
+        } catch {
+            BadPort {} => "AUTO_PORT must be 1 to 65535",
+            RoutesConflict {} => "two routes conflict",
+            std.sys.IoError { kind, .. } => "input or output failed: $kind",
+            e => "startup failed: $e",
+        }
+        std.sys.Stdio.eprintln("auto: $problem")
+        1
+    }
+}

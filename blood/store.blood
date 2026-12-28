@@ -1,0 +1,647 @@
+/// SQLite persistence for projects, boxes, edges, publications, events and threads.
+namespace auto.store
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS projects(
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL UNIQUE,
+    brief TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS boxes(
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    app_id TEXT NOT NULL,
+    pos_x REAL NOT NULL DEFAULT 0,
+    pos_y REAL NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_summary_json TEXT NOT NULL DEFAULT 'null',
+    outputs_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+CREATE INDEX IF NOT EXISTS boxes_by_project ON boxes(project_id);
+CREATE TABLE IF NOT EXISTS edges(
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    src_box_id TEXT NOT NULL,
+    dst_box_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    filename TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+CREATE INDEX IF NOT EXISTS edges_by_project ON edges(project_id);
+CREATE TABLE IF NOT EXISTS publications(
+    project_id TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    box_id TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(project_id, slot)
+);
+CREATE TABLE IF NOT EXISTS events(
+    project_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    box_id TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    inspect_json TEXT NOT NULL,
+    PRIMARY KEY(project_id, seq)
+);
+CREATE TABLE IF NOT EXISTS threads(
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES projects(id)
+);
+CREATE TABLE IF NOT EXISTS messages(
+    id TEXT PRIMARY KEY NOT NULL,
+    thread_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY(thread_id) REFERENCES threads(id)
+);
+CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, created_at_ms);
+"""
+
+@derive(sql.Row)
+priv struct ProjectRow {
+    id: str,
+    name: str,
+    slug: str,
+    brief: str,
+    created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct BoxRow {
+    id: str,
+    project_id: str,
+    name: str,
+    app_id: str,
+    pos_x: f64,
+    pos_y: f64,
+    config_json: str,
+    run_count: i64,
+    last_status: str,
+    last_error: str,
+    last_summary_json: str,
+    outputs_json: str,
+}
+
+@derive(sql.Row)
+priv struct EdgeRow {
+    id: str,
+    project_id: str,
+    src_box_id: str,
+    dst_box_id: str,
+    alias: str,
+    filename: str,
+}
+
+@derive(sql.Row)
+priv struct PubRow {
+    slot: str,
+    content_json: str,
+    box_id: str,
+    updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct EventRow {
+    seq: i64,
+    kind: str,
+    box_id: str,
+    message: str,
+    recorded_at_ms: i64,
+    inspect_json: str,
+}
+
+@derive(sql.Row)
+priv struct ThreadRow {
+    id: str,
+    project_id: str,
+    title: str,
+    created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct MessageRow {
+    id: str,
+    thread_id: str,
+    role: str,
+    content: str,
+    created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct SeqRow {
+    seq: i64,
+}
+
+@derive(sql.Row)
+priv struct CountRow {
+    n: i64,
+}
+
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(16)?)
+}
+
+priv fn slugify(name: str) -> str {
+    let out = ""
+    let last_dash = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        let ok = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+        if ok {
+            out.push(std.text.from_utf8([lower]) ?? "-")
+            last_dash = false
+        } else if !last_dash {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    if out.ends_with("-") {
+        out = out[0..out.len() - 1].clone()
+    }
+    if out.is_empty() { "project" } else { out }
+}
+
+priv fn project_from(row: ProjectRow) -> auto.model.Project {
+    auto.model.Project {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        slug: row.slug.clone(),
+        brief: row.brief.clone(),
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+priv fn parse_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn box_from(row: BoxRow) -> auto.model.BoxNode {
+    auto.model.BoxNode {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        app_id: row.app_id.clone(),
+        pos_x: row.pos_x,
+        pos_y: row.pos_y,
+        config: parse_value(row.config_json),
+        execution: auto.model.BoxExec {
+            status: row.last_status.clone(),
+            error: row.last_error.clone(),
+            summary: parse_value(row.last_summary_json),
+        },
+        outputs: parse_value(row.outputs_json),
+    }
+}
+
+priv fn edge_from(row: EdgeRow) -> auto.model.Edge {
+    auto.model.Edge {
+        id: row.id.clone(),
+        src_box_id: row.src_box_id.clone(),
+        dst_box_id: row.dst_box_id.clone(),
+        alias: row.alias.clone(),
+        filename: row.filename.clone(),
+    }
+}
+
+priv fn pub_from(row: PubRow) -> auto.model.Publication {
+    auto.model.Publication {
+        slot: row.slot.clone(),
+        content: parse_value(row.content_json),
+        box_id: row.box_id.clone(),
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+pub fn list_projects() -> Vec<auto.model.ProjectSummary> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, name, slug, brief, created_at_ms FROM projects ORDER BY created_at_ms DESC".query_as<ProjectRow>()?
+    let out: Vec<auto.model.ProjectSummary> = []
+    for r in rows {
+        out.push(auto.model.ProjectSummary {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            slug: r.slug.clone(),
+            created_at_ms: r.created_at_ms,
+        })
+    }
+    out
+}
+
+pub fn get_project(id_or_slug: str) -> Option<auto.model.Project> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT id, name, slug, brief, created_at_ms FROM projects WHERE id = $id_or_slug OR slug = $id_or_slug".query_opt<ProjectRow>()? else {
+        return .None
+    }
+    .Some(project_from(row))
+}
+
+pub fn create_project(name: str, brief: str) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        fail auto.model.err("invalid_name", "Enter a project name")
+    }
+    let base = slugify(trimmed)
+    let slug = base.clone()
+    let taken = sql"SELECT count(*) AS n FROM projects WHERE slug = $slug".query_opt<CountRow>()?
+    if (taken ?? CountRow { n: 0 }).n > 0 {
+        slug = "$base-${new_id()?[0..8]}"
+    }
+    let id = new_id()?
+    let created = now_ms()
+    let _ = sql"INSERT INTO projects(id, name, slug, brief, created_at_ms) VALUES($id, $trimmed, $slug, $brief, $created)".exec()?
+    auto.model.Project { id, name: trimmed.clone(), slug, brief: brief.clone(), created_at_ms: created }
+}
+
+pub fn list_boxes(project_id: str) -> Vec<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json FROM boxes WHERE project_id = $project_id ORDER BY name, id".query_as<BoxRow>()?
+    let out: Vec<auto.model.BoxNode> = []
+    for r in rows {
+        out.push(box_from(r))
+    }
+    out
+}
+
+pub fn get_box(project_id: str, box_id: str) -> Option<BoxRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json FROM boxes WHERE project_id = $project_id AND id = $box_id".query_opt<BoxRow>()?
+}
+
+pub fn get_box_node(project_id: str, box_id: str) -> Option<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = get_box(project_id, box_id)? else { return .None }
+    .Some(box_from(row))
+}
+
+pub fn find_box_by_name(project_id: str, name: str) -> Option<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json FROM boxes WHERE project_id = $project_id AND name = $name".query_opt<BoxRow>()? else {
+        return .None
+    }
+    .Some(box_from(row))
+}
+
+pub fn create_box(project_id: str, name: str, app_id: str, pos_x: f64, pos_y: f64, move config: std.json.Value) -> auto.model.BoxNode
+    needs { sql.Db, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let id = new_id()?
+    let cfg = std.json.Value.encode(config)
+    let _ = sql"INSERT INTO boxes(id, project_id, name, app_id, pos_x, pos_y, config_json) VALUES($id, $project_id, $name, $app_id, $pos_x, $pos_y, $cfg)".exec()?
+    get_box_node(project_id, id)? ?? auto.model.BoxNode {
+        id,
+        name: name.clone(),
+        app_id: app_id.clone(),
+        pos_x,
+        pos_y,
+        config,
+    }
+}
+
+pub fn patch_box(project_id: str, box_id: str, patch: auto.model.PatchBox) -> Option<auto.model.BoxNode>
+    needs { sql.Db }
+    fails { sql.Error, auto.model.Error }
+{
+    let .Some(row) = get_box(project_id, box_id)? else { return .None }
+    let name = patch.name ?? row.name.clone()
+    let pos_x = patch.pos_x ?? row.pos_x
+    let pos_y = patch.pos_y ?? row.pos_y
+    let config = patch.config ?? parse_value(row.config_json)
+    let cfg = std.json.Value.encode(config)
+    let _ = sql"UPDATE boxes SET name = $name, pos_x = $pos_x, pos_y = $pos_y, config_json = $cfg WHERE project_id = $project_id AND id = $box_id".exec()?
+    get_box_node(project_id, box_id)?
+}
+
+pub fn delete_box(project_id: str, box_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM edges WHERE project_id = $project_id AND (src_box_id = $box_id OR dst_box_id = $box_id)".exec()?
+    sql"DELETE FROM boxes WHERE project_id = $project_id AND id = $box_id".exec()? > 0
+}
+
+pub fn list_edges(project_id: str) -> Vec<auto.model.Edge> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, project_id, src_box_id, dst_box_id, alias, filename FROM edges WHERE project_id = $project_id ORDER BY alias, id".query_as<EdgeRow>()?
+    let out: Vec<auto.model.Edge> = []
+    for r in rows {
+        out.push(edge_from(r))
+    }
+    out
+}
+
+pub fn create_edge(project_id: str, src: str, dst: str, alias: str, filename: str) -> auto.model.Edge
+    needs { sql.Db, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    if get_box(project_id, src)?.is_none() || get_box(project_id, dst)?.is_none() {
+        fail auto.model.err("not_found", "box not found for edge")
+    }
+    let id = new_id()?
+    let _ = sql"INSERT INTO edges(id, project_id, src_box_id, dst_box_id, alias, filename) VALUES($id, $project_id, $src, $dst, $alias, $filename)".exec()?
+    auto.model.Edge { id, src_box_id: src.clone(), dst_box_id: dst.clone(), alias: alias.clone(), filename: filename.clone() }
+}
+
+pub fn delete_edge(project_id: str, edge_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM edges WHERE project_id = $project_id AND id = $edge_id".exec()? > 0
+}
+
+pub fn list_publications(project_id: str) -> Vec<auto.model.Publication> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT slot, content_json, box_id, updated_at_ms FROM publications WHERE project_id = $project_id ORDER BY slot".query_as<PubRow>()?
+    let out: Vec<auto.model.Publication> = []
+    for r in rows {
+        out.push(pub_from(r))
+    }
+    out
+}
+
+pub fn set_publication(project_id: str, slot: str, content: std.json.Value, box_id: str)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let body = std.json.Value.encode(content)
+    let at = now_ms()
+    let _ = sql"INSERT INTO publications(project_id, slot, content_json, box_id, updated_at_ms) VALUES($project_id, $slot, $body, $box_id, $at) ON CONFLICT(project_id, slot) DO UPDATE SET content_json = excluded.content_json, box_id = excluded.box_id, updated_at_ms = excluded.updated_at_ms".exec()?
+}
+
+pub fn get_publication(project_id: str, slot: str) -> Option<auto.model.Publication> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT slot, content_json, box_id, updated_at_ms FROM publications WHERE project_id = $project_id AND slot = $slot".query_opt<PubRow>()? else {
+        return .None
+    }
+    .Some(pub_from(row))
+}
+
+pub fn set_box_outputs(project_id: str, box_id: str, outputs: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.Value.encode(outputs)
+    let _ = sql"UPDATE boxes SET outputs_json = $body WHERE project_id = $project_id AND id = $box_id".exec()?
+}
+
+pub fn set_box_execution(project_id: str, box_id: str, status: str, error: str, summary: std.json.Value, bump_run: bool)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let summary_json = std.json.Value.encode(summary)
+    if bump_run {
+        let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+    } else {
+        let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+    }
+}
+
+pub fn box_run_count(project_id: str, box_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = get_box(project_id, box_id)? else { return 0 }
+    row.run_count
+}
+
+pub fn cursor_of(seq: i64) -> str {
+    "main@$seq"
+}
+
+pub fn parse_cursor(at: str) -> Option<i64> {
+    if !at.starts_with("main@") { return .None }
+    let rest = at[5..at.len()].clone()
+    .Some(std.num.parse_i64(rest) catch { _ => return .None })
+}
+
+pub fn resolve_seq(at: Option<str>) -> Option<i64> {
+    let .Some(text) = at else { return .None }
+    parse_cursor(text)
+}
+
+pub fn current_seq(project_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT coalesce(max(seq), 0) AS seq FROM events WHERE project_id = $project_id".query_opt<SeqRow>()?
+    (row ?? SeqRow { seq: 0 }).seq
+}
+
+pub fn build_inspect(project_id: str) -> auto.model.Inspect needs { sql.Db } fails { sql.Error, auto.model.Error } {
+    let .Some(project) = get_project(project_id)? else {
+        fail auto.model.err("not_found", "project not found")
+    }
+    let seq = current_seq(project.id)?
+    auto.model.Inspect {
+        project,
+        boxes: list_boxes(project_id)?,
+        edges: list_edges(project_id)?,
+        publications: list_publications(project_id)?,
+        cursor: cursor_of(seq),
+    }
+}
+
+pub fn inspect_at(project_id: str, at: Option<str>) -> auto.model.Inspect needs { sql.Db } fails { sql.Error, auto.model.Error } {
+    let .Some(seq) = resolve_seq(at) else {
+        return build_inspect(project_id)?
+    }
+    let .Some(row) = sql"SELECT seq, kind, box_id, message, recorded_at_ms, inspect_json FROM events WHERE project_id = $project_id AND seq = $seq".query_opt<EventRow>()? else {
+        fail auto.model.err("not_found", "cursor not found")
+    }
+    std.json.decode<auto.model.Inspect>(row.inspect_json) catch {
+        _ => fail auto.model.err("corrupt", "inspect snapshot is not valid JSON"),
+    }
+}
+
+pub fn append_event(project_id: str, kind: str, box_id: str, message: str) -> auto.model.HistoryEvent
+    needs { sql.Db, std.sys.Clock, http.SseHub }
+    fails { sql.Error, auto.model.Error }
+{
+    let seq = current_seq(project_id)? + 1
+    let recorded = now_ms()
+    let snap = build_inspect(project_id)?
+    // Rewrite cursor to this new seq (build_inspect sees prior max).
+    let inspect = auto.model.Inspect {
+        project: snap.project,
+        boxes: snap.boxes,
+        edges: snap.edges,
+        publications: snap.publications,
+        cursor: cursor_of(seq),
+    }
+    let body = std.json.encode(inspect)
+    let _ = sql"INSERT INTO events(project_id, seq, kind, box_id, message, recorded_at_ms, inspect_json) VALUES($project_id, $seq, $kind, $box_id, $message, $recorded, $body)".exec()?
+    let event = auto.model.HistoryEvent {
+        seq,
+        cursor: cursor_of(seq),
+        kind: kind.clone(),
+        box_id: box_id.clone(),
+        message: message.clone(),
+        recorded_at_ms: recorded,
+    }
+    let _ = http.SseHub.publish(project_topic(project_id), http.SseFrame {
+        event: "event",
+        id: "$seq",
+        data: std.json.encode(event),
+    })
+    event
+}
+
+/// Same as append_event but usable when SseHub is not provided (pure store tests).
+pub fn append_event_quiet(project_id: str, kind: str, box_id: str, message: str) -> auto.model.HistoryEvent
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, auto.model.Error }
+{
+    let seq = current_seq(project_id)? + 1
+    let recorded = now_ms()
+    let snap = build_inspect(project_id)?
+    let inspect = auto.model.Inspect {
+        project: snap.project,
+        boxes: snap.boxes,
+        edges: snap.edges,
+        publications: snap.publications,
+        cursor: cursor_of(seq),
+    }
+    let body = std.json.encode(inspect)
+    let _ = sql"INSERT INTO events(project_id, seq, kind, box_id, message, recorded_at_ms, inspect_json) VALUES($project_id, $seq, $kind, $box_id, $message, $recorded, $body)".exec()?
+    auto.model.HistoryEvent {
+        seq,
+        cursor: cursor_of(seq),
+        kind: kind.clone(),
+        box_id: box_id.clone(),
+        message: message.clone(),
+        recorded_at_ms: recorded,
+    }
+}
+
+pub fn project_topic(project_id: str) -> str {
+    "project:$project_id"
+}
+
+pub fn list_history(project_id: str) -> Vec<auto.model.HistoryEvent> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT seq, kind, box_id, message, recorded_at_ms, inspect_json FROM events WHERE project_id = $project_id ORDER BY seq".query_as<EventRow>()?
+    let out: Vec<auto.model.HistoryEvent> = []
+    for r in rows {
+        out.push(auto.model.HistoryEvent {
+            seq: r.seq,
+            cursor: cursor_of(r.seq),
+            kind: r.kind.clone(),
+            box_id: r.box_id.clone(),
+            message: r.message.clone(),
+            recorded_at_ms: r.recorded_at_ms,
+        })
+    }
+    out
+}
+
+pub fn events_after(project_id: str, after: i64) -> Vec<auto.model.HistoryEvent> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT seq, kind, box_id, message, recorded_at_ms, inspect_json FROM events WHERE project_id = $project_id AND seq > $after ORDER BY seq".query_as<EventRow>()?
+    let out: Vec<auto.model.HistoryEvent> = []
+    for r in rows {
+        out.push(auto.model.HistoryEvent {
+            seq: r.seq,
+            cursor: cursor_of(r.seq),
+            kind: r.kind.clone(),
+            box_id: r.box_id.clone(),
+            message: r.message.clone(),
+            recorded_at_ms: r.recorded_at_ms,
+        })
+    }
+    out
+}
+
+pub fn list_threads(project_id: str) -> Vec<auto.model.Thread> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, project_id, title, created_at_ms FROM threads WHERE project_id = $project_id ORDER BY created_at_ms DESC".query_as<ThreadRow>()?
+    let out: Vec<auto.model.Thread> = []
+    for r in rows {
+        out.push(auto.model.Thread {
+            id: r.id.clone(),
+            project_id: r.project_id.clone(),
+            title: r.title.clone(),
+            created_at_ms: r.created_at_ms,
+        })
+    }
+    out
+}
+
+pub fn create_thread(project_id: str, title: str) -> auto.model.Thread
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let id = new_id()?
+    let created = now_ms()
+    let _ = sql"INSERT INTO threads(id, project_id, title, created_at_ms) VALUES($id, $project_id, $title, $created)".exec()?
+    auto.model.Thread { id, project_id: project_id.clone(), title: title.clone(), created_at_ms: created }
+}
+
+pub fn get_thread(project_id: str, tid: str) -> Option<auto.model.Thread> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT id, project_id, title, created_at_ms FROM threads WHERE project_id = $project_id AND id = $tid".query_opt<ThreadRow>()? else {
+        return .None
+    }
+    .Some(auto.model.Thread {
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        title: row.title.clone(),
+        created_at_ms: row.created_at_ms,
+    })
+}
+
+pub fn list_messages(tid: str) -> Vec<auto.model.ThreadMessage> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, thread_id, role, content, created_at_ms FROM messages WHERE thread_id = $tid ORDER BY created_at_ms, id".query_as<MessageRow>()?
+    let out: Vec<auto.model.ThreadMessage> = []
+    for r in rows {
+        out.push(auto.model.ThreadMessage {
+            id: r.id.clone(),
+            thread_id: r.thread_id.clone(),
+            role: r.role.clone(),
+            content: r.content.clone(),
+            created_at_ms: r.created_at_ms,
+        })
+    }
+    out
+}
+
+pub fn add_message(tid: str, role: str, content: str) -> auto.model.ThreadMessage
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let id = new_id()?
+    let created = now_ms()
+    let _ = sql"INSERT INTO messages(id, thread_id, role, content, created_at_ms) VALUES($id, $tid, $role, $content, $created)".exec()?
+    auto.model.ThreadMessage {
+        id,
+        thread_id: tid.clone(),
+        role: role.clone(),
+        content: content.clone(),
+        created_at_ms: created,
+    }
+}
+
+/// Expose BoxRow fields for the engine without leaking the private struct widely.
+pub struct BoxState {
+    pub id: str,
+    pub name: str,
+    pub app_id: str,
+    pub config: std.json.Value,
+    pub run_count: i64,
+    pub outputs: std.json.Value,
+    pub last_status: str,
+}
+
+pub fn box_state(project_id: str, box_id: str) -> Option<BoxState> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = get_box(project_id, box_id)? else { return .None }
+    .Some(BoxState {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        app_id: row.app_id.clone(),
+        config: parse_value(row.config_json),
+        run_count: row.run_count,
+        outputs: parse_value(row.outputs_json),
+        last_status: row.last_status.clone(),
+    })
+}
