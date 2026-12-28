@@ -323,6 +323,25 @@ describe("display helpers", () => {
     expect(surface.windowLabel).toBe("10:00 – 16:00");
   });
 
+  it("uses neutral hour-strip copy when the title is not comfort", () => {
+    const commute = box({
+      name: "commute_hours",
+      app_id: "transform_data",
+      value: [
+        { hour: "07:00", temp_c: 11.2, wind_kmh: 14, rain_mm: 0 },
+        { hour: "08:00", temp_c: 12.1, wind_kmh: 12, rain_mm: 0 },
+        { hour: "17:00", temp_c: 14.8, wind_kmh: 16, rain_mm: 0 },
+        { hour: "18:00", temp_c: 13.9, wind_kmh: 15, rain_mm: 0 },
+      ],
+    });
+    const surface = boxSurface(commute, []);
+    expect(surface.kind).toBe("hour_strip");
+    if (surface.kind !== "hour_strip") return;
+    expect(surface.lit).toHaveLength(4);
+    expect(surface.summary).toBe("4 hrs");
+    expect(surface.summary).not.toMatch(/calm/);
+  });
+
   it("keeps dense hourly feeds as series curves with hover pills", () => {
     const feed = box({
       name: "hourly_feed",
@@ -503,6 +522,67 @@ describe("display helpers", () => {
     expect(statusErrorPill(other)?.detail).toMatch(/network timeout/);
   });
 
+  it("hides first-run error envelopes from the card body while keeping last_good on refresh fail", () => {
+    const errorPayload = {
+      code: "ai_not_configured",
+      message:
+        "OpenRouter API key not configured. Add OPENROUTER_API_KEY to your .env file and restart AUTO.",
+      box: null,
+      field: null,
+    };
+
+    // First run failed: value is only the error envelope, no prior last_good_value.
+    const firstRun = box({
+      name: "forecast_brief",
+      app_id: "ai_prompt",
+      execution: {
+        status: "error",
+        error: errorPayload.message,
+        summary: { code: errorPayload.code, message: errorPayload.message },
+      },
+      value: errorPayload,
+      last_good_value: null,
+      outputs: {},
+    });
+    expect(statusErrorPill(firstRun)?.pill).toBe(
+      "AI not connected · add OpenRouter key",
+    );
+    expect(primaryContent(firstRun, [])).toBeNull();
+    const firstSurface = boxSurface(firstRun, []);
+    expect(firstSurface.kind).toBe("empty");
+    if (firstSurface.kind === "empty") {
+      expect(firstSurface.hint).toBe("No data yet");
+    }
+    // Must not surface a misleading "Data 2" badge for { code, message }.
+    expect(exactView(firstRun, []).itemCount).toBe(0);
+    expect(firstSurface.kind === "table").toBe(false);
+
+    // Refresh failed but prior good brief remains — keep rendering last_good_value.
+    const withLastGood = box({
+      name: "forecast_brief",
+      app_id: "ai_prompt",
+      execution: {
+        status: "error",
+        error: errorPayload.message,
+        summary: { code: errorPayload.code, message: errorPayload.message },
+      },
+      value: errorPayload,
+      last_good_value: "Late morning is calm on the coast.",
+      outputs: {},
+    });
+    expect(statusErrorPill(withLastGood)?.pill).toBe(
+      "AI not connected · add OpenRouter key",
+    );
+    expect(primaryContent(withLastGood, [])).toBe(
+      "Late morning is calm on the coast.",
+    );
+    const kept = boxSurface(withLastGood, []);
+    expect(kept.kind).toBe("prose");
+    if (kept.kind === "prose") {
+      expect(kept.text).toContain("Late morning");
+    }
+  });
+
   it("renders AI briefs as editorial prose, never raw JSON strings on the card", () => {
     const brief = box({
       name: "forecast_brief",
@@ -652,6 +732,72 @@ describe("display helpers", () => {
     expect(surface.rows[1].cue).toBe("Today");
     expect(surface.rows[2].cue).toBe("Overdue");
     expect(surface.rows[2].cueTone).toBe("warn");
+  });
+
+  it("keeps list_total for a single filtered bill row (and metric for pure aggregates)", () => {
+    const one = box({
+      name: "due_soon",
+      app_id: "transform_data",
+      value: [{ name: "Electric", amount: 94.5, due: "2027-01-03" }],
+    });
+    const surface = boxSurface(one, []);
+    expect(surface.kind).toBe("list_total");
+    if (surface.kind !== "list_total") return;
+    expect(surface.total).toBe("$94.50");
+    expect(surface.countLabel).toBe("1 due");
+    expect(surface.rows).toHaveLength(1);
+    expect(surface.rows[0].label).toBe("Electric");
+    expect(surface.rows[0].amount).toBe("$94.50");
+
+    // Pure aggregate envelope (no label column) still infers metric.
+    const aggregate = boxSurface(
+      box({
+        name: "open_total",
+        value: [{ total: 94.5, count: 1 }],
+      }),
+      [],
+    );
+    expect(aggregate.kind).toBe("metric");
+    if (aggregate.kind === "metric") {
+      expect(aggregate.headline).toBe("$94.50");
+      expect(aggregate.subtitle).toBe("1 item");
+    }
+  });
+
+  it("keeps empty filtered bills as list_total using upstream label+amount schema", () => {
+    const bills = box({
+      id: "bills",
+      name: "bills",
+      app_id: "data_table",
+      value: [
+        { name: "Rent", amount: 1450, days_until: 2 },
+        { name: "Electric", amount: 94.5, days_until: 12 },
+        { name: "Water", amount: 400, days_until: 20 },
+      ],
+    });
+    const dueSoon = box({
+      id: "due_soon",
+      name: "due_soon",
+      app_id: "transform_data",
+      value: [],
+      outputs: {},
+    });
+    const edges: Edge[] = [
+      {
+        id: "e1",
+        src_box_id: "bills",
+        dst_box_id: "due_soon",
+        alias: "bills",
+        filename: "bills.json",
+      },
+    ];
+    const surface = boxSurface(dueSoon, [], [bills, dueSoon], edges);
+    expect(surface.kind).toBe("list_total");
+    if (surface.kind !== "list_total") return;
+    expect(surface.total).toBe("$0.00");
+    expect(surface.countLabel).toBe("0 due");
+    expect(surface.rows).toHaveLength(0);
+    expect(surface.totalRows).toBe(0);
   });
 
   it("infers targeted hour OK / Not OK slots from small upstream hour sets", () => {
