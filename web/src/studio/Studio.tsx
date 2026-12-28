@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
-import { api, isBoxMutationResult, isRunResult, openProjectEvents } from "../api/client";
+import {
+  ApiError,
+  api,
+  isBoxMutationResult,
+  isRunResult,
+  openProjectEvents,
+} from "../api/client";
 import type {
   ExampleId,
   ExampleInfo,
@@ -40,7 +46,7 @@ import {
   humanizeBoxTitle,
   purposeOf,
   roleDetail,
-  statusErrorDetail,
+  statusErrorPill,
   transformSummary,
   variationDelta,
 } from "./display";
@@ -642,7 +648,31 @@ export default function Studio() {
       const hist = await api.history(projectId);
       setHistory(hist);
     } catch (e) {
-      notice(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      const code = e instanceof ApiError ? e.code : undefined;
+      // Surface Refresh / HTTP / AI errors on the card itself without blanking value.
+      setInspect((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          boxes: prev.boxes.map((b) => {
+            if (b.id !== boxId) return b;
+            const summary =
+              code || message
+                ? { code: code || "", message }
+                : b.execution?.summary ?? null;
+            return {
+              ...b,
+              execution: {
+                status: "error",
+                error: message,
+                summary,
+              },
+            };
+          }),
+        };
+      });
+      notice(message);
     } finally {
       setRunningIds((s) => {
         const n = new Set(s);
@@ -1187,7 +1217,7 @@ export default function Studio() {
 
             {inspect.boxes.map((box) => {
               const tone = execTone(box.execution?.status || "");
-              const errDetail = statusErrorDetail(box);
+              const errPill = statusErrorPill(box);
               const role = classifyRole(box, inspect.edges, inspect.publications);
               const detail = roleDetail(role, camera.zoom);
               const purpose = purposeOf(box.app_id);
@@ -1199,7 +1229,6 @@ export default function Studio() {
               const isRunning = runningIds.has(box.id) || tone === "run";
               const compact = role === "intermediary" && detail < 0.55;
               const isStale = box.stale === true;
-              const isError = tone === "fail";
               const seriesHover =
                 surface.kind === "series" &&
                 (/hourly/i.test(box.name) || box.app_id === "fetch_data");
@@ -1334,8 +1363,16 @@ export default function Studio() {
                   </div>
                   <h2 className="node-name">{humanizeBoxTitle(box.name)}</h2>
 
-                  {/* Dedicated status slot — never collides with Refresh */}
+                  {/* Dedicated status slot — error takes precedence, sits with Out of date */}
                   <div className="node-status" aria-live="polite">
+                    {errPill && (
+                      <div className="status-error-block">
+                        <span className="status-pill is-error">{errPill.pill}</span>
+                        {errPill.detail && (
+                          <span className="status-error-detail">{errPill.detail}</span>
+                        )}
+                      </div>
+                    )}
                     {isStale && (
                       <button
                         type="button"
@@ -1349,14 +1386,6 @@ export default function Studio() {
                       >
                         Out of date · Refresh
                       </button>
-                    )}
-                    {isError && !isStale && (
-                      <div className="status-error-block">
-                        <span className="status-pill is-error">Couldn&apos;t update</span>
-                        {errDetail && (
-                          <span className="status-error-detail">{errDetail}</span>
-                        )}
-                      </div>
                     )}
                     {delta && <p className="variation-delta">{delta}</p>}
                   </div>

@@ -1,7 +1,7 @@
 import type { BoxNode, Edge, ExampleId, Publication, PurposeDef } from "../api/types";
 import { APP_CATALOG, exampleLabel } from "../api/types";
 
-export const NODE_W = 248;
+export const NODE_W = 280;
 export const NODE_H = 168;
 export const NODE_H_COMPACT = 72;
 
@@ -14,39 +14,82 @@ export type BoxRole = "input" | "output" | "intermediary";
 /** Short tokens that should stay uppercase in display titles. */
 const TITLE_ACRONYMS = new Set(["hn", "ai", "fx", "usd", "api", "id"]);
 
+/** Peel trailing "copy" / "(copy)" / "copy N" suffixes, counting how many. */
+function peelCopySuffix(name: string): { base: string; copies: number } {
+  let s = (name || "").trim();
+  let copies = 0;
+  while (s) {
+    const numbered = /\s+copy\s+(\d+)\s*$/i.exec(s);
+    if (numbered) {
+      copies += Math.max(1, Number.parseInt(numbered[1], 10) || 1);
+      s = s.slice(0, numbered.index).trim();
+      continue;
+    }
+    const paren = /\s*\(copy\)\s*$/i.exec(s);
+    if (paren) {
+      copies += 1;
+      s = s.slice(0, paren.index).trim();
+      continue;
+    }
+    const word = /\s+copy\s*$/i.exec(s);
+    if (word) {
+      copies += 1;
+      s = s.slice(0, word.index).trim();
+      continue;
+    }
+    break;
+  }
+  return { base: s, copies };
+}
+
+/** Sentence-case a snake_case / kebab-case / lowercase identifier token. */
+function humanizeIdentifier(raw: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return trimmed;
+  if (/[A-Z]/.test(trimmed) && !/[_-]/.test(trimmed)) return trimmed;
+
+  const parts = trimmed.split(/[_-]+/).filter(Boolean);
+  if (!parts.length) return trimmed;
+  if (parts.length === 1 && /[A-Z]/.test(parts[0])) return trimmed;
+
+  return parts
+    .map((part, i) => {
+      const lower = part.toLowerCase();
+      if (TITLE_ACRONYMS.has(lower)) return lower.toUpperCase();
+      if (i === 0) return lower.charAt(0).toUpperCase() + lower.slice(1);
+      return lower;
+    })
+    .join(" ");
+}
+
 /**
  * Display title for a box card / sheet header.
- * Keeps user-typed spaces and capitalization intact; sentence-cases raw
- * snake_case / kebab-case / lowercase identifiers (hourly_feed → Hourly feed).
+ * Humanizes snake_case even when spaces are present (comfort_windows copy),
+ * and collapses repeated copy suffixes (thresholds copy copy → Thresholds copy 2).
  */
 export function humanizeBoxTitle(name: string): string {
   const trimmed = (name || "").trim();
   if (!trimmed) return trimmed;
 
-  // "foo_bar copy" / "Foo (copy)" → humanize the base, keep a calm copy suffix.
-  const copyParen = /\s*\(copy\)\s*$/i.exec(trimmed);
-  const copyWord = /\s+copy\s*$/i.exec(trimmed);
-  if (copyParen || copyWord) {
-    const base = trimmed
-      .replace(/\s*\(copy\)\s*$/i, "")
-      .replace(/\s+copy\s*$/i, "")
-      .trim();
-    return `${humanizeBoxTitle(base)} copy`;
+  const { base, copies } = peelCopySuffix(trimmed);
+  if (!base) {
+    return copies <= 1 ? "Copy" : `Copy ${copies}`;
   }
 
-  // Preserve intentional human copy (spaces or capitals already present).
-  if (/\s/.test(trimmed) || /[A-Z]/.test(trimmed)) return trimmed;
-
-  const parts = trimmed.split(/[_-]+/).filter(Boolean);
-  if (!parts.length) return trimmed;
-
-  return parts
-    .map((part, i) => {
-      if (TITLE_ACRONYMS.has(part)) return part.toUpperCase();
-      if (i === 0) return part.charAt(0).toUpperCase() + part.slice(1);
-      return part;
+  const tokens = base.split(/\s+/).filter(Boolean);
+  const humanized = tokens
+    .map((token) => {
+      if (/[_-]/.test(token)) return humanizeIdentifier(token);
+      if (!/[A-Z]/.test(token) && tokens.length === 1) {
+        return humanizeIdentifier(token);
+      }
+      return token;
     })
     .join(" ");
+
+  if (copies <= 0) return humanized;
+  if (copies === 1) return `${humanized} copy`;
+  return `${humanized} copy ${copies}`;
 }
 
 const FIELD_LABELS: Record<string, string> = {
@@ -218,11 +261,44 @@ export function attentionNote(box: BoxNode): string | null {
 
 /** Concise error detail for the dedicated status slot (never blanks the value). */
 export function statusErrorDetail(box: BoxNode): string | null {
+  const pill = statusErrorPill(box);
+  if (!pill) return null;
+  return pill.detail;
+}
+
+/**
+ * Calm status-slot error for the box card.
+ * Prefers a short AI-not-connected pill when OpenRouter is missing.
+ */
+export function statusErrorPill(
+  box: BoxNode,
+): { pill: string; detail: string | null } | null {
   const tone = execTone(box.execution?.status || "");
   if (tone !== "fail") return null;
+
+  const summary = box.execution?.summary;
+  const code =
+    isPlainObject(summary) && typeof summary.code === "string"
+      ? summary.code
+      : "";
   const err = (box.execution?.error || "").trim();
-  if (!err) return null;
-  return err.length > 72 ? `${err.slice(0, 70)}…` : err;
+  const hay = `${code} ${err}`.toLowerCase();
+
+  if (
+    code === "ai_not_configured" ||
+    /ai_not_configured/.test(hay) ||
+    /openrouter api key not configur/.test(hay) ||
+    (/openrouter/.test(hay) && /not configur|missing|add .+key/.test(hay))
+  ) {
+    return { pill: "AI not connected · add OpenRouter key", detail: null };
+  }
+
+  const detail = err
+    ? err.length > 72
+      ? `${err.slice(0, 70)}…`
+      : err
+    : null;
+  return { pill: "Couldn't update", detail };
 }
 
 /** Daytime hour axis labels for the 14-hour strip. */
@@ -254,46 +330,86 @@ const ALLOCATION_TONES = [
   "#5a7a8a",
 ];
 
-/** Strip trailing " copy" / "(copy)" suffixes for variation matching. */
+/** Strip trailing copy suffixes for variation matching. */
 export function baseTitleKey(name: string): string {
-  const stripped = (name || "")
-    .replace(/\s*\(copy\)\s*$/i, "")
-    .replace(/\s+copy\s*$/i, "")
-    .trim();
-  return humanizeBoxTitle(stripped).toLowerCase();
+  const { base } = peelCopySuffix(name);
+  return humanizeBoxTitle(base).toLowerCase();
 }
 
 /** True when `name` looks like a duplicate/variation title. */
 export function isCopyTitle(name: string): boolean {
-  return /\s*\(copy\)\s*$/i.test(name.trim()) || /\s+copy\s*$/i.test(name.trim());
+  return peelCopySuffix(name).copies > 0;
 }
 
-/** Count/total for quiet variation comparison (array length or numeric sum). */
+/** Field label without unit parenthetical — for concise diffs. */
+export function shortFieldLabel(key: string): string {
+  return humanizeFieldLabel(key)
+    .replace(/\s*\([^)]*\)\s*$/u, "")
+    .trim();
+}
+
+function isScalarValue(v: unknown): boolean {
+  return (
+    v == null ||
+    typeof v === "string" ||
+    typeof v === "number" ||
+    typeof v === "boolean"
+  );
+}
+
+function valuesRoughlyEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a === "number" && typeof b === "number") {
+    return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 1e-9;
+  }
+  if (typeof a === "string" && typeof b === "string") return a === b;
+  if (typeof a === "boolean" && typeof b === "boolean") return a === b;
+  if (a == null && b == null) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+/** Field-by-field diffs for form-like objects (never sums unrelated numbers). */
+export function formFieldDiffLines(
+  mine: Record<string, unknown>,
+  theirs: Record<string, unknown>,
+): string[] {
+  const keys = [
+    ...new Set([...Object.keys(theirs), ...Object.keys(mine)]),
+  ].filter((k) => isScalarValue(mine[k]) && isScalarValue(theirs[k]));
+  const lines: string[] = [];
+  for (const key of keys) {
+    const next = mine[key];
+    const prev = theirs[key];
+    if (valuesRoughlyEqual(next, prev)) continue;
+    const label = shortFieldLabel(key);
+    if (prev == null && next != null) {
+      lines.push(`${label} set to ${formatCell(next)}`);
+    } else if (next == null && prev != null) {
+      lines.push(`${label} cleared`);
+    } else {
+      lines.push(`${label} ${formatCell(prev)} → ${formatCell(next)}`);
+    }
+  }
+  return lines;
+}
+
+/** Count/total for quiet variation comparison on array surfaces (hours calm). */
 export function numericSnapshot(content: unknown): { count: number; label: string } | null {
   if (Array.isArray(content)) {
     const n = content.length;
     if (!n) return null;
     return { count: n, label: n === 1 ? "1 hr calm" : `${n} hrs calm` };
   }
-  if (isPlainObject(content)) {
-    let sum = 0;
-    let nums = 0;
-    for (const v of Object.values(content)) {
-      if (typeof v === "number" && Number.isFinite(v)) {
-        sum += v;
-        nums += 1;
-      }
-    }
-    if (nums >= 2) {
-      return { count: sum, label: formatCell(sum) };
-    }
-  }
   return null;
 }
 
 /**
  * Quiet comparison line when this box is a variation of another on the canvas.
- * e.g. "3 hrs calm · 2 hrs fewer than Comfort windows"
+ * Forms compare field-by-field; hour lists keep the calm/hrs phrasing.
  */
 export function variationDelta(
   box: BoxNode,
@@ -301,12 +417,6 @@ export function variationDelta(
   pubs: Publication[],
 ): string | null {
   if (!isCopyTitle(box.name) && !(box as { duplicated_from?: string }).duplicated_from) {
-    // Also match when another box's name is this title + " copy"
-    const selfKey = humanizeBoxTitle(box.name).trim().toLowerCase();
-    const child = allBoxes.find(
-      (b) => b.id !== box.id && baseTitleKey(b.name) === selfKey && isCopyTitle(b.name),
-    );
-    if (!child) return null;
     // Prefer showing the delta on the copy, not the original.
     return null;
   }
@@ -323,29 +433,156 @@ export function variationDelta(
     );
   if (!original) return null;
 
-  const mine = numericSnapshot(primaryContent(box, pubs));
-  const theirs = numericSnapshot(primaryContent(original, pubs));
+  const otherTitle = humanizeBoxTitle(original.name);
+
+  // input_form (and form-shaped values): never sum unrelated numeric fields.
+  if (box.app_id === "input_form" || original.app_id === "input_form") {
+    const mine = formFieldValues(box) as Record<string, unknown>;
+    const theirs = formFieldValues(original) as Record<string, unknown>;
+    const lines = formFieldDiffLines(mine, theirs);
+    if (!lines.length) return `Same as ${otherTitle}`;
+    return lines.join(", ");
+  }
+
+  const mineContent = primaryContent(box, pubs);
+  const theirsContent = primaryContent(original, pubs);
+
+  if (isPlainObject(mineContent) && isPlainObject(theirsContent)) {
+    const lines = formFieldDiffLines(mineContent, theirsContent);
+    if (lines.length) return lines.join(", ");
+    if (valuesRoughlyEqual(mineContent, theirsContent)) {
+      return `Same as ${otherTitle}`;
+    }
+  }
+
+  const mine = numericSnapshot(mineContent);
+  const theirs = numericSnapshot(theirsContent);
   if (!mine || !theirs) return null;
 
   const diff = mine.count - theirs.count;
-  const otherTitle = humanizeBoxTitle(original.name);
   if (diff === 0) return `${mine.label} · same as ${otherTitle}`;
   if (diff < 0) {
     const fewer = Math.abs(diff);
-    const unit = Array.isArray(primaryContent(box, pubs))
-      ? fewer === 1
-        ? "1 hr fewer"
-        : `${fewer} hrs fewer`
-      : `${formatCell(fewer)} fewer`;
+    const unit = fewer === 1 ? "1 hr fewer" : `${fewer} hrs fewer`;
     return `${mine.label} · ${unit} than ${otherTitle}`;
   }
   const more = diff;
-  const unit = Array.isArray(primaryContent(box, pubs))
-    ? more === 1
-      ? "1 hr more"
-      : `${more} hrs more`
-    : `${formatCell(more)} more`;
+  const unit = more === 1 ? "1 hr more" : `${more} hrs more`;
   return `${mine.label} · ${unit} than ${otherTitle}`;
+}
+
+/** Concise plain-English diff between a history snapshot and the older one. */
+export function historySnapshotDiff(
+  newer: unknown,
+  older: unknown | undefined,
+): string {
+  if (older === undefined) {
+    return summarizeHistoryValue(newer);
+  }
+  if (valuesRoughlyEqual(newer, older)) return "No change";
+
+  if (isPlainObject(newer) && isPlainObject(older)) {
+    const lines = formFieldDiffLines(newer, older);
+    if (lines.length) {
+      if (lines.length <= 3) return lines.join(", ");
+      return `${lines.slice(0, 2).join(", ")} · ${lines.length - 2} more`;
+    }
+    const n = Object.keys(newer).length;
+    return n ? `Updated · ${n} fields` : "Updated";
+  }
+
+  if (Array.isArray(newer) && Array.isArray(older)) {
+    if (newer.length !== older.length) {
+      return `${older.length} → ${newer.length} items`;
+    }
+    return "Items updated";
+  }
+
+  if (typeof newer === "string" || typeof older === "string") {
+    return "Brief updated";
+  }
+
+  return "Updated";
+}
+
+/** One-line summary when there is no older snapshot to diff against. */
+export function summarizeHistoryValue(value: unknown): string {
+  if (value == null) return "—";
+  if (typeof value === "string") {
+    const t = value.trim();
+    if (!t) return "—";
+    return t.length > 72 ? `${t.slice(0, 70)}…` : t;
+  }
+  if (Array.isArray(value)) {
+    const n = value.length;
+    return n === 1 ? "1 item" : `${n} items`;
+  }
+  if (isPlainObject(value)) {
+    const entries = Object.entries(value).filter(([, v]) => isScalarValue(v));
+    if (entries.length && entries.length === Object.keys(value).length) {
+      return entries
+        .slice(0, 3)
+        .map(([k, v]) => `${shortFieldLabel(k)} ${formatCell(v)}`)
+        .join(", ");
+    }
+    const n = Object.keys(value).length;
+    return n === 1 ? "1 field" : `${n} fields`;
+  }
+  return formatCell(value);
+}
+
+/** Humanized key/value rows for an expanded history snapshot (no monospace). */
+export function historySnapshotFields(
+  value: unknown,
+): { label: string; value: string }[] {
+  if (value == null) return [];
+  if (typeof value === "string") {
+    const t = value.trim();
+    return t ? [{ label: "Brief", value: t }] : [];
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return [{ label: "Value", value: formatCell(value) }];
+  }
+  if (Array.isArray(value)) {
+    if (!value.length) return [{ label: "Items", value: "0" }];
+    if (value.every(isPlainObject)) {
+      return value.map((row, i) => {
+        const r = row as Record<string, unknown>;
+        const bits = Object.entries(r)
+          .filter(([, v]) => isScalarValue(v))
+          .slice(0, 4)
+          .map(([k, v]) => `${shortFieldLabel(k)} ${formatCell(v)}`);
+        return {
+          label: `Item ${i + 1}`,
+          value: bits.join(" · ") || `${Object.keys(r).length} fields`,
+        };
+      });
+    }
+    return [{ label: "Items", value: String(value.length) }];
+  }
+  if (isPlainObject(value)) {
+    const scalar = Object.entries(value).filter(([, v]) => isScalarValue(v));
+    if (scalar.length === Object.keys(value).length) {
+      return scalar.map(([k, v]) => ({
+        label: humanizeFieldLabel(k),
+        value: v == null ? "—" : formatCell(v),
+      }));
+    }
+    return Object.entries(value).map(([k, v]) => ({
+      label: humanizeFieldLabel(k),
+      value:
+        v == null
+          ? "—"
+          : isScalarValue(v)
+            ? formatCell(v)
+            : Array.isArray(v)
+              ? `${v.length} items`
+              : isPlainObject(v)
+                ? `${Object.keys(v).length} fields`
+                : String(v),
+    }));
+  }
+  return [{ label: "Value", value: String(value) }];
 }
 
 type Reading = { label: string; value: string };

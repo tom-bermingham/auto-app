@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { BoxHistoryEntry } from "../api/types";
-import { humanizeFieldLabel, shortTime, type ExactView } from "./display";
+import {
+  historySnapshotDiff,
+  historySnapshotFields,
+  humanizeFieldLabel,
+  shortTime,
+  type ExactView,
+} from "./display";
 
 /** Complete, untruncated exact data — table, history, and raw JSON. */
 export function ExactDataModal({
@@ -21,6 +27,7 @@ export function ExactDataModal({
   const [entries, setEntries] = useState<BoxHistoryEntry[]>([]);
   const [histLoading, setHistLoading] = useState(false);
   const [histErr, setHistErr] = useState("");
+  const [openKey, setOpenKey] = useState<string | null>(null);
 
   useEffect(() => {
     setTab(view.table ? "table" : "json");
@@ -126,26 +133,45 @@ export function ExactDataModal({
                 <p className="sheet-summary">No earlier snapshots yet.</p>
               )}
               <ul className="box-history-list">
-                {entries.map((e) => {
-                  const preview =
-                    e.value == null
-                      ? "—"
-                      : typeof e.value === "string"
-                        ? e.value.slice(0, 120)
-                        : Array.isArray(e.value)
-                          ? `${e.value.length} item${e.value.length === 1 ? "" : "s"}`
-                          : typeof e.value === "object"
-                            ? JSON.stringify(e.value).slice(0, 120)
-                            : String(e.value);
+                {entries.map((e, index) => {
+                  const older = entries[index + 1]?.value;
+                  const diff = e.error?.trim()
+                    ? e.error.trim()
+                    : historySnapshotDiff(e.value, older);
+                  const fields = historySnapshotFields(e.value);
+                  const key = `${e.seq}-${e.timestamp}`;
+                  const expanded = openKey === key;
                   return (
-                    <li key={`${e.seq}-${e.timestamp}`} className="box-history-item">
-                      <div className="box-history-meta">
-                        <span className="box-history-time">
-                          {e.timestamp ? shortTime(e.timestamp) : `seq ${e.seq}`}
-                        </span>
-                        <span className="box-history-status">{e.status || "—"}</span>
-                      </div>
-                      <div className="box-history-preview">{e.error?.trim() || preview}</div>
+                    <li
+                      key={key}
+                      className={`box-history-item${expanded ? " is-open" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="box-history-row"
+                        aria-expanded={expanded}
+                        onClick={() =>
+                          setOpenKey((cur) => (cur === key ? null : key))
+                        }
+                      >
+                        <div className="box-history-meta">
+                          <span className="box-history-time">
+                            {e.timestamp ? shortTime(e.timestamp) : `seq ${e.seq}`}
+                          </span>
+                          <span className="box-history-status">{e.status || "—"}</span>
+                        </div>
+                        <div className="box-history-preview">{diff}</div>
+                      </button>
+                      {expanded && fields.length > 0 && (
+                        <dl className="box-history-detail">
+                          {fields.map((f) => (
+                            <div key={f.label} className="box-history-detail-row">
+                              <dt>{f.label}</dt>
+                              <dd>{f.value}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      )}
                     </li>
                   );
                 })}
