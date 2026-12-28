@@ -1,10 +1,6 @@
 /// HTTP `/api/v2` tests via `http.TestServer`, plus OpenRouter stub coverage.
 namespace auto.api_tests
 
-priv fn memory_api() {
-    // marker so tests share a common provide shape in comments
-}
-
 priv fn near(a: f64, b: f64) -> bool {
     std.f64.abs(a - b) < 0.0001
 }
@@ -38,6 +34,7 @@ test "api river-levels inspect history and openrouter stub" {
         std.sys.Host,
         sql.sqlite.Memory,
         http.Client.Stub(move config),
+        auto.fetch.Fetch.Live,
         http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([1u8; 16]), http.SseHubConfig {}),
         auto.api.Api.Live,
     } {
@@ -112,6 +109,89 @@ test "api river-levels inspect history and openrouter stub" {
     }
 }
 
+test "api northeast proposal apply and input_form run" {
+    let proposal_reply = "I can add an intake form.\nPROPOSAL:{\"kind\":\"add_box\",\"name\":\"Intake\",\"app_id\":\"input_form\",\"pos_x\":12.0,\"pos_y\":34.0,\"config\":{\"title\":\"Intake\",\"fields\":[]}}"
+    let stub_body = auto.openrouter.stub_completion_json(proposal_reply)
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        .Post,
+        .Exact { path: "/api/v1/chat/completions" },
+        200,
+        stub_body,
+    ))
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(move config),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([2u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            name: "Northeast leases",
+            example: "northeast",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+        assert project.slug == "northeast-leases" || project.slug.starts_with("northeast")
+
+        let .Some(ny) = auto.store.find_box_by_name(project.id, "New York leases")? else { assert false; return }
+        let run = server.post_json("/api/v2/projects/${project.id}/boxes/${ny.id}/run", std.json.object().finish())
+        assert run.status == 200
+        let inspect = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+        let offers_len = 0
+        for p in inspect.publications {
+            if p.slot == "offers.json" && p.content.is_array() {
+                offers_len = p.content.len()
+            }
+        }
+        assert offers_len == 3
+
+        // Assistant emits typed proposal
+        let thread = server.post_json("/api/v2/projects/${project.id}/threads", auto.model.CreateThread { title: "Change" })
+        assert thread.status == 201
+        let th = std.json.decode<auto.model.Thread>(std.text.from_utf8(thread.body) ?? "")?
+        let msg = server.post_json(
+            "/api/v2/projects/${project.id}/threads/${th.id}/messages",
+            auto.model.PostMessage { message: "Add an intake form", model: "stub" },
+        )
+        assert msg.status == 200
+        let body = std.text.from_utf8(msg.body) ?? ""
+        assert body.contains("event: proposal")
+        assert body.contains("event: done")
+        assert body.contains("Intake")
+
+        // Pull proposal id from store (latest ready)
+        let boxes_before = auto.store.list_boxes(project.id)?.len()
+        // Parse proposal id from SSE is awkward; create+apply via known path:
+        // re-extract from assistant by listing — use store create for apply endpoint coverage.
+        let payload = std.json.Value.parse("{\"kind\":\"add_box\",\"name\":\"Review\",\"app_id\":\"input_form\",\"pos_x\":0.0,\"pos_y\":0.0,\"config\":{\"title\":\"Review\"}}")?
+        let prop = auto.store.create_proposal(project.id, "add_box", payload)?
+        let applied = server.post_json("/api/v2/projects/${project.id}/proposals/${prop.id}/apply", std.json.object().finish())
+        assert applied.status == 200
+        let applied_body = std.json.decode<auto.model.Proposal>(std.text.from_utf8(applied.body) ?? "")?
+        assert applied_body.status == "applied"
+        assert auto.store.list_boxes(project.id)?.len() == boxes_before + 1
+        let .Some(review) = auto.store.find_box_by_name(project.id, "Review")? else { assert false; return }
+
+        // input_form run with JSON payload
+        let form_run = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${review.id}/run",
+            std.json.Value.parse("{\"approved\":true,\"note\":\"ok\"}")?,
+        )
+        assert form_run.status == 200
+        let .Some(review_node) = auto.store.get_box_node(project.id, review.id)? else { assert false; return }
+        assert review_node.execution.status == "succeeded"
+        let input = review_node.outputs.get("input.json")?
+        assert (input.get("approved") catch { _ => .Null }).as_bool() ?? false
+
+        let getp = server.get("/api/v2/projects/${project.id}/proposals/${prop.id}")
+        assert getp.status == 200
+    }
+}
+
 test "events_after returns durable log" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         auto.store.migrate()?
@@ -122,5 +202,73 @@ test "events_after returns durable log" {
         assert after0.len() == 2
         let after1 = auto.store.events_after(project.id, 1)?
         assert after1.len() == 1 && after1[0].message == "Hello"
+    }
+}
+
+test "spa assets content-type and index fallback" {
+    assert auto.api.safe_rel_path("/assets/app.js") is .Some("assets/app.js")
+    assert auto.api.safe_rel_path("/../etc/passwd").is_none()
+    assert auto.api.safe_rel_path("/assets/../secret").is_none()
+    assert auto.api.content_type_for("assets/app.js").contains("javascript")
+    assert auto.api.content_type_for("styles.css").contains("text/css")
+    assert auto.api.content_type_for("icon.svg").contains("svg")
+
+    let stub_body = auto.openrouter.stub_completion_json("ok")
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        .Post,
+        .Exact { path: "/api/v1/chat/completions" },
+        200,
+        stub_body,
+    ))
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("auto-web")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.write_text("$root/index.html", "<!doctype html><title>AUTO</title><div id=\"root\"></div>")?
+        std.sys.write_text("$root/assets/app.js", "window.AUTO=1")?
+        std.sys.write_text("$root/assets/app.css", "body{margin:0}")?
+        let patch = std.sys.EnvPatch.new().set("AUTO_WEB_DIST", root)?
+        provide {
+            std.sys.Env.Overlay(move patch),
+            sql.sqlite.Memory,
+            http.Client.Stub(move config),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([3u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
+
+            let js = server.get("/assets/app.js")
+            assert js.status == 200
+            let js_body = std.text.from_utf8(js.body) ?? ""
+            assert js_body == "window.AUTO=1"
+            let js_ct = js.content_type() ?? ""
+            assert js_ct.contains("javascript") || js_ct.contains("ecmascript")
+
+            let css = server.get("/assets/app.css")
+            assert css.status == 200
+            assert (std.text.from_utf8(css.body) ?? "").contains("margin")
+            let css_ct = css.content_type() ?? ""
+            assert css_ct.contains("text/css")
+
+            let missing = server.get("/assets/missing.js")
+            assert missing.status == 404
+
+            let spa = server.get("/projects/demo")
+            assert spa.status == 200
+            let spa_body = std.text.from_utf8(spa.body) ?? ""
+            assert spa_body.contains("<title>AUTO</title>")
+            let spa_ct = spa.content_type() ?? ""
+            assert spa_ct.contains("text/html")
+
+            let trav = server.get("/assets/../../secret")
+            assert trav.status == 400 || trav.status == 404
+
+            // API still wins over the catch-all.
+            let health = server.get("/api/v2/health")
+            assert health.status == 200
+        }
     }
 }

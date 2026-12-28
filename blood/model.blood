@@ -132,6 +132,20 @@ pub struct PostMessage {
     pub model: str = "openrouter/auto",
 }
 
+/// Typed assistant proposal (`add_box` | `update_box` | `add_edge`).
+@derive(std.Json, Eq, Show)
+pub struct Proposal {
+    pub id: str,
+    pub project_id: str,
+    pub kind: str,
+    pub payload: std.json.Value,
+    pub status: str = "ready",
+    pub thread_id: str = "",
+    pub message_id: str = "",
+    pub created_at_ms: i64,
+    pub applied_at_ms: i64 = 0,
+}
+
 @derive(Show)
 pub struct Error {
     pub code: str,

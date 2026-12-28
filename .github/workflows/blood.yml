@@ -1,0 +1,57 @@
+name: blood
+
+on:
+  push:
+    branches: [blood-rewrite]
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+  pull_request:
+    branches: [blood-rewrite]
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: blood
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 18 and LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18
+          sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100
+          sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-18 100
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          clang --version
+          ld.lld --version
+
+      - name: Install Blood v0.0.25
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood toolchain install 0.0.25
+          blood toolchain default 0.0.25
+          blood --version
+
+      - name: Fetch packages
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+
+      - name: blood test
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test
+
+      - name: blood build
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build -o /tmp/auto-blood

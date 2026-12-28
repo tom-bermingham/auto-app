@@ -18,6 +18,10 @@ const GET_THREAD: u32 = 14
 const POST_MESSAGE: u32 = 15
 const HEALTH: u32 = 16
 const SPA: u32 = 17
+const APPLY_PROPOSAL: u32 = 18
+const GET_PROPOSAL: u32 = 19
+const SPA_ASSETS: u32 = 20
+const SPA_CATCHALL: u32 = 21
 
 const HEARTBEAT_MS: u64 = 15_000
 const WEB_DIST: str = "web/dist"
@@ -157,16 +161,47 @@ priv fn delete_edge(project_id: str, edge_id: str) -> http.Response
     }
 }
 
-priv fn run_box(project_id: str, box_id: str) -> http.Response
-    needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio, std.sys.Random }
+priv fn run_box(req: http.Request, project_id: str, box_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio, std.sys.Random, http.Client, auto.fetch.Fetch, std.sys.Env, std.sys.Fs }
 {
+    let payload = try { req.json<std.json.Value>()? } catch { http.Answered { .. } => std.json.object().finish() }
     try {
         let _ = require_project(project_id)?
-        let node = auto.engine.run_box(project_id, box_id)?
+        let node = auto.engine.run_box(project_id, box_id, payload)?
         http.Response.json(200, node)
     } catch {
         auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
         auto.engine.RunError { message } => refuse(400, "run_failed", message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn get_proposal(project_id: str, proposal_id: str) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    try {
+        let _ = require_project(project_id)?
+        let .Some(p) = auto.store.get_proposal(project_id, proposal_id)? else {
+            return refuse(404, "not_found", "proposal not found")
+        }
+        http.Response.json(200, p)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn apply_proposal(project_id: str, proposal_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
+{
+    try {
+        let _ = require_project(project_id)?
+        let p = auto.store.apply_proposal(project_id, proposal_id)?
+        http.Response.json(200, p)
+    } catch {
+        auto.model.Error { code, message } => {
+            let status: u16 = if code == "not_found" { 404 } else if code == "proposal_stale" { 409 } else { 400 }
+            http.Response.error_json(status, code, message)
+        },
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
@@ -234,23 +269,104 @@ priv fn post_message(req: http.Request, project_id: str, tid: str) -> http.Respo
     }
 }
 
-priv fn spa_fallback(req: http.Request) -> http.Response needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists("$WEB_DIST/index.html") ?? false) {
+/// Resolve `web/dist` root (`AUTO_WEB_DIST` overrides for tests).
+priv fn web_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("AUTO_WEB_DIST") ?? WEB_DIST.clone()
+}
+
+/// Map common studio asset extensions to accurate Content-Type values.
+pub fn content_type_for(path: str) -> str {
+    let lower = path.clone()
+    // Compare against lowercase suffixes without allocating a full lowercase copy when possible.
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "application/javascript; charset=utf-8"
+    }
+    if lower.ends_with(".css") {
+        return "text/css; charset=utf-8"
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    if lower.ends_with(".png") {
+        return "image/png"
+    }
+    if lower.ends_with(".ico") {
+        return "image/x-icon"
+    }
+    if lower.ends_with(".json") {
+        return "application/json; charset=utf-8"
+    }
+    if lower.ends_with(".woff2") {
+        return "font/woff2"
+    }
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        return "text/html; charset=utf-8"
+    }
+    ""
+}
+
+/// True when the path looks like a static asset that should 404 instead of SPA-fallback.
+priv fn looks_like_static_file(rel: str) -> bool {
+    if rel.starts_with("assets/") || rel.starts_with("assets\\") {
+        return true
+    }
+    !content_type_for(rel).is_empty()
+}
+
+/// Reject `..` traversal and empty/absolute segments; return a clean relative path or `.None`.
+pub fn safe_rel_path(raw: str) -> Option<str> {
+    let path = if raw.starts_with("/") { raw[1..raw.len()].clone() } else { raw.clone() }
+    if path.is_empty() {
+        return .Some("index.html")
+    }
+    if path.contains("..") {
+        return .None
+    }
+    // Disallow absolute / drive-like segments and NULs.
+    if path.starts_with("/") || path.contains("\0") || path.contains("://") {
+        return .None
+    }
+    .Some(path)
+}
+
+/// Serve `web/dist` files for non-`/api/*` GET routes: assets + top-level static files with
+/// accurate Content-Type, `..` traversal rejected, SPA `index.html` fallback otherwise.
+priv fn spa_fallback(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let root = web_root()
+    if !(std.sys.Fs.exists("$root/index.html") ?? false) {
         return http.Response.text(200, "AUTO Blood backend. Build web/dist for the studio UI.")
     }
     let raw = std.bytes.to_str(req.path()) ?? "/"
-    let rel = if raw == "/" || raw.is_empty() {
-        "index.html"
-    } else if raw.starts_with("/") {
-        raw[1..raw.len()].clone()
-    } else {
-        raw.clone()
+    // Never treat /api/* as SPA (router should not land here, but guard anyway).
+    if raw == "/api" || raw.starts_with("/api/") {
+        return refuse(404, "not_found", "route not found")
     }
-    let first = http.serve_file(std.path.OsPath.from_str(WEB_DIST), rel, req, http.FileOptions {})
-    if first.status == 404 {
-        http.serve_file(std.path.OsPath.from_str(WEB_DIST), "index.html", req, http.FileOptions {})
+    let .Some(rel) = safe_rel_path(raw) else {
+        return refuse(400, "bad_path", "invalid path")
+    }
+    let opts = http.FileOptions {
+        index: .Some("index.html"),
+        sniff_content_type: true,
+        nosniff: true,
+        symlinks: .Forbid,
+    }
+    let first = http.serve_file(std.path.OsPath.from_str(root), rel, req, opts)
+    if first.status != 404 {
+        let ct = content_type_for(rel)
+        if ct.is_empty() {
+            return first
+        }
+        return first.with_content_type(ct)
+    }
+    if looks_like_static_file(rel) {
+        return refuse(404, "not_found", "file not found")
+    }
+    // Client-side SPA route: fall back to index.html.
+    let index = http.serve_file(std.path.OsPath.from_str(root), "index.html", req, opts)
+    if index.status == 404 {
+        http.Response.text(200, "AUTO Blood backend. Build web/dist for the studio UI.")
     } else {
-        first
+        index.with_content_type("text/html; charset=utf-8")
     }
 }
 
@@ -280,7 +396,7 @@ priv fn open_events(meta: http.RequestMeta, req: http.Request, project_id: str) 
 }
 
 pub layer Api.Live: http.Exchange
-    needs { sql.Db, http.SseHub, http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    needs { sql.Db, http.SseHub, http.Client, auto.fetch.Fetch, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/v2/health", HEALTH)?
@@ -299,7 +415,12 @@ pub layer Api.Live: http.Exchange
         b.add(.Post, "/api/v2/projects/{id}/threads", CREATE_THREAD)?
         b.add(.Get, "/api/v2/projects/{id}/threads/{tid}", GET_THREAD)?
         b.add(.Post, "/api/v2/projects/{id}/threads/{tid}/messages", POST_MESSAGE)?
+        b.add(.Get, "/api/v2/projects/{id}/proposals/{pid}", GET_PROPOSAL)?
+        b.add(.Post, "/api/v2/projects/{id}/proposals/{pid}/apply", APPLY_PROPOSAL)?
+        // Static studio UI: exact `/`, `/assets/*`, and catch-all SPA fallback (API routes win).
         b.add(.Get, "/", SPA)?
+        b.add(.Get, "/assets/*path", SPA_ASSETS)?
+        b.add(.Get, "/*path", SPA_CATCHALL)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -321,10 +442,14 @@ pub layer Api.Live: http.Exchange
         if meta.route_id == PATCH_BOX { return .Reply(patch_box(req, id, second)) }
         if meta.route_id == DELETE_BOX { return .Reply(delete_box(id, second)) }
         if meta.route_id == DELETE_EDGE { return .Reply(delete_edge(id, second)) }
-        if meta.route_id == RUN_BOX { return .Reply(run_box(id, second)) }
+        if meta.route_id == RUN_BOX { return .Reply(run_box(req, id, second)) }
         if meta.route_id == GET_THREAD { return .Reply(get_thread(id, second)) }
         if meta.route_id == POST_MESSAGE { return .Reply(post_message(req, id, second)) }
-        if meta.route_id == SPA { return .Reply(spa_fallback(req)) }
+        if meta.route_id == GET_PROPOSAL { return .Reply(get_proposal(id, second)) }
+        if meta.route_id == APPLY_PROPOSAL { return .Reply(apply_proposal(id, second)) }
+        if meta.route_id == SPA || meta.route_id == SPA_ASSETS || meta.route_id == SPA_CATCHALL {
+            return .Reply(spa_fallback(req))
+        }
         .Reply(refuse(404, "not_found", "route not found"))
     }
 }

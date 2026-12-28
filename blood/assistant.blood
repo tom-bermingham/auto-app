@@ -1,4 +1,5 @@
 /// Project assistant threads: OpenRouter turns streamed as SSE JSON events.
+/// Milestone 2: optional typed `proposal` extracted from the model reply.
 namespace auto.assistant
 
 @derive(std.Json)
@@ -16,6 +17,12 @@ pub struct DeltaEvent {
 pub struct DoneEvent {
     pub id: str,
     pub content: str,
+    pub proposal: Option<auto.model.Proposal> = .None,
+}
+
+@derive(std.Json)
+pub struct ProposalEvent {
+    pub proposal: auto.model.Proposal,
 }
 
 @derive(std.Json)
@@ -35,12 +42,32 @@ priv fn system_prompt(inspect: auto.model.Inspect) -> str {
         if !names.is_empty() { names.push(", ") }
         names.push(b.name.clone())
     }
-    "You are AUTO, a concise assistant for a personal dataflow project named ${inspect.project.name}. Boxes: $names. Answer briefly."
+    "You are AUTO, a concise assistant for a personal dataflow project named ${inspect.project.name}. Boxes: $names. Answer briefly. To propose a graph change, end with a line PROPOSAL: followed by JSON {\"kind\":\"add_box\"|\"update_box\"|\"add_edge\", ...}."
 }
 
 /// Format one SSE frame (`event` + `data`).
 pub fn sse_frame(event: str, data: str) -> str {
     "event: $event\ndata: $data\n\n"
+}
+
+/// Extract optional `PROPOSAL:{...}` line from model text. Returns (visible_text, payload).
+pub fn extract_proposal(text: str) -> (str, Option<std.json.Value>) {
+    let marker = "PROPOSAL:"
+    let idx = text.find(marker) catch { _ => return (text.clone(), .None) }
+    let before = text[0..idx].clone().trim()
+    let after = text[idx + marker.len()..text.len()].clone().trim()
+    // Take the first JSON object.
+    let start = after.find("{") catch { _ => return (text.clone(), .None) }
+    let slice = after[start..after.len()].clone()
+    let parsed = std.json.Value.parse(slice) catch { _ => return (text.clone(), .None) }
+    if !parsed.is_object() {
+        return (text.clone(), .None)
+    }
+    let kind = (parsed.get("kind") catch { _ => .Null }).as_str() ?? ""
+    if kind != "add_box" && kind != "update_box" && kind != "add_edge" {
+        return (text.clone(), .None)
+    }
+    (before.clone(), .Some(parsed))
 }
 
 /// Run one assistant turn and return a complete SSE body (turn/delta/done or error).
@@ -69,10 +96,21 @@ pub fn post_message_sse(project_id: str, tid: str, message: str, model: str) -> 
             return out
         }
     }
-    // Emit the reply as a single delta for Milestone 1 (stubs return full text).
-    out.push(sse_frame("delta", std.json.encode(DeltaEvent { text: reply.clone() })))
-    let saved = auto.store.add_message(tid, "assistant", reply)?
-    out.push(sse_frame("done", std.json.encode(DoneEvent { id: saved.id.clone(), content: reply.clone() })))
+    let (visible, maybe_payload) = extract_proposal(reply)
+    out.push(sse_frame("delta", std.json.encode(DeltaEvent { text: visible.clone() })))
+    let saved = auto.store.add_message(tid, "assistant", visible)?
+    let proposal_opt: Option<auto.model.Proposal> = .None
+    if maybe_payload is .Some(payload) {
+        let kind = (payload.get("kind") catch { _ => .Null }).as_str() ?? "add_box"
+        let created = auto.store.create_proposal(project_id, kind, payload, tid, saved.id)?
+        out.push(sse_frame("proposal", std.json.encode(ProposalEvent { proposal: created.clone() })))
+        proposal_opt = .Some(created)
+    }
+    out.push(sse_frame("done", std.json.encode(DoneEvent {
+        id: saved.id.clone(),
+        content: visible.clone(),
+        proposal: proposal_opt,
+    })))
     let _ = user
     let _ = turn_id
     out

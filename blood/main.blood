@@ -46,6 +46,7 @@ pub fn main() -> u8 {
                 sql.sqlite.Open(path, .{}),
                 http.DnsLookup,
                 http.ClientFetch(http.ClientFetchConfig.default()),
+                auto.fetch.Fetch.Live,
                 http.SseHub.Memory(http.SseHubConfig {}),
                 auto.api.Api.Live,
             } {

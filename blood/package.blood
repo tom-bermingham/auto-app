@@ -1,7 +1,7 @@
-/// AUTO Blood rewrite — Milestone 1 personal core (`/api/v2` + SSE).
+/// AUTO Blood rewrite — Milestone 2 personal core (`/api/v2` + SSE).
 Package {
     name: "auto"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "auto.main"
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
