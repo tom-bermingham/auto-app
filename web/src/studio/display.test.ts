@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { cursorSeq, execTone, primaryReading, publicationLines } from "./display";
+import {
+  attentionNote,
+  cursorSeq,
+  execTone,
+  primaryReading,
+  publicationLines,
+} from "./display";
 import type { BoxNode, Publication } from "../api/types";
 
 const box = (partial: Partial<BoxNode>): BoxNode => ({
@@ -26,6 +32,18 @@ describe("display helpers", () => {
     expect(execTone("running")).toBe("run");
   });
 
+  it("surfaces attention only on failure", () => {
+    expect(attentionNote(box({}))).toBeNull();
+    expect(
+      attentionNote(
+        box({ execution: { status: "failed", error: "Mill Bridge offline", summary: null } }),
+      ),
+    ).toBe("Offline");
+    expect(
+      attentionNote(box({ execution: { status: "failed", error: "bad number", summary: null } })),
+    ).toBe("Needs attention");
+  });
+
   it("reads Mill Bridge publication values", () => {
     const pubs: Publication[] = [
       {
@@ -49,6 +67,7 @@ describe("display helpers", () => {
     expect(primaryReading(feed, pubs)).toEqual({ label: "Mill Bridge", value: "0.92 m" });
     const lines = publicationLines(feed, pubs);
     expect(lines[0].slot).toBe("river.json");
-    expect(lines[0].lines.some((l) => l.includes("0.92 m"))).toBe(true);
+    expect(lines[0].lines.some((l) => l.includes("North Weir · 0.61 m"))).toBe(true);
+    expect(lines[0].lines.some((l) => l.includes("Mill Bridge · 0.92 m"))).toBe(true);
   });
 });

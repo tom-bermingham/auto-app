@@ -10,9 +10,7 @@ function outputsDisplay(box: BoxNode, pubs: Publication[]): string {
   if (box.app_id === "publish_files" && empty) {
     const lines = publicationLines(box, pubs);
     if (lines.length) {
-      return lines
-        .map((p) => `${p.slot}\n${p.lines.map((l) => `  ${l}`).join("\n")}`)
-        .join("\n");
+      return lines.map((p) => p.lines.join("\n")).join("\n");
     }
   }
   return JSON.stringify(raw, null, 2);
@@ -82,7 +80,7 @@ export function InlineEditor({
       try {
         config = JSON.parse(configText) as Record<string, unknown>;
       } catch {
-        throw new Error("Config must be valid JSON");
+        throw new Error("Settings must be valid JSON");
       }
       await onPatch({ name: name.trim() || box.name, config });
     } catch (e) {
@@ -129,10 +127,11 @@ export function InlineEditor({
             className="section-toggle"
             onClick={() => setConfigOpen((v) => !v)}
           >
-            Config <span>{configOpen ? "−" : "+"}</span>
+            Settings <span>{configOpen ? "−" : "+"}</span>
           </button>
           {configOpen && (
             <textarea
+              className="mono"
               value={configText}
               disabled={readOnly}
               onChange={(e) => setConfigText(e.target.value)}
@@ -178,14 +177,14 @@ export function InlineEditor({
         {box.execution?.error && <div className="err">{box.execution.error}</div>}
 
         <div className="sheet-section">
-          <h3>Outputs</h3>
-          <div className="outputs">
+          <h3>Output</h3>
+          <div className="outputs mono">
             {outputsDisplay(box, inspect.publications)}
           </div>
         </div>
 
         <div className="sheet-section">
-          <h3>Edges</h3>
+          <h3>Connections</h3>
           <ul className="edge-list">
             {[...edgesIn, ...edgesOut].map((e: Edge) => {
               const inbound = e.dst_box_id === box.id;
@@ -196,10 +195,10 @@ export function InlineEditor({
                 <li key={e.id}>
                   <span>
                     {inbound ? "←" : "→"} {other?.name || "?"}{" "}
-                    <code>
+                    <span className="edge-meta">
                       {e.alias}
                       {e.filename ? ` · ${e.filename}` : ""}
-                    </code>
+                    </span>
                   </span>
                   {!readOnly && (
                     <button type="button" onClick={() => void onDeleteEdge(e.id)}>
@@ -217,7 +216,7 @@ export function InlineEditor({
 
         {!readOnly && others.length > 0 && (
           <div className="sheet-section">
-            <h3>Connect out</h3>
+            <h3>Connect</h3>
             <label>
               Target
               <select value={targetId} onChange={(e) => setTargetId(e.target.value)}>
@@ -254,7 +253,7 @@ export function InlineEditor({
                   })
                 }
               >
-                Add edge
+                Add connection
               </button>
             </div>
           </div>

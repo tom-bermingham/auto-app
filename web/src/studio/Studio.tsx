@@ -14,10 +14,9 @@ import {
 import {
   NODE_H,
   NODE_W,
-  appLabel,
+  attentionNote,
   cursorSeq,
   execTone,
-  formatSeq,
   primaryReading,
   publicationLines,
 } from "./display";
@@ -28,14 +27,18 @@ import { TimeRuler } from "./TimeRuler";
 
 const SHEET_W = 320;
 
+/** Organic cubic with a soft vertical lift so links feel alive, not wireframe. */
 function edgePath(
   x1: number,
   y1: number,
   x2: number,
   y2: number,
 ): string {
-  const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
-  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+  const dx = Math.max(56, Math.abs(x2 - x1) * 0.48);
+  const lift = Math.min(36, Math.abs(y2 - y1) * 0.18 + 10);
+  const midY = (y1 + y2) / 2;
+  const bend = y2 >= y1 ? -lift : lift;
+  return `M ${x1} ${y1} C ${x1 + dx} ${y1 + bend * 0.35}, ${x2 - dx} ${midY + bend}, ${x2} ${y2}`;
 }
 
 /** Nudge camera so a world-space box stays inside the visible stage. */
@@ -410,12 +413,12 @@ export default function Studio() {
         <div className="home">
           <div className="home-panel">
             <Brand />
-            <h1>Spatial studio</h1>
-            <p>Open a project. Instruments, edges, and publications live on one continuous canvas.</p>
+            <h1>Open a project</h1>
+            <p>Instruments and live readings share one calm canvas.</p>
             <div className="home-actions">
               <button type="button" onClick={() => void createProject("river-levels")}>
                 <strong>River levels</strong>
-                <span>seeded</span>
+                <span>example</span>
               </button>
               <button type="button" onClick={() => void createProject("")}>
                 <strong>Blank project</strong>
@@ -427,9 +430,7 @@ export default function Studio() {
                 {projects.map((p) => (
                   <button key={p.id} type="button" onClick={() => setProjectId(p.id)}>
                     <span>{p.name}</span>
-                    <span className="mono" style={{ color: "var(--mute)", fontSize: 11 }}>
-                      {p.slug}
-                    </span>
+                    <span className="muted">{p.slug}</span>
                   </button>
                 ))}
               </div>
@@ -454,15 +455,6 @@ export default function Studio() {
         />
       </div>
       <div className="top-actions">
-        <div className={`live-pill${isScrubbing ? " is-hist" : ""}`}>
-          <span className="dot" />
-          <span className="mono">{formatSeq(viewCursor)}</span>
-          {isScrubbing && (
-            <button type="button" onClick={goLive}>
-              Live
-            </button>
-          )}
-        </div>
         <button
           type="button"
           className={`ghost-btn${sheetMode === "assistant" ? " is-on" : ""}`}
@@ -471,12 +463,13 @@ export default function Studio() {
             else openAssistant();
           }}
         >
-          Assistant
+          Ask
         </button>
         {!isScrubbing && (
           <button
             type="button"
             className="ghost-btn"
+            aria-label="New instrument"
             onClick={() =>
               setAddMenu({
                 x: viewport.w / 2,
@@ -486,7 +479,7 @@ export default function Studio() {
               })
             }
           >
-            Add box
+            +
           </button>
         )}
       </div>
@@ -539,6 +532,7 @@ export default function Studio() {
 
             {inspect.boxes.map((box) => {
               const tone = execTone(box.execution?.status || "");
+              const note = attentionNote(box);
               const reading = primaryReading(box, inspect.publications);
               const pubs =
                 box.app_id === "publish_files"
@@ -557,30 +551,24 @@ export default function Studio() {
                 >
                   <div className="node-port in" />
                   <div className="node-port out" />
-                  <div className="node-kicker">
-                    <span className="node-app">{appLabel(box.app_id)}</span>
-                    <span className="node-status mono">
-                      {box.execution?.status || "idle"}
-                    </span>
+                  <div className="node-head">
+                    <h2 className="node-name">{box.name}</h2>
+                    {note && <span className="node-note">{note}</span>}
                   </div>
-                  <h2 className="node-name">{box.name}</h2>
                   {pubs.length > 0 ? (
                     <div className="node-pubs">
-                      {pubs.map((p) => (
-                        <div key={p.slot}>
-                          <div className="slot">{p.slot}</div>
-                          {p.lines.map((line) => (
-                            <div key={line} className="line">
-                              {line}
-                            </div>
-                          ))}
-                        </div>
-                      ))}
+                      {pubs.flatMap((p) =>
+                        p.lines.map((line) => (
+                          <div key={`${p.slot}-${line}`} className="line">
+                            {line}
+                          </div>
+                        )),
+                      )}
                     </div>
                   ) : reading ? (
                     <div className="node-reading">
                       <span className="label">{reading.label}</span>
-                      <span className="value">{reading.value}</span>
+                      <span className="value reading-value">{reading.value}</span>
                     </div>
                   ) : null}
                 </div>

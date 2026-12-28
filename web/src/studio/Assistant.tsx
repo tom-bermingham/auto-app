@@ -117,8 +117,8 @@ export function Assistant({
     <div className="side-sheet-body" aria-label="Assistant">
       <div className="side-sheet-head">
         <div>
-          <span className="side-sheet-kicker">Thread</span>
-          <h2>Assistant</h2>
+          <span className="side-sheet-kicker">Conversation</span>
+          <h2>Ask</h2>
         </div>
         <button type="button" className="sheet-close" onClick={onClose}>
           Close
@@ -135,13 +135,13 @@ export function Assistant({
             key={m.id}
             className={`bubble ${m.role === "user" ? "user" : "assistant"}`}
           >
-            <span className="role">{m.role}</span>
+            <span className="role">{m.role === "user" ? "You" : "AUTO"}</span>
             <div className="bubble-text">{m.content}</div>
           </div>
         ))}
         {streaming && (
           <div className="bubble assistant">
-            <span className="role">assistant</span>
+            <span className="role">AUTO</span>
             <div className="bubble-text">{streaming}</div>
           </div>
         )}

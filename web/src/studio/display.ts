@@ -1,7 +1,7 @@
 import type { BoxNode, Publication } from "../api/types";
 
-export const NODE_W = 220;
-export const NODE_H = 96;
+export const NODE_W = 228;
+export const NODE_H = 104;
 
 export function appLabel(appId: string): string {
   switch (appId) {
@@ -26,6 +26,15 @@ export function execTone(status: string): "idle" | "ok" | "fail" | "run" {
   return "idle";
 }
 
+/** Quiet human note only when something needs attention. Healthy = no label. */
+export function attentionNote(box: BoxNode): string | null {
+  const tone = execTone(box.execution?.status || "");
+  if (tone !== "fail") return null;
+  const err = (box.execution?.error || "").toLowerCase();
+  if (/offline/.test(err)) return "Offline";
+  return "Needs attention";
+}
+
 type Reading = { label: string; value: string };
 
 function fmtMetres(n: number): string {
@@ -45,7 +54,10 @@ function rowReading(
     if (typeof raw === "number") {
       return {
         label: opts.label,
-        value: opts.field === "m" || opts.field === "cm" ? fmtMetres(opts.field === "cm" ? raw / 100 : raw) : String(raw),
+        value:
+          opts.field === "m" || opts.field === "cm"
+            ? fmtMetres(opts.field === "cm" ? raw / 100 : raw)
+            : String(raw),
       };
     }
     if (typeof raw === "string") {
@@ -111,7 +123,7 @@ export function primaryReading(box: BoxNode, pubs: Publication[]): Reading | nul
   return null;
 }
 
-/** Compact publication lines for a publish box. */
+/** Compact publication lines for a publish box (content only — no raw filenames). */
 export function publicationLines(box: BoxNode, pubs: Publication[]): { slot: string; lines: string[] }[] {
   const mine = pubs.filter((p) => p.box_id === box.id);
   const list = mine.length ? mine : box.app_id === "publish_files" ? pubs : [];
@@ -122,7 +134,7 @@ export function publicationLines(box: BoxNode, pubs: Publication[]): { slot: str
         if (!row || typeof row !== "object") continue;
         const r = row as Record<string, unknown>;
         if (typeof r.name === "string" && typeof r.m === "number") {
-          lines.push(`${r.name}  ${fmtMetres(r.m)}`);
+          lines.push(`${r.name} · ${fmtMetres(r.m)}`);
         } else {
           lines.push(JSON.stringify(row));
         }
@@ -149,6 +161,16 @@ export function shortTime(ms: number): string {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
+    hour12: false,
+  });
+}
+
+/** Soft clock for the single active ruler label. */
+export function quietTime(ms: number): string {
+  if (!ms) return "";
+  return new Date(ms).toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
     hour12: false,
   });
 }

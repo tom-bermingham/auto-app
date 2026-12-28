@@ -89,11 +89,26 @@ await page.waitForTimeout(700);
 await page.keyboard.press("Escape");
 await page.waitForTimeout(200);
 
+// Surface must not show git cursors or tech stamps
+const liveBody = await page.locator(".studio").innerText();
+if (/main@\d+/.test(liveBody)) {
+  throw new Error(`surface still shows git cursor:\n${liveBody.slice(0, 500)}`);
+}
+if (/\bCURSOR\b/.test(liveBody)) {
+  throw new Error("surface still shows CURSOR label");
+}
+if (/\b(TABLE|FETCH|TRANSFORM|PUBLISH)\b/.test(liveBody)) {
+  throw new Error(`surface still shows uppercase app badges:\n${liveBody.slice(0, 500)}`);
+}
+if (/\bsucceeded\b/i.test(liveBody)) {
+  throw new Error("healthy nodes still stamp succeeded");
+}
+
 await page.screenshot({
-  path: `${OUT}/studio-river-levels-live.png`,
+  path: `${OUT}/studio-organic-live.png`,
   type: "png",
 });
-console.log("shot studio-river-levels-live.png");
+console.log("shot studio-organic-live.png");
 
 // Project pill must not show random slug
 const pill = await page.locator(".project-switch > button").innerText();
@@ -111,17 +126,20 @@ if (/FETCH_DATA|PUBLISH_FILES|Project [a-f0-9]{8}/.test(sheetText)) {
   throw new Error(`sheet copy unclean:\n${sheetText.slice(0, 400)}`);
 }
 if (!/Publish/i.test(sheetText)) throw new Error("expected clean Publish label");
-if (!/river\.json/i.test(sheetText) && !/0\.96/.test(sheetText)) {
-  throw new Error("expected publication content in outputs for publish box");
+if (!/Settings|Output|Connections/i.test(sheetText)) {
+  throw new Error(`expected calm sheet labels:\n${sheetText.slice(0, 400)}`);
+}
+if (!/0\.96/.test(sheetText) && !/Mill Bridge/.test(sheetText)) {
+  throw new Error("expected publication content in output for publish box");
 }
 // Convert node must remain visible (not covered)
 const convert = page.locator(".node", { hasText: "Convert" }).first();
 await convert.waitFor({ state: "visible" });
 await page.screenshot({
-  path: `${OUT}/studio-inline-editor.png`,
+  path: `${OUT}/studio-organic-sheet.png`,
   type: "png",
 });
-console.log("shot studio-inline-editor.png");
+console.log("shot studio-organic-sheet.png");
 
 // Scrub to failure — close sheet first so DAG is fully visible
 await page.keyboard.press("Escape");
@@ -139,18 +157,26 @@ await page.mouse.click(box.x + (box.width * failPct) / 100, box.y + box.height /
 await page.waitForTimeout(900);
 const rulerMeta = await page.locator(".ruler-meta .v").innerText();
 console.log("ruler summary:", rulerMeta);
-if (!/main@\d+/.test(rulerMeta)) throw new Error("ruler missing cursor summary");
+if (/main@\d+/.test(rulerMeta)) throw new Error(`ruler still shows git cursor: ${rulerMeta}`);
+if (!/Earlier|failed|Convert/i.test(rulerMeta)) {
+  throw new Error(`expected human scrub summary, got: ${rulerMeta}`);
+}
+// Publication should preserve 0.92 during failed scrub
+const scrubBody = await page.locator(".studio-world").innerText();
+if (!/0\.92/.test(scrubBody)) {
+  throw new Error(`scrub view missing preserved 0.92 m:\n${scrubBody.slice(0, 400)}`);
+}
 await page.screenshot({
-  path: `${OUT}/studio-time-ruler-scrub.png`,
+  path: `${OUT}/studio-organic-scrub.png`,
   type: "png",
 });
-console.log("shot studio-time-ruler-scrub.png");
+console.log("shot studio-organic-scrub.png");
 
-await page.getByRole("button", { name: "Live head" }).click();
+await page.getByRole("button", { name: /Return to live|Now/i }).click();
 await page.waitForTimeout(400);
 
 // Assistant sheet (exclusive — no box editor)
-await page.getByRole("button", { name: "Assistant" }).click();
+await page.getByRole("button", { name: "Ask" }).click();
 await page.waitForSelector(".side-sheet", { timeout: 5000 });
 await page.waitForTimeout(300);
 if (await page.locator(".side-sheet .side-sheet-kicker", { hasText: "Publish" }).count()) {
@@ -166,10 +192,10 @@ if (/enRouter/.test(assist) && !/OpenRouter/.test(assist)) {
 }
 console.log("assistant thread sample:", assist.slice(0, 120));
 await page.screenshot({
-  path: `${OUT}/studio-assistant.png`,
+  path: `${OUT}/studio-organic-assistant.png`,
   type: "png",
 });
-console.log("shot studio-assistant.png");
+console.log("shot studio-organic-assistant.png");
 
 const thread = await api(`/projects/${project.id}/threads`, "POST", { title: "Ask" });
 console.log("thread", thread.id);
