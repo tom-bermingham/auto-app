@@ -15,6 +15,9 @@ import {
   humanizeEventMessage,
   humanizeFieldLabel,
   intermediaryDetail,
+  isCompactZoom,
+  makeSessionHistoryEntry,
+  mergeBoxHistoryEntries,
   primaryContent,
   primaryReading,
   proposalPlainLanguage,
@@ -23,8 +26,14 @@ import {
   roleDetail,
   statusErrorPill,
   variationDelta,
+  ZOOM_COMPRESS,
 } from "./display";
 import type { BoxNode, Edge, Publication } from "../api/types";
+import {
+  clearSessionBoxHistory,
+  getSessionBoxHistory,
+  trackBoxHistoryValue,
+} from "./boxHistorySession";
 
 const box = (partial: Partial<BoxNode>): BoxNode => ({
   id: "b1",
@@ -112,13 +121,24 @@ describe("display helpers", () => {
   });
 
   it("smooths intermediary detail across zoom", () => {
-    expect(intermediaryDetail(0.7)).toBe(0);
+    expect(ZOOM_COMPRESS).toBe(0.65);
+    expect(intermediaryDetail(0.5)).toBe(0);
+    expect(intermediaryDetail(0.64)).toBe(0);
+    expect(intermediaryDetail(0.82)).toBe(1);
     expect(intermediaryDetail(1.2)).toBe(1);
-    const mid = intermediaryDetail(0.95);
+    const mid = intermediaryDetail(0.7);
     expect(mid).toBeGreaterThan(0.2);
     expect(mid).toBeLessThan(0.9);
     expect(roleDetail("input", 0.5)).toBe(1);
     expect(roleDetail("output", 0.5)).toBe(1);
+  });
+
+  it("keeps full instruments at default fit zoom; compact only below 0.65", () => {
+    expect(isCompactZoom(0.64)).toBe(true);
+    expect(isCompactZoom(0.65)).toBe(false);
+    expect(isCompactZoom(0.7)).toBe(false);
+    expect(isCompactZoom(0.82)).toBe(false);
+    expect(isCompactZoom(0.9)).toBe(false);
   });
 
   it("renders Stations as a mini table", () => {
@@ -417,6 +437,45 @@ describe("display helpers", () => {
     const fields = historySnapshotFields(newer);
     expect(fields.some((f) => f.label.startsWith("Min temp"))).toBe(true);
     expect(fields.find((f) => f.label.startsWith("Min temp"))?.value).toBe("17");
+  });
+
+  it("merges server history with session snapshots and dedupes by value", () => {
+    const six = Array.from({ length: 6 }, (_, i) => ({ hour: `${8 + i}:00` }));
+    const two = six.slice(0, 2);
+    const server = [
+      makeSessionHistoryEntry(two, { seq: 12, timestamp: 2_000, status: "succeeded" }),
+    ];
+    // Server already has the new value; session still holds the pre-recompute snapshot.
+    const session = [
+      makeSessionHistoryEntry(two, { seq: -1, timestamp: 1_900, status: "succeeded" }),
+      makeSessionHistoryEntry(six, { seq: -2, timestamp: 1_000, status: "succeeded" }),
+    ];
+    const merged = mergeBoxHistoryEntries(server, session);
+    expect(merged).toHaveLength(2);
+    expect(merged[0].seq).toBe(12); // server row wins over session duplicate
+    expect(merged[1].value).toEqual(six);
+    expect(historySnapshotDiff(merged[0].value, merged[1].value)).toBe("6 → 2 items");
+  });
+
+  it("tracks reactive downstream value changes in the session history trail", () => {
+    clearSessionBoxHistory();
+    const boxId = "comfort-windows";
+    const six = Array.from({ length: 6 }, (_, i) => ({ hour: `${8 + i}:00` }));
+    const two = six.slice(0, 2);
+
+    trackBoxHistoryValue(boxId, six, { timestamp: 1_000 });
+    trackBoxHistoryValue(boxId, six, { timestamp: 1_100 }); // no-op same value
+    trackBoxHistoryValue(boxId, two, { timestamp: 2_000 });
+
+    const trail = getSessionBoxHistory(boxId);
+    expect(trail).toHaveLength(2);
+    expect(historySnapshotDiff(trail[0].value, trail[1].value)).toBe("6 → 2 items");
+
+    // Empty server history still surfaces the session trail (no dead end).
+    const merged = mergeBoxHistoryEntries([], trail);
+    expect(merged).toHaveLength(2);
+    expect(historySnapshotDiff(merged[0].value, merged[1].value)).toBe("6 → 2 items");
+    clearSessionBoxHistory(boxId);
   });
 
   it("renders a calm AI-not-connected status pill", () => {

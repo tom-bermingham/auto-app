@@ -1,13 +1,24 @@
-import type { BoxNode, Edge, ExampleId, Publication, PurposeDef } from "../api/types";
+import type {
+  BoxHistoryEntry,
+  BoxNode,
+  Edge,
+  ExampleId,
+  Publication,
+  PurposeDef,
+} from "../api/types";
 import { APP_CATALOG, exampleLabel } from "../api/types";
 
 export const NODE_W = 280;
 export const NODE_H = 168;
 export const NODE_H_COMPACT = 72;
 
-/** Semantic zoom: below this, intermediaries compress; above, they expand. */
-export const ZOOM_COMPRESS = 0.85;
-export const ZOOM_EXPAND = 1.05;
+/**
+ * Semantic zoom: intermediaries go compact below this zoom.
+ * Default fit (~70%–90%, typically ~82%) stays above so full instruments render.
+ */
+export const ZOOM_COMPRESS = 0.65;
+/** Above this zoom, intermediary detail is fully expanded. */
+export const ZOOM_EXPAND = 0.78;
 
 export type BoxRole = "input" | "output" | "intermediary";
 
@@ -471,6 +482,61 @@ export function variationDelta(
   return `${mine.label} · ${unit} than ${otherTitle}`;
 }
 
+function historyValueKey(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "null";
+  } catch {
+    return "unserializable";
+  }
+}
+
+/** Build a client-side history snapshot for the in-session trail. */
+export function makeSessionHistoryEntry(
+  value: unknown,
+  opts?: { status?: string; timestamp?: number; seq?: number; error?: string },
+): BoxHistoryEntry {
+  const timestamp = opts?.timestamp ?? Date.now();
+  return {
+    // Negative seq avoids colliding with authoritative server sequence numbers.
+    seq: opts?.seq ?? -timestamp,
+    timestamp,
+    status: opts?.status || "succeeded",
+    value,
+    ...(opts?.error ? { error: opts.error } : {}),
+  };
+}
+
+/**
+ * Merge server box history with in-session snapshots.
+ * Server rows win on conflicts; session fills gaps (e.g. reactive downstream
+ * recomputes that the backend has not yet recorded as separate history entries).
+ * Newest-first; deduped by seq (server) and by value fingerprint.
+ */
+export function mergeBoxHistoryEntries(
+  server: BoxHistoryEntry[],
+  session: BoxHistoryEntry[],
+): BoxHistoryEntry[] {
+  const out: BoxHistoryEntry[] = [];
+  const seenSeq = new Set<number>();
+  const seenValue = new Set<string>();
+
+  const push = (entry: BoxHistoryEntry) => {
+    if (entry.seq > 0) {
+      if (seenSeq.has(entry.seq)) return;
+      seenSeq.add(entry.seq);
+    }
+    const vk = historyValueKey(entry.value);
+    if (seenValue.has(vk)) return;
+    seenValue.add(vk);
+    out.push(entry);
+  };
+
+  for (const e of server) push(e);
+  for (const e of session) push(e);
+  out.sort((a, b) => b.timestamp - a.timestamp || b.seq - a.seq);
+  return out;
+}
+
 /** Concise plain-English diff between a history snapshot and the older one. */
 export function historySnapshotDiff(
   newer: unknown,
@@ -743,11 +809,16 @@ export function classifyRole(
 
 /** Smooth 0→1 detail for intermediaries from continuous zoom (no abrupt jump). */
 export function intermediaryDetail(zoom: number): number {
-  if (zoom <= ZOOM_COMPRESS) return 0;
+  if (zoom < ZOOM_COMPRESS) return 0;
   if (zoom >= ZOOM_EXPAND) return 1;
   const t = (zoom - ZOOM_COMPRESS) / (ZOOM_EXPAND - ZOOM_COMPRESS);
   // smoothstep
   return t * t * (3 - 2 * t);
+}
+
+/** Compact overview mode when zoomed out below the compress threshold. */
+export function isCompactZoom(zoom: number): boolean {
+  return zoom < ZOOM_COMPRESS;
 }
 
 export function roleDetail(role: BoxRole, zoom: number): number {

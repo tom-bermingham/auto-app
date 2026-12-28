@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { BoxHistoryEntry, BoxNode, Inspect, PurposeDef } from "../api/types";
 import { APP_CATALOG } from "../api/types";
@@ -10,6 +10,7 @@ import {
   historySnapshotFields,
   humanizeBoxTitle,
   humanizeFieldLabel,
+  mergeBoxHistoryEntries,
   purposeOf,
   publicationLines,
   shortTime,
@@ -17,6 +18,7 @@ import {
   transformSummary,
   variationDelta,
 } from "./display";
+import { getSessionBoxHistory } from "./boxHistorySession";
 import { PurposeIcon } from "./PurposeIcon";
 
 function outputsDisplay(box: BoxNode, pubs: Inspect["publications"]): string {
@@ -404,24 +406,48 @@ export function InlineEditor({
     };
   }, []);
 
+  const boxUpdatedAt = useMemo(() => {
+    return inspect.publications
+      .filter((p) => p.box_id === box.id)
+      .reduce((m, p) => Math.max(m, p.updated_at_ms || 0), 0);
+  }, [inspect.publications, box.id]);
+
+  const valueFingerprint = useMemo(() => {
+    try {
+      return JSON.stringify(box.value ?? null);
+    } catch {
+      return String(box.value);
+    }
+  }, [box.value]);
+
   const loadHistory = async () => {
     setHistLoading(true);
     setHistErr("");
     try {
       const hist = await api.boxHistory(projectId, box.id, 25);
-      setHistEntries(hist.entries || []);
+      setHistEntries(
+        mergeBoxHistoryEntries(hist.entries || [], getSessionBoxHistory(box.id)),
+      );
     } catch (e) {
-      setHistErr(e instanceof Error ? e.message : String(e));
+      // Still surface the in-session trail when the server history call fails.
+      const merged = mergeBoxHistoryEntries([], getSessionBoxHistory(box.id));
+      setHistEntries(merged);
+      if (!merged.length) {
+        setHistErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setHistLoading(false);
     }
   };
 
+  // Refetch whenever the selected box's value or publication clock changes —
+  // not only when selectedBoxId changes — so reactive downstream recomputes
+  // show up in History immediately.
   useEffect(() => {
     if (!historyOpen) return;
     void loadHistory();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyOpen, box.id, projectId]);
+  }, [historyOpen, box.id, projectId, valueFingerprint, boxUpdatedAt]);
 
   const saveAdvancedJson = async () => {
     setBusy(true);

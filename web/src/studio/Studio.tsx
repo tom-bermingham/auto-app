@@ -44,12 +44,14 @@ import {
   formConfigWithValues,
   formFieldValues,
   humanizeBoxTitle,
+  isCompactZoom,
+  primaryContent,
   purposeOf,
-  roleDetail,
   statusErrorPill,
   transformSummary,
   variationDelta,
 } from "./display";
+import { trackBoxHistoryValue } from "./boxHistorySession";
 import { Assistant } from "./Assistant";
 import { BoxSurfaceView } from "./BoxSurface";
 import { ExactDataModal } from "./ExactData";
@@ -59,7 +61,7 @@ import { PurposeIcon } from "./PurposeIcon";
 import { TimeRuler } from "./TimeRuler";
 
 const SHEET_W = 320;
-/** Prefer overview zoom so intermediaries start compressed. */
+/** Default fit zoom — full visual instruments (compact only below 65%). */
 const OVERVIEW_MAX_ZOOM = 0.82;
 /** Click vs drag: movement beyond this (screen px) counts as a drag. */
 const DRAG_THRESHOLD_PX = 4;
@@ -112,7 +114,7 @@ function boxHeight(
   zoom: number,
 ): number {
   const role = classifyRole(box, edges, pubs);
-  return role === "intermediary" && roleDetail(role, zoom) < 0.35 ? NODE_H_COMPACT : NODE_H;
+  return role === "intermediary" && isCompactZoom(zoom) ? NODE_H_COMPACT : NODE_H;
 }
 
 /** Nudge camera so a world-space box stays inside the visible stage. */
@@ -432,7 +434,21 @@ export default function Studio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  // Fit camera once per project load — overview zoom compresses intermediaries
+  // Keep an in-session history trail for every box so reactive downstream
+  // recomputes remain inspectable even when /history has no separate entry yet.
+  useEffect(() => {
+    if (!inspect) return;
+    for (const box of inspect.boxes) {
+      const pubs = inspect.publications.filter((p) => p.box_id === box.id);
+      const updatedAt = pubs.reduce((m, p) => Math.max(m, p.updated_at_ms || 0), 0);
+      trackBoxHistoryValue(box.id, primaryContent(box, inspect.publications), {
+        status: box.execution?.status || "succeeded",
+        timestamp: updatedAt || Date.now(),
+      });
+    }
+  }, [inspect]);
+
+  // Fit camera once per project load — default fit keeps full instruments visible
   useEffect(() => {
     if (!inspect || !projectId || fittedFor === projectId) return;
     if (!inspect.boxes.length) {
@@ -1219,7 +1235,11 @@ export default function Studio() {
               const tone = execTone(box.execution?.status || "");
               const errPill = statusErrorPill(box);
               const role = classifyRole(box, inspect.edges, inspect.publications);
-              const detail = roleDetail(role, camera.zoom);
+              const compact =
+                role === "intermediary" && isCompactZoom(camera.zoom);
+              // Above the compact threshold, force full detail so instruments
+              // (allocation bar, gauges, hour pills) are never clipped at fit zoom.
+              const detail = compact ? 0 : 1;
               const purpose = purposeOf(box.app_id);
               const surface = boxSurface(
                 box,
@@ -1232,7 +1252,6 @@ export default function Studio() {
               const exact = exactView(box, inspect.publications);
               const delta = variationDelta(box, inspect.boxes, inspect.publications);
               const isRunning = runningIds.has(box.id) || tone === "run";
-              const compact = role === "intermediary" && detail < 0.55;
               const isStale = box.stale === true;
               const seriesHover =
                 surface.kind === "series" &&
@@ -1395,13 +1414,13 @@ export default function Studio() {
                     {delta && <p className="variation-delta">{delta}</p>}
                   </div>
 
-                  <div className="node-compact-cue" aria-hidden={detail > 0.55}>
+                  <div className="node-compact-cue" aria-hidden={!compact}>
                     <span className="reading-value">{cue}</span>
                   </div>
 
                   <div
                     className={`node-preview${surface.kind === "form" || surface.kind === "hour_status" || seriesHover ? " is-interactive" : ""}`}
-                    aria-hidden={detail < 0.2}
+                    aria-hidden={compact}
                   >
                     {summary && role === "intermediary" && (
                       <p className="node-summary">{summary}</p>
@@ -1553,6 +1572,16 @@ export default function Studio() {
           view={exactView(exactBox, inspect.publications)}
           projectId={projectId}
           boxId={exactBox.id}
+          valueFingerprint={(() => {
+            try {
+              return JSON.stringify(exactBox.value ?? null);
+            } catch {
+              return String(exactBox.value);
+            }
+          })()}
+          updatedAt={inspect.publications
+            .filter((p) => p.box_id === exactBox.id)
+            .reduce((m, p) => Math.max(m, p.updated_at_ms || 0), 0)}
           onClose={() => setExactBoxId(null)}
         />
       )}
