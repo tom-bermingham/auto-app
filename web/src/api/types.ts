@@ -1,4 +1,4 @@
-/** Types matching blood/CONTRACT.md Milestone 2. */
+/** Types matching blood/CONTRACT.md Milestone 3. */
 
 export type ProjectSummary = {
   id: string;
@@ -26,6 +26,10 @@ export type BoxNode = {
   config: Record<string, unknown>;
   execution: BoxExec;
   outputs: Record<string, unknown>;
+  /** Primary current output (first output file). */
+  value?: unknown;
+  /** Last successful primary value — preserved across errors. */
+  last_good_value?: unknown;
 };
 
 export type Edge = {
@@ -49,6 +53,11 @@ export type Inspect = {
   edges: Edge[];
   publications: Publication[];
   cursor: string;
+};
+
+export type RunResult = {
+  run: BoxNode;
+  inspect: Inspect;
 };
 
 export type HistoryEvent = {
@@ -80,9 +89,41 @@ export type ThreadDetail = {
   messages: ThreadMessage[];
 };
 
+export type ExampleInfo = {
+  id: string;
+  name: string;
+  tagline: string;
+  description: string;
+  box_count: number;
+};
+
+export type ExamplesResponse = {
+  examples: ExampleInfo[];
+};
+
+export type Proposal = {
+  id: string;
+  project_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  status: string;
+  thread_id?: string;
+  message_id?: string;
+  created_at_ms: number;
+  applied_at_ms?: number;
+};
+
+export type ExampleId =
+  | ""
+  | "coast-weather"
+  | "portfolio-pulse"
+  | "culture-radar"
+  | "river-levels"
+  | "northeast";
+
 export type CreateProjectBody = {
   name: string;
-  example?: "" | "river-levels";
+  example?: ExampleId;
 };
 
 export type CreateBoxBody = {
@@ -108,19 +149,32 @@ export type CreateEdgeBody = {
 };
 
 /** Quiet human purposes — never loud uppercase tech badges. */
+export type PurposeIconId =
+  | "table"
+  | "fetch"
+  | "transform"
+  | "publish"
+  | "form"
+  | "ai"
+  | "search"
+  | "timer";
+
 export type PurposeDef = {
   id: string;
   label: string;
   hint: string;
-  icon: "table" | "fetch" | "transform" | "publish" | "form" | "ai" | "timer";
+  icon: PurposeIconId;
 };
 
+/** Milestone 2/3 purposes in plain English. */
 export const APP_CATALOG: PurposeDef[] = [
   { id: "asset_table", label: "Table", hint: "Named rows you keep on hand", icon: "table" },
-  { id: "fetch_data", label: "Fetch", hint: "Bring in remote or sample readings", icon: "fetch" },
   { id: "input_form", label: "Form", hint: "Collect a small set of fields", icon: "form" },
+  { id: "fetch_data", label: "Fetch", hint: "Bring in remote or sample readings", icon: "fetch" },
   { id: "transform_data", label: "Transform", hint: "Reshape what flows through", icon: "transform" },
   { id: "ai_prompt", label: "AI", hint: "Ask a model over your inputs", icon: "ai" },
+  { id: "ai_search", label: "Search", hint: "Search across upstream rows", icon: "search" },
+  { id: "timer", label: "Timer", hint: "Tick on a quiet schedule", icon: "timer" },
   { id: "publish_files", label: "Publish", hint: "Share a stable living result", icon: "publish" },
 ];
 
@@ -145,8 +199,26 @@ export function defaultConfigFor(appId: string): Record<string, unknown> {
     case "timer":
       return { interval_sec: 60, label: "Timer" };
     case "asset_table":
+    case "data_table":
       return { rows: [] };
     default:
       return {};
+  }
+}
+
+export function exampleLabel(id: ExampleId): string {
+  switch (id) {
+    case "coast-weather":
+      return "Coast & Weather";
+    case "portfolio-pulse":
+      return "Portfolio Pulse";
+    case "culture-radar":
+      return "Reading & Culture Radar";
+    case "river-levels":
+      return "River levels";
+    case "northeast":
+      return "Northeast leases";
+    default:
+      return "Untitled";
   }
 }

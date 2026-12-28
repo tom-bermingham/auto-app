@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import type { BoxNode, Edge, Inspect, PurposeDef } from "../api/types";
 import { APP_CATALOG } from "../api/types";
-import { exactView, purposeOf, publicationLines, transformSummary } from "./display";
+import {
+  exactView,
+  formFieldValues,
+  purposeOf,
+  publicationLines,
+  transformSummary,
+} from "./display";
 import { PurposeIcon } from "./PurposeIcon";
 
 function outputsDisplay(box: BoxNode, pubs: Inspect["publications"]): string {
@@ -15,7 +21,18 @@ function outputsDisplay(box: BoxNode, pubs: Inspect["publications"]): string {
       return lines.map((p) => p.lines.join("\n")).join("\n");
     }
   }
+  if (box.value != null) {
+    return JSON.stringify(
+      { value: box.value, last_good_value: box.last_good_value ?? null, outputs: raw },
+      null,
+      2,
+    );
+  }
   return JSON.stringify(raw, null, 2);
+}
+
+function fieldLabel(name: string): string {
+  return name.replace(/_/g, " ");
 }
 
 export function InlineEditor({
@@ -36,7 +53,7 @@ export function InlineEditor({
   readOnly: boolean;
   onClose: () => void;
   onPatch: (body: { name?: string; config?: Record<string, unknown> }) => Promise<void>;
-  onRun: () => Promise<void>;
+  onRun: (body?: Record<string, unknown>) => Promise<void>;
   onDelete: () => Promise<void>;
   onDeleteEdge: (edgeId: string) => Promise<void>;
   onConnect: (body: {
@@ -59,10 +76,20 @@ export function InlineEditor({
   const [alias, setAlias] = useState("in");
   const [filename, setFilename] = useState("");
   const [targetId, setTargetId] = useState("");
+  const [fields, setFields] = useState<Record<string, string>>(() => {
+    const vals = formFieldValues(box);
+    return Object.fromEntries(
+      Object.entries(vals).map(([k, v]) => [k, String(v)]),
+    );
+  });
 
   const purpose = purposeOf(box.app_id);
   const exact = exactView(box, inspect.publications);
   const summary = transformSummary(box);
+  const isForm = box.app_id === "input_form";
+  const fieldDefs = Array.isArray(box.config?.fields)
+    ? (box.config.fields as { name?: string; type?: string }[])
+    : [];
 
   useEffect(() => {
     setName(box.name);
@@ -70,7 +97,11 @@ export function InlineEditor({
     setErr("");
     setConfigOpen(false);
     setPurposeOpen(false);
-  }, [box.id, box.name, box.config, box.app_id]);
+    const vals = formFieldValues(box);
+    setFields(
+      Object.fromEntries(Object.entries(vals).map(([k, v]) => [k, String(v)])),
+    );
+  }, [box.id, box.name, box.config, box.app_id, box.value, box.outputs]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -95,6 +126,36 @@ export function InlineEditor({
         throw new Error("Settings must be valid JSON");
       }
       await onPatch({ name: name.trim() || box.name, config });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runForm = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const body: Record<string, unknown> = { propagate: true };
+      for (const def of fieldDefs) {
+        const key = def.name;
+        if (!key) continue;
+        const raw = fields[key] ?? "";
+        if (def.type === "number") {
+          const n = Number(raw);
+          body[key] = Number.isFinite(n) ? n : 0;
+        } else {
+          body[key] = raw;
+        }
+      }
+      // Also include any extra keys present in the field map
+      for (const [k, v] of Object.entries(fields)) {
+        if (k in body) continue;
+        const asNum = Number(v);
+        body[k] = v !== "" && Number.isFinite(asNum) && /^-?\d+(\.\d+)?$/.test(v) ? asNum : v;
+      }
+      await onRun(body);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -177,6 +238,34 @@ export function InlineEditor({
           {summary && <p className="sheet-summary">{summary}</p>}
         </div>
 
+        {isForm && (
+          <div className="sheet-section form-fields">
+            <h3>{typeof box.config?.title === "string" ? box.config.title : "Fields"}</h3>
+            {(fieldDefs.length
+              ? fieldDefs
+              : Object.keys(fields).map((name) => ({ name, type: "text" }))
+            ).map((def) => {
+              const key = def.name || "field";
+              return (
+                <label key={key}>
+                  {fieldLabel(key)}
+                  <input
+                    type={def.type === "number" ? "number" : "text"}
+                    value={fields[key] ?? ""}
+                    disabled={readOnly}
+                    onChange={(e) =>
+                      setFields((prev) => ({ ...prev, [key]: e.target.value }))
+                    }
+                  />
+                </label>
+              );
+            })}
+            {!fieldDefs.length && !Object.keys(fields).length && (
+              <p className="sheet-summary">No fields configured yet.</p>
+            )}
+          </div>
+        )}
+
         <div className="sheet-section">
           <button
             type="button"
@@ -211,8 +300,12 @@ export function InlineEditor({
               className="primary"
               disabled={busy}
               onClick={() => {
-                setBusy(true);
-                void onRun().finally(() => setBusy(false));
+                if (isForm) {
+                  void runForm();
+                } else {
+                  setBusy(true);
+                  void onRun({ propagate: true }).finally(() => setBusy(false));
+                }
               }}
             >
               Run

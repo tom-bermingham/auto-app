@@ -1,9 +1,11 @@
+import type { PurposeIconId } from "../api/types";
+
 /** Quiet purpose glyphs — soft strokes, never badges. */
 export function PurposeIcon({
   icon,
   size = 14,
 }: {
-  icon: "table" | "fetch" | "transform" | "publish" | "form" | "ai" | "timer";
+  icon: PurposeIconId;
   size?: number;
 }) {
   const common = {
@@ -61,6 +63,13 @@ export function PurposeIcon({
       return (
         <svg {...common}>
           <path d="M8 2.5 9.6 6.4 13.5 8 9.6 9.6 8 13.5 6.4 9.6 2.5 8 6.4 6.4Z" />
+        </svg>
+      );
+    case "search":
+      return (
+        <svg {...common}>
+          <circle cx="7" cy="7" r="3.75" />
+          <path d="M10 10.25 13.25 13.5" />
         </svg>
       );
     case "timer":

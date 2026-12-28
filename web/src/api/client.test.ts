@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSseBlock } from "./client";
+import { isRunResult, parseSseBlock } from "./client";
 
 describe("parseSseBlock", () => {
   it("parses event frames with id", () => {
@@ -13,6 +13,21 @@ describe("parseSseBlock", () => {
     });
   });
 
+  it("parses box.updated and run.finished frames", () => {
+    expect(parseSseBlock('event: box.updated\ndata: {"id":"b1"}')?.event).toBe(
+      "box.updated",
+    );
+    expect(parseSseBlock('event: run.finished\ndata: {"run":{},"inspect":{}}')?.event).toBe(
+      "run.finished",
+    );
+  });
+
+  it("parses proposal frames", () => {
+    expect(parseSseBlock('event: proposal\ndata: {"proposal":{"id":"p1"}}')?.event).toBe(
+      "proposal",
+    );
+  });
+
   it("joins multiline data", () => {
     const frame = parseSseBlock("event: delta\ndata: hello\ndata: world");
     expect(frame?.event).toBe("delta");
@@ -21,5 +36,17 @@ describe("parseSseBlock", () => {
 
   it("ignores comment-only blocks", () => {
     expect(parseSseBlock(": keep-alive")).toBeNull();
+  });
+});
+
+describe("isRunResult", () => {
+  it("detects Milestone 3 run envelope", () => {
+    expect(
+      isRunResult({
+        run: { id: "b" },
+        inspect: { boxes: [] },
+      }),
+    ).toBe(true);
+    expect(isRunResult({ id: "b", name: "thresholds" })).toBe(false);
   });
 });
