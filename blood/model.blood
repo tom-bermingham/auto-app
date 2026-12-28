@@ -54,6 +54,8 @@ pub struct BoxNode {
     pub value: std.json.Value = .Null,
     /// Last successful value preserved across fetch/AI errors.
     pub last_good_value: std.json.Value = .Null,
+    /// True when upstream edits made this box out of date; value/last_good_value stay intact.
+    pub stale: bool = false,
 }
 
 /// Curated living example catalog entry for `GET /api/v2/examples`.
@@ -76,6 +78,30 @@ pub struct ExamplesResponse {
 pub struct RunResult {
     pub run: BoxNode,
     pub inspect: Inspect,
+}
+
+/// Response for `PATCH .../boxes/{box_id}` and `POST .../boxes/{box_id}/duplicate`.
+@derive(std.Json, Eq, Show)
+pub struct BoxMutationResult {
+    pub box: BoxNode,
+    pub inspect: Inspect,
+}
+
+/// One snapshot of an individual box across edits and runs.
+@derive(std.Json, Eq, Show)
+pub struct BoxHistoryEntry {
+    pub seq: i64,
+    pub timestamp: i64,
+    pub status: str,
+    pub value: std.json.Value = .Null,
+    pub error: str = "",
+}
+
+/// Response for `GET .../boxes/{box_id}/history`.
+@derive(std.Json, Eq, Show)
+pub struct BoxHistory {
+    pub box_id: str,
+    pub entries: Vec<BoxHistoryEntry>,
 }
 
 @derive(std.Json, Eq, Show)
@@ -129,6 +155,9 @@ pub struct PatchBox {
     pub pos_x: Option<f64> = .None,
     pub pos_y: Option<f64> = .None,
     pub config: Option<std.json.Value> = .None,
+    /// When false, skip reactive downstream propagation (e.g. pure position saves).
+    /// Defaults to true when omitted. Pure position/title patches never propagate.
+    pub auto_propagate: Option<bool> = .None,
 }
 
 @derive(std.Json)

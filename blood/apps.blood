@@ -64,14 +64,14 @@ pub fn list_examples() -> auto.model.ExamplesResponse {
             auto.model.ExampleInfo {
                 id: "portfolio-pulse",
                 name: "Portfolio Pulse",
-                tagline: "Holdings table + live public FX/market quotes → allocation & AI brief",
+                tagline: "Your holdings, live exchange rates, and each holding's share",
                 description: PULSE_DESC.clone(),
                 box_count: 4,
             },
             auto.model.ExampleInfo {
                 id: "culture-radar",
                 name: "Reading & Culture Radar",
-                tagline: "Live Hacker News front-page JSON → filtered shortlist → daily editorial folio",
+                tagline: "Today's Hacker News front page, narrowed to a short reading list",
                 description: RADAR_DESC.clone(),
                 box_count: 3,
             },

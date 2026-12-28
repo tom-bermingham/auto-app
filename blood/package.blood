@@ -1,4 +1,4 @@
-/// AUTO Blood rewrite — Milestone 3 living examples + single-box Run.
+/// AUTO Blood rewrite — Milestone 4 reactive propagation, duplicate, per-box history.
 Package {
     name: "auto"
     version: "0.3.0"

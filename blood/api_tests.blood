@@ -496,3 +496,141 @@ test "example creation defaults name from example id" {
         }
     }
 }
+
+test "milestone4 reactive patch stale duplicate and box history" {
+    let stub_body = auto.openrouter.stub_completion_json("Fresh brief after refresh.")
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        .Post,
+        .Exact { path: "/api/v1/chat/completions" },
+        200,
+        stub_body,
+    ))
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new().set("OPENROUTER_API_KEY", "test-key")?
+        provide {
+            std.sys.Env.Overlay(move patch),
+            sql.sqlite.Memory,
+            http.Client.Stub(move config),
+            auto.fetch.Fetch.Live,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9u8; 16]), http.SseHubConfig {}),
+            auto.api.Api.Live,
+        } {
+            auto.store.migrate()?
+            let server = http.TestServer.new()?
+
+            let examples = server.get("/api/v2/examples")
+            assert examples.status == 200
+            let catalog = std.json.decode<auto.model.ExamplesResponse>(std.text.from_utf8(examples.body) ?? "")?
+            assert catalog.examples[1].tagline.contains("holdings")
+            assert catalog.examples[2].tagline.contains("Hacker News")
+
+            let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+                example: "coast-weather",
+            })
+            assert created.status == 201
+            let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+            let .Some(thresholds) = auto.store.find_box_by_name(project.id, "thresholds")? else { assert false; return }
+            let .Some(comfort) = auto.store.find_box_by_name(project.id, "comfort_windows")? else { assert false; return }
+            let .Some(brief) = auto.store.find_box_by_name(project.id, "forecast_brief")? else { assert false; return }
+            let prior_brief = brief.value.clone()
+            assert !prior_brief.is_null()
+            assert !brief.stale
+
+            // Config edit on input_form: recompute self + downstream transform; mark ai_prompt stale.
+            let new_cfg = std.json.Value.parse("{\"title\":\"Comfort thresholds\",\"output_filename\":\"thresholds.json\",\"fields\":[{\"name\":\"location\",\"type\":\"text\"},{\"name\":\"min_temp_c\",\"type\":\"number\"},{\"name\":\"max_wind_kmh\",\"type\":\"number\"},{\"name\":\"max_rain_mm\",\"type\":\"number\"}],\"values\":{\"location\":\"Big Sur Coast\",\"min_temp_c\":16,\"max_wind_kmh\":18,\"max_rain_mm\":0.2}}")?
+            let patched = server.call(http.TestReq.patch(
+                "/api/v2/projects/${project.id}/boxes/${thresholds.id}",
+            ).json(auto.model.PatchBox { config: .Some(new_cfg), auto_propagate: .Some(true) }))
+            assert patched.status == 200
+            let mut_result = std.json.decode<auto.model.BoxMutationResult>(std.text.from_utf8(patched.body) ?? "")?
+            assert mut_result.box.id == thresholds.id
+            assert !mut_result.box.value.is_null()
+            let min_temp = (mut_result.box.value.get("min_temp_c") catch { _ => .Null }).as_f64() ?? 0.0
+            assert near(min_temp, 16.0)
+
+            let after = mut_result.inspect
+            let comfort_after: Option<auto.model.BoxNode> = .None
+            let brief_after: Option<auto.model.BoxNode> = .None
+            for b in after.boxes {
+                if b.id == comfort.id { comfort_after = .Some(b.clone()) }
+                if b.id == brief.id { brief_after = .Some(b.clone()) }
+            }
+            let .Some(c) = comfort_after else { assert false; return }
+            let .Some(br) = brief_after else { assert false; return }
+            assert !c.stale
+            assert !c.value.is_null()
+            assert br.stale
+            assert !br.value.is_null()
+            assert !br.last_good_value.is_null()
+
+            // Pure position/title PATCH must not mark downstream stale further / flip fresh boxes.
+            let layout = server.call(http.TestReq.patch(
+                "/api/v2/projects/${project.id}/boxes/${thresholds.id}",
+            ).json(auto.model.PatchBox {
+                name: .Some("thresholds"),
+                pos_x: .Some(thresholds.pos_x + 5.0),
+                pos_y: .Some(thresholds.pos_y + 5.0),
+            }))
+            assert layout.status == 200
+            let layout_result = std.json.decode<auto.model.BoxMutationResult>(std.text.from_utf8(layout.body) ?? "")?
+            for b in layout_result.inspect.boxes {
+                if b.id == comfort.id {
+                    assert !b.stale
+                }
+                if b.id == brief.id {
+                    // Still stale from the earlier config edit — layout must not clear or blank it.
+                    assert b.stale
+                    assert !b.value.is_null()
+                }
+            }
+
+            // Refreshing the stale AI box via run clears stale.
+            let run = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/${brief.id}/run",
+                std.json.Value.parse("{\"propagate\":false}")?,
+            )
+            assert run.status == 200
+            let run_result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(run.body) ?? "")?
+            assert !run_result.run.stale
+            assert run_result.run.execution.status == "succeeded"
+
+            // Duplicate: copies config, upstream wires, non-empty snapshot; offset into empty space.
+            let dup = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/${comfort.id}/duplicate",
+                std.json.object().finish(),
+            )
+            assert dup.status == 201
+            let dup_result = std.json.decode<auto.model.BoxMutationResult>(std.text.from_utf8(dup.body) ?? "")?
+            assert dup_result.box.name == "comfort_windows copy"
+            assert dup_result.box.app_id == "transform_data"
+            assert !dup_result.box.value.is_null()
+            assert !dup_result.box.config.is_null()
+            // Prefer below (y+220) when free.
+            assert near(dup_result.box.pos_x, comfort.pos_x)
+            assert near(dup_result.box.pos_y, comfort.pos_y + 220.0)
+            let incoming: u64 = 0
+            for e in dup_result.inspect.edges {
+                if e.dst_box_id == dup_result.box.id { incoming += 1 }
+            }
+            assert incoming >= 2
+
+            // Per-box history: newest-first snapshots for this box.
+            let hist = server.get("/api/v2/projects/${project.id}/boxes/${thresholds.id}/history?limit=10")
+            assert hist.status == 200
+            let box_hist = std.json.decode<auto.model.BoxHistory>(std.text.from_utf8(hist.body) ?? "")?
+            assert box_hist.box_id == thresholds.id
+            assert box_hist.entries.len() >= 1
+            if box_hist.entries.len() >= 2 {
+                assert box_hist.entries[0].seq >= box_hist.entries[1].seq
+            }
+
+            let missing = server.get("/api/v2/projects/${project.id}/boxes/does-not-exist/history")
+            assert missing.status == 404
+            let missing_dup = server.post_json(
+                "/api/v2/projects/${project.id}/boxes/does-not-exist/duplicate",
+                std.json.object().finish(),
+            )
+            assert missing_dup.status == 404
+        }
+    }
+}

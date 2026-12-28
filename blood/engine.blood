@@ -1,4 +1,4 @@
-/// DAG runner, transform interpreter, and app execution for Milestone 3.
+/// DAG runner, transform interpreter, and app execution for Milestone 3/4.
 namespace auto.engine
 
 @derive(Show)
@@ -630,6 +630,20 @@ priv fn downstream(project_id: str, box_id: str) -> Vec<str> needs { sql.Db } fa
     out
 }
 
+/// Local / pure boxes: recompute in-process on upstream edits (never call out).
+pub fn is_local_app(app_id: str) -> bool {
+    app_id == "input_form"
+        || app_id == "data_table"
+        || app_id == "asset_table"
+        || app_id == "transform_data"
+        || app_id == "publish_files"
+}
+
+/// External / paid boxes: mark stale on upstream edits; preserve value.
+pub fn is_external_app(app_id: str) -> bool {
+    app_id == "ai_prompt" || app_id == "ai_search" || app_id == "fetch_data" || app_id == "timer"
+}
+
 priv fn run_asset_table(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
     let summary = primary_from_outputs(state.outputs)
     auto.store.set_box_execution(project_id, state.id, "succeeded", "", summary, false)?
@@ -1066,6 +1080,167 @@ pub fn run_box_quiet(project_id: str, box_id: str, payload: std.json.Value = std
                     if !queue.contains(dest) {
                         queue.push(dest.clone())
                     }
+                }
+            }
+        }
+    }
+    auto.store.get_box_node(project_id, box_id)? ?? fail auto.model.err("not_found", "box not found")
+}
+
+/// Pull form values from config: prefer `values`, else field `value`s, else current primary.
+priv fn input_form_values(config: std.json.Value, current: std.json.Value) -> std.json.Value {
+    let from_values = config.get("values") catch { _ => .Null }
+    if from_values.is_object() {
+        return from_values.clone()
+    }
+    let fields = config.get("fields") catch { _ => .Null }
+    if fields.is_array() {
+        let obj = std.json.object()
+        let any = false
+        for i in 0..fields.len() {
+            let field = fields.at(i) catch { _ => continue }
+            let name_v = field.get("name") catch { _ => continue }
+            let .Some(name) = name_v.as_str() else { continue }
+            let val = field.get("value") catch { _ => continue }
+            obj.push(name.clone(), val)
+            any = true
+        }
+        if any {
+            return obj.finish()
+        }
+    }
+    if current.is_object() || current.is_array() || (current.as_str() is .Some(_)) {
+        return current.clone()
+    }
+    empty_object()
+}
+
+/// Rows for data_table / asset_table from config, else current primary value.
+priv fn table_rows(config: std.json.Value, current: std.json.Value) -> std.json.Value {
+    let rows = config.get("rows") catch { _ => .Null }
+    if !rows.is_null() {
+        return rows.clone()
+    }
+    let data = config.get("data") catch { _ => .Null }
+    if !data.is_null() {
+        return data.clone()
+    }
+    if !current.is_null() {
+        return current.clone()
+    }
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+priv fn recompute_input_form(project_id: str, state: auto.store.BoxState)
+    needs { sql.Db }
+    fails { sql.Error, RunError }
+{
+    let current = primary_from_outputs(state.outputs)
+    let body = input_form_values(state.config, current)
+    let filename = cfg_str(state.config, "output_filename", "input.json")
+    let outputs = outputs_with(empty_object(), filename, body.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", body, false)?
+}
+
+priv fn recompute_table(project_id: str, state: auto.store.BoxState)
+    needs { sql.Db }
+    fails { sql.Error, RunError }
+{
+    let current = primary_from_outputs(state.outputs)
+    let rows = table_rows(state.config, current)
+    let filename = cfg_str(state.config, "output_filename", "data.json")
+    let outputs = outputs_with(empty_object(), filename, rows.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", rows, false)?
+}
+
+/// Recompute a local/pure box from its config + upstream snapshots (no network).
+pub fn recompute_local(project_id: str, box_id: str)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, RunError, auto.model.Error }
+{
+    let .Some(state) = auto.store.box_state(project_id, box_id)? else {
+        fail auto.model.err("not_found", "box not found")
+    }
+    match state.app_id.clone() {
+        "input_form" => recompute_input_form(project_id, state)?,
+        "data_table" => recompute_table(project_id, state)?,
+        "asset_table" => recompute_table(project_id, state)?,
+        "transform_data" => run_transform(project_id, state)?,
+        "publish_files" => run_publish(project_id, state)?,
+        other => fail run_err("not a local app '$other'"),
+    }
+}
+
+priv fn emit_box_updated_quiet(project_id: str, box_id: str) needs { sql.Db, http.SseHub } fails { sql.Error } {
+    emit_box_updated(project_id, box_id)?
+}
+
+/// After a config edit: recompute local boxes immediately; mark external dependents stale
+/// while preserving their value / last_good_value. Pure position/title edits should not call this.
+pub fn propagate_on_edit(project_id: str, box_id: str) -> auto.model.BoxNode
+    needs { sql.Db, std.sys.Clock, http.SseHub }
+    fails { sql.Error, RunError, auto.model.Error }
+{
+    let .Some(root) = auto.store.box_state(project_id, box_id)? else {
+        fail auto.model.err("not_found", "box not found")
+    }
+    if is_local_app(root.app_id) {
+        let _ = try {
+            recompute_local(project_id, box_id)?
+            true
+        } catch {
+            RunError { message } => {
+                // Keep prior snapshot; surface the error on the edited box.
+                auto.store.set_box_execution(project_id, box_id, "error", message, .Null, false)?
+                false
+            }
+            other => fail other,
+        }
+        emit_box_updated_quiet(project_id, box_id)?
+    }
+
+    let queue = downstream(project_id, box_id)?
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        let .Some(state) = auto.store.box_state(project_id, id)? else { continue }
+        if is_local_app(state.app_id) {
+            let _ = try {
+                recompute_local(project_id, id)?
+                true
+            } catch {
+                RunError { message } => {
+                    // Preserve prior value on transform failure; still mark current.
+                    auto.store.set_box_execution(project_id, id, "error", message, .Null, false)?
+                    false
+                }
+                other => fail other,
+            }
+            emit_box_updated_quiet(project_id, id)?
+            let next = downstream(project_id, id)?
+            for dest in next {
+                if !queue.contains(dest) {
+                    queue.push(dest.clone())
+                }
+            }
+        } else if is_external_app(state.app_id) {
+            // Never blank: keep value + last_good_value, only flip stale.
+            auto.store.set_box_stale(project_id, id, true)?
+            emit_box_updated_quiet(project_id, id)?
+            let next = downstream(project_id, id)?
+            for dest in next {
+                if !queue.contains(dest) {
+                    queue.push(dest.clone())
+                }
+            }
+        } else {
+            let next = downstream(project_id, id)?
+            for dest in next {
+                if !queue.contains(dest) {
+                    queue.push(dest.clone())
                 }
             }
         }

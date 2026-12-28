@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS boxes(
     last_summary_json TEXT NOT NULL DEFAULT 'null',
     outputs_json TEXT NOT NULL DEFAULT '{}',
     last_good_json TEXT NOT NULL DEFAULT 'null',
+    stale INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(project_id) REFERENCES projects(id)
 );
 CREATE INDEX IF NOT EXISTS boxes_by_project ON boxes(project_id);
@@ -109,6 +110,7 @@ priv struct BoxRow {
     last_summary_json: str,
     outputs_json: str,
     last_good_json: str,
+    stale: i64,
 }
 
 @derive(sql.Row)
@@ -186,8 +188,9 @@ priv struct ProposalRow {
 
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
-    // Best-effort upgrade for DBs created before Milestone 3.
+    // Best-effort upgrade for DBs created before Milestone 3 / 4.
     let _ = sql"ALTER TABLE boxes ADD COLUMN last_good_json TEXT NOT NULL DEFAULT 'null'".exec() catch { _ => 0 }
+    let _ = sql"ALTER TABLE boxes ADD COLUMN stale INTEGER NOT NULL DEFAULT 0".exec() catch { _ => 0 }
 }
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } {
@@ -271,6 +274,7 @@ priv fn box_from(row: BoxRow) -> auto.model.BoxNode {
         outputs,
         value: if value.is_null() { last_good.clone() } else { value },
         last_good_value: last_good,
+        stale: row.stale != 0,
     }
 }
 
@@ -335,7 +339,7 @@ pub fn create_project(name: str, brief: str) -> auto.model.Project
 }
 
 pub fn list_boxes(project_id: str) -> Vec<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json FROM boxes WHERE project_id = $project_id ORDER BY name, id".query_as<BoxRow>()?
+    let rows = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json, coalesce(stale, 0) AS stale FROM boxes WHERE project_id = $project_id ORDER BY name, id".query_as<BoxRow>()?
     let out: Vec<auto.model.BoxNode> = []
     for r in rows {
         out.push(box_from(r))
@@ -344,7 +348,7 @@ pub fn list_boxes(project_id: str) -> Vec<auto.model.BoxNode> needs { sql.Db } f
 }
 
 pub fn get_box(project_id: str, box_id: str) -> Option<BoxRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json FROM boxes WHERE project_id = $project_id AND id = $box_id".query_opt<BoxRow>()?
+    sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json, coalesce(stale, 0) AS stale FROM boxes WHERE project_id = $project_id AND id = $box_id".query_opt<BoxRow>()?
 }
 
 pub fn get_box_node(project_id: str, box_id: str) -> Option<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
@@ -353,7 +357,7 @@ pub fn get_box_node(project_id: str, box_id: str) -> Option<auto.model.BoxNode> 
 }
 
 pub fn find_box_by_name(project_id: str, name: str) -> Option<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
-    let .Some(row) = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json FROM boxes WHERE project_id = $project_id AND name = $name".query_opt<BoxRow>()? else {
+    let .Some(row) = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json, coalesce(stale, 0) AS stale FROM boxes WHERE project_id = $project_id AND name = $name".query_opt<BoxRow>()? else {
         return .None
     }
     .Some(box_from(row))
@@ -475,19 +479,43 @@ pub fn set_box_execution(project_id: str, box_id: str, status: str, error: str, 
 {
     let summary_json = std.json.Value.encode(summary)
     let ok = status == "succeeded" && !summary.is_null()
+    // Successful runs clear stale so a refreshed box is current again.
+    let clear_stale = status == "succeeded"
     if bump_run {
         if ok {
-            let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json, last_good_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+            let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json, last_good_json = $summary_json, stale = 0 WHERE project_id = $project_id AND id = $box_id".exec()?
+        } else if clear_stale {
+            let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json, stale = 0 WHERE project_id = $project_id AND id = $box_id".exec()?
         } else {
             let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
         }
     } else {
         if ok {
-            let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json, last_good_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+            let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json, last_good_json = $summary_json, stale = 0 WHERE project_id = $project_id AND id = $box_id".exec()?
+        } else if clear_stale {
+            let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json, stale = 0 WHERE project_id = $project_id AND id = $box_id".exec()?
         } else {
             let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
         }
     }
+}
+
+/// Mark a box stale without touching value / last_good_value / outputs.
+pub fn set_box_stale(project_id: str, box_id: str, stale: bool) needs { sql.Db } fails { sql.Error } {
+    let flag: i64 = if stale { 1 } else { 0 }
+    let _ = sql"UPDATE boxes SET stale = $flag WHERE project_id = $project_id AND id = $box_id".exec()?
+}
+
+/// Clone outputs + execution + stale onto an existing box (used by duplicate).
+pub fn copy_box_snapshot(project_id: str, box_id: str, outputs: std.json.Value, status: str, error: str, summary: std.json.Value, last_good: std.json.Value, stale: bool)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let outputs_json = std.json.Value.encode(outputs)
+    let summary_json = std.json.Value.encode(summary)
+    let good_json = std.json.Value.encode(last_good)
+    let flag: i64 = if stale { 1 } else { 0 }
+    let _ = sql"UPDATE boxes SET outputs_json = $outputs_json, last_status = $status, last_error = $error, last_summary_json = $summary_json, last_good_json = $good_json, stale = $flag WHERE project_id = $project_id AND id = $box_id".exec()?
 }
 
 pub fn box_run_count(project_id: str, box_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -619,6 +647,114 @@ pub fn list_history(project_id: str) -> Vec<auto.model.HistoryEvent> needs { sql
         })
     }
     out
+}
+
+/// Per-box history: snapshots of what this box held, newest first.
+pub fn box_history(project_id: str, box_id: str, limit: i64) -> auto.model.BoxHistory
+    needs { sql.Db }
+    fails { sql.Error, auto.model.Error }
+{
+    if get_box(project_id, box_id)?.is_none() {
+        fail auto.model.err("not_found", "box not found")
+    }
+    let lim = if limit <= 0 { 25 } else { limit }
+    let rows = sql"SELECT seq, kind, box_id, message, recorded_at_ms, inspect_json FROM events WHERE project_id = $project_id ORDER BY seq DESC".query_as<EventRow>()?
+    let entries: Vec<auto.model.BoxHistoryEntry> = []
+    for r in rows {
+        if entries.len().to_i64() >= lim { break }
+        let snap = std.json.decode<auto.model.Inspect>(r.inspect_json) catch { _ => continue }
+        let found: Option<auto.model.BoxNode> = .None
+        for b in snap.boxes {
+            if b.id == box_id {
+                found = .Some(b.clone())
+                break
+            }
+        }
+        let .Some(node) = found else { continue }
+        entries.push(auto.model.BoxHistoryEntry {
+            seq: r.seq,
+            timestamp: r.recorded_at_ms,
+            status: node.execution.status.clone(),
+            value: node.value.clone(),
+            error: node.execution.error.clone(),
+        })
+    }
+    auto.model.BoxHistory { box_id: box_id.clone(), entries }
+}
+
+/// True when (x, y) sits within `radius` of any existing box origin.
+priv fn position_overlaps(boxes: Vec<auto.model.BoxNode>, x: f64, y: f64, radius: f64) -> bool {
+    for b in boxes {
+        let dx = b.pos_x - x
+        let dy = b.pos_y - y
+        if dx * dx + dy * dy <= radius * radius {
+            return true
+        }
+    }
+    false
+}
+
+/// Place a clone in empty canvas space: try (x, y+220), then spiral (x+40k, y+40k).
+priv fn find_clone_position(project_id: str, src_x: f64, src_y: f64) -> (f64, f64)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let existing = list_boxes(project_id)?
+    let radius = 80.0
+    let below_x = src_x
+    let below_y = src_y + 220.0
+    if !position_overlaps(existing, below_x, below_y, radius) {
+        return (below_x, below_y)
+    }
+    let step: u64 = 1
+    while step < 64 {
+        let k = step.to_f64()
+        let x = src_x + 40.0 * k
+        let y = src_y + 40.0 * k
+        if !position_overlaps(existing, x, y, radius) {
+            return (x, y)
+        }
+        step += 1
+    }
+    (src_x + 40.0, src_y + 40.0)
+}
+
+/// Duplicate a box: same config/snapshot/stale + incoming edges, offset into empty space.
+pub fn duplicate_box(project_id: str, box_id: str) -> auto.model.BoxNode
+    needs { sql.Db, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    let .Some(src_row) = get_box(project_id, box_id)? else {
+        fail auto.model.err("not_found", "box not found")
+    }
+    let src = box_from(src_row)
+    let title = "${src.name} copy"
+    let (pos_x, pos_y) = find_clone_position(project_id, src.pos_x, src.pos_y)?
+    let clone = create_box(
+        project_id,
+        title,
+        src.app_id.clone(),
+        pos_x,
+        pos_y,
+        src.config.clone(),
+    )?
+    copy_box_snapshot(
+        project_id,
+        clone.id,
+        src.outputs.clone(),
+        src.execution.status.clone(),
+        src.execution.error.clone(),
+        src.execution.summary.clone(),
+        src.last_good_value.clone(),
+        src.stale,
+    )?
+    let edges = list_edges(project_id)?
+    for e in edges {
+        if e.dst_box_id == box_id {
+            let _ = create_edge(project_id, e.src_box_id, clone.id, e.alias, e.filename)?
+        }
+    }
+    get_box_node(project_id, clone.id)? ?? fail auto.model.err("not_found", "box not found")
 }
 
 pub fn events_after(project_id: str, after: i64) -> Vec<auto.model.HistoryEvent> needs { sql.Db } fails { sql.Error } {
