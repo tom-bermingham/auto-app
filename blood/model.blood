@@ -41,6 +41,32 @@ pub struct BoxNode {
     pub config: std.json.Value,
     pub execution: BoxExec = BoxExec {},
     pub outputs: std.json.Value = .Null,
+    /// Primary current value (first output file / last summary). Rich on first open for living examples.
+    pub value: std.json.Value = .Null,
+    /// Last successful value preserved across fetch/AI errors.
+    pub last_good_value: std.json.Value = .Null,
+}
+
+/// Curated living example catalog entry for `GET /api/v2/examples`.
+@derive(std.Json, Eq, Show)
+pub struct ExampleInfo {
+    pub id: str,
+    pub name: str,
+    pub tagline: str,
+    pub description: str,
+    pub box_count: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExamplesResponse {
+    pub examples: Vec<ExampleInfo>,
+}
+
+/// Response for `POST .../boxes/{box_id}/run`.
+@derive(std.Json, Eq, Show)
+pub struct RunResult {
+    pub run: BoxNode,
+    pub inspect: Inspect,
 }
 
 @derive(std.Json, Eq, Show)

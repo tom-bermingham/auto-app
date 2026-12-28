@@ -1,4 +1,4 @@
-/// Built-in sample graphs (river-levels, northeast) and box helpers.
+/// Built-in sample graphs (living examples + river-levels / northeast aliases).
 namespace auto.apps
 
 const STATIONS_JSON: str = "{\"103\":\"North Weir\",\"207\":\"Mill Bridge\",\"321\":\"Lock 12\"}"
@@ -12,6 +12,61 @@ const LEASES_JSON: str = "[{\"id\":\"1\",\"model\":\"QX60\",\"market\":\"NYC\",\
 const NE_FILTER: str = "(market == NYC or market == Albany) and status == active"
 const NE_BRIEF: str = "Use the sample leases. New York means the state. Keep active NYC and Albany offers. Hold unknown markets for investigation. Expect IDs 1, 2 and 3. Run New York leases, then inspect offers.json. The weekday timer stores its schedule and can be run manually."
 
+const COAST_HOURLY: str = "[{\"hour\":\"08:00\",\"temp_c\":13.2,\"wind_kmh\":18.0,\"rain_mm\":0.0,\"sky\":\"high thin cloud\"},{\"hour\":\"09:00\",\"temp_c\":14.1,\"wind_kmh\":16.5,\"rain_mm\":0.0,\"sky\":\"bright haze\"},{\"hour\":\"10:00\",\"temp_c\":15.4,\"wind_kmh\":14.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"11:00\",\"temp_c\":16.8,\"wind_kmh\":12.2,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"12:00\",\"temp_c\":17.6,\"wind_kmh\":15.0,\"rain_mm\":0.1,\"sky\":\"scattered cumulus\"},{\"hour\":\"13:00\",\"temp_c\":17.2,\"wind_kmh\":19.5,\"rain_mm\":0.0,\"sky\":\"bright\"},{\"hour\":\"14:00\",\"temp_c\":16.0,\"wind_kmh\":21.0,\"rain_mm\":0.2,\"sky\":\"sea breeze\"},{\"hour\":\"15:00\",\"temp_c\":15.1,\"wind_kmh\":23.5,\"rain_mm\":0.4,\"sky\":\"gusty\"},{\"hour\":\"16:00\",\"temp_c\":14.3,\"wind_kmh\":20.0,\"rain_mm\":0.0,\"sky\":\"soft light\"}]"
+
+const COAST_COMFORT: str = "[{\"hour\":\"09:00\",\"temp_c\":14.1,\"wind_kmh\":16.5,\"rain_mm\":0.0,\"sky\":\"bright haze\"},{\"hour\":\"10:00\",\"temp_c\":15.4,\"wind_kmh\":14.0,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"11:00\",\"temp_c\":16.8,\"wind_kmh\":12.2,\"rain_mm\":0.0,\"sky\":\"clear\"},{\"hour\":\"12:00\",\"temp_c\":17.6,\"wind_kmh\":15.0,\"rain_mm\":0.1,\"sky\":\"scattered cumulus\"},{\"hour\":\"13:00\",\"temp_c\":17.2,\"wind_kmh\":19.5,\"rain_mm\":0.0,\"sky\":\"bright\"},{\"hour\":\"16:00\",\"temp_c\":14.3,\"wind_kmh\":20.0,\"rain_mm\":0.0,\"sky\":\"soft light\"}]"
+
+const COAST_BRIEF: str = "Late morning into early afternoon is the calm window on the Big Sur coast—temperatures climb through the mid-teens with light wind and almost no rain. Aim for a 10:00–13:00 outing before the afternoon sea breeze stiffens."
+
+const COAST_BRIEF_TEXT: str = "Late morning into early afternoon is the calm window on the Big Sur coast—temperatures climb through the mid-teens with light wind and almost no rain. Aim for a 10:00–13:00 outing before the afternoon sea breeze stiffens."
+
+const HOLDINGS_JSON: str = "[{\"asset\":\"USD Cash\",\"symbol\":\"USD\",\"units\":25000,\"cost_usd\":25000,\"category\":\"cash\"},{\"asset\":\"Euro Reserve\",\"symbol\":\"EUR\",\"units\":12000,\"cost_usd\":13000,\"category\":\"fx\"},{\"asset\":\"Sterling Reserve\",\"symbol\":\"GBP\",\"units\":9000,\"cost_usd\":11400,\"category\":\"fx\"},{\"asset\":\"Yen Working\",\"symbol\":\"JPY\",\"units\":1500000,\"cost_usd\":10000,\"category\":\"fx\"},{\"asset\":\"Swiss Franc\",\"symbol\":\"CHF\",\"units\":5000,\"cost_usd\":5600,\"category\":\"fx\"}]"
+
+const QUOTES_JSON: str = "[{\"symbol\":\"EUR\",\"rate\":0.92},{\"symbol\":\"GBP\",\"rate\":0.79},{\"symbol\":\"JPY\",\"rate\":149.5},{\"symbol\":\"CHF\",\"rate\":0.88}]"
+
+const ALLOCATION_JSON: str = "[{\"asset\":\"USD Cash\",\"symbol\":\"USD\",\"units\":25000,\"cost_usd\":25000,\"category\":\"cash\",\"value_usd\":25000,\"weight_pct\":35.4},{\"asset\":\"Euro Reserve\",\"symbol\":\"EUR\",\"units\":12000,\"cost_usd\":13000,\"category\":\"fx\",\"value_usd\":13043.48,\"weight_pct\":18.5},{\"asset\":\"Sterling Reserve\",\"symbol\":\"GBP\",\"units\":9000,\"cost_usd\":11400,\"category\":\"fx\",\"value_usd\":11392.41,\"weight_pct\":16.1},{\"asset\":\"Yen Working\",\"symbol\":\"JPY\",\"units\":1500000,\"cost_usd\":10000,\"category\":\"fx\",\"value_usd\":10033.44,\"weight_pct\":14.2},{\"asset\":\"Swiss Franc\",\"symbol\":\"CHF\",\"units\":5000,\"cost_usd\":5600,\"category\":\"fx\",\"value_usd\":5681.82,\"weight_pct\":8.0}]"
+
+const PULSE_BRIEF: str = "The book is cash-heavy at about a third in USD, with euro and sterling reserves carrying most of the FX sleeve. Live quotes keep the foreign legs near cost; no single currency dominates risk beyond the dollar anchor."
+
+const HN_HITS: str = "[{\"title\":\"Show HN: A tiny SQLite for the browser\",\"points\":312,\"author\":\"sqlitefan\",\"url\":\"https://news.ycombinator.com/item?id=1\",\"topic\":\"databases\"},{\"title\":\"How coast fog forms overnight\",\"points\":188,\"author\":\"marine\",\"url\":\"https://news.ycombinator.com/item?id=2\",\"topic\":\"science\"},{\"title\":\"Ask HN: What are you reading this week?\",\"points\":156,\"author\":\"reader\",\"url\":\"https://news.ycombinator.com/item?id=3\",\"topic\":\"culture\"},{\"title\":\"The quiet craft of margin notes\",\"points\":142,\"author\":\"folios\",\"url\":\"https://news.ycombinator.com/item?id=4\",\"topic\":\"books\"},{\"title\":\"Why public JSON APIs still matter\",\"points\":121,\"author\":\"httpish\",\"url\":\"https://news.ycombinator.com/item?id=5\",\"topic\":\"web\"},{\"title\":\"A walkable history of lighthouse lenses\",\"points\":97,\"author\":\"beams\",\"url\":\"https://news.ycombinator.com/item?id=6\",\"topic\":\"history\"},{\"title\":\"Local-first sync without the drama\",\"points\":84,\"author\":\"crdt\",\"url\":\"https://news.ycombinator.com/item?id=7\",\"topic\":\"software\"},{\"title\":\"Weekend birding checklist\",\"points\":61,\"author\":\"terns\",\"url\":\"https://news.ycombinator.com/item?id=8\",\"topic\":\"outdoors\"}]"
+
+const HN_PICKS: str = "[{\"title\":\"Show HN: A tiny SQLite for the browser\",\"points\":312,\"author\":\"sqlitefan\",\"url\":\"https://news.ycombinator.com/item?id=1\"},{\"title\":\"How coast fog forms overnight\",\"points\":188,\"author\":\"marine\",\"url\":\"https://news.ycombinator.com/item?id=2\"},{\"title\":\"Ask HN: What are you reading this week?\",\"points\":156,\"author\":\"reader\",\"url\":\"https://news.ycombinator.com/item?id=3\"},{\"title\":\"The quiet craft of margin notes\",\"points\":142,\"author\":\"folios\",\"url\":\"https://news.ycombinator.com/item?id=4\"},{\"title\":\"Why public JSON APIs still matter\",\"points\":121,\"author\":\"httpish\",\"url\":\"https://news.ycombinator.com/item?id=5\"}]"
+
+const FOLIO_BRIEF: str = "Today’s folio opens with a small SQLite for the browser, then drifts from coastal fog science into a calm reading thread and the craft of margin notes. Close with the reminder that plain public JSON still powers honest tools."
+
+const COAST_DESC: str = "Open-Meteo hourly weather for the Big Sur coast, comfort thresholds you can edit, a ranked go-window table, and a two-sentence outing brief."
+const PULSE_DESC: str = "A five-row FX holdings table, live Frankfurter quotes, allocation weights, and a short portfolio tear-sheet from the AI prompt box."
+const RADAR_DESC: str = "Live Hacker News front-page JSON, a points-filtered shortlist, and a calm daily editorial folio."
+
+/// Catalog for `GET /api/v2/examples` (coast-weather and portfolio-pulse first).
+pub fn list_examples() -> auto.model.ExamplesResponse {
+    auto.model.ExamplesResponse {
+        examples: [
+            auto.model.ExampleInfo {
+                id: "coast-weather",
+                name: "Coast & Weather",
+                tagline: "Live coastal hourly weather & comfort window from Open-Meteo",
+                description: COAST_DESC.clone(),
+                box_count: 4,
+            },
+            auto.model.ExampleInfo {
+                id: "portfolio-pulse",
+                name: "Portfolio Pulse",
+                tagline: "Holdings table + live public FX/market quotes → allocation & AI brief",
+                description: PULSE_DESC.clone(),
+                box_count: 4,
+            },
+            auto.model.ExampleInfo {
+                id: "culture-radar",
+                name: "Reading & Culture Radar",
+                tagline: "Live Hacker News front-page JSON → filtered shortlist → daily editorial folio",
+                description: RADAR_DESC.clone(),
+                box_count: 3,
+            },
+        ],
+    }
+}
+
 pub fn seed_example(move project: auto.model.Project, example: str) -> auto.model.Project
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
     fails { sql.Error, std.os.Errno, auto.model.Error }
@@ -19,6 +74,15 @@ pub fn seed_example(move project: auto.model.Project, example: str) -> auto.mode
     if example.is_empty() {
         let _ = auto.store.append_event(project.id, "project.created", "", "Created project")?
         return project
+    }
+    if example == "coast-weather" {
+        return seed_coast_weather(project)?
+    }
+    if example == "portfolio-pulse" {
+        return seed_portfolio_pulse(project)?
+    }
+    if example == "culture-radar" {
+        return seed_culture_radar(project)?
     }
     if example == "river-levels" {
         return seed_river_levels(project)?
@@ -36,6 +100,15 @@ pub fn seed_example_quiet(move project: auto.model.Project, example: str) -> aut
     if example.is_empty() {
         let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Created project")?
         return project
+    }
+    if example == "coast-weather" {
+        return seed_coast_weather_quiet(project)?
+    }
+    if example == "portfolio-pulse" {
+        return seed_portfolio_pulse_quiet(project)?
+    }
+    if example == "culture-radar" {
+        return seed_culture_radar_quiet(project)?
     }
     if example == "river-levels" {
         return seed_river_levels_quiet(project)?
@@ -171,5 +244,162 @@ priv fn seed_northeast_quiet(move project: auto.model.Project) -> auto.model.Pro
     seed_northeast_graph(project.id)?
     set_brief(project.id, NE_BRIEF)?
     let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Seeded northeast")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn seed_file(project_id: str, box_id: str, filename: str, value: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let outputs = auto.engine.outputs_with(std.json.object().finish(), filename, value.clone())
+    auto.store.seed_box_value(project_id, box_id, outputs, value)?
+}
+
+priv fn coast_thresholds_config() -> std.json.Value {
+    parse_json("{\"title\":\"Comfort thresholds\",\"output_filename\":\"thresholds.json\",\"fields\":[{\"name\":\"location\",\"type\":\"text\"},{\"name\":\"min_temp_c\",\"type\":\"number\"},{\"name\":\"max_wind_kmh\",\"type\":\"number\"},{\"name\":\"max_rain_mm\",\"type\":\"number\"}]}")
+}
+
+priv fn coast_hourly_config() -> std.json.Value {
+    parse_json("{\"url\":\"https://api.open-meteo.com/v1/forecast?latitude=36.27&longitude=-121.81&hourly=temperature_2m,wind_speed_10m,precipitation&forecast_days=1\",\"extract_path\":\"hourly\",\"output_filename\":\"hourly.json\"}")
+}
+
+priv fn coast_comfort_config() -> std.json.Value {
+    parse_json("{\"filter\":\"temp_c >= 14 and wind_kmh <= 22 and rain_mm <= 0.5\",\"fields\":[\"hour\",\"temp_c\",\"wind_kmh\",\"rain_mm\",\"sky\"],\"sort\":\"temp_c\",\"sort_dir\":\"desc\",\"limit\":8,\"output_filename\":\"comfort.json\",\"mode\":\"collection\"}")
+}
+
+priv fn coast_brief_config() -> std.json.Value {
+    parse_json("{\"user_prompt_template\":\"Write a crisp 2-sentence coastal outing brief for {{thresholds.thresholds.json}} using these comfort hours: {{comfort.comfort.json}}\",\"system_prompt\":\"You are a calm coastal guide. Two sentences only.\",\"output_filename\":\"brief.md\",\"model\":\"openrouter/auto\"}")
+}
+
+priv fn seed_coast_graph(project_id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, auto.model.Error } {
+    let thresholds = auto.store.create_box(project_id, "thresholds", "input_form", -520.0, 0.0, coast_thresholds_config())?
+    let hourly = auto.store.create_box(project_id, "hourly_feed", "fetch_data", -160.0, 0.0, coast_hourly_config())?
+    let comfort = auto.store.create_box(project_id, "comfort_windows", "transform_data", 220.0, 0.0, coast_comfort_config())?
+    let brief = auto.store.create_box(project_id, "forecast_brief", "ai_prompt", 580.0, 0.0, coast_brief_config())?
+    let _ = auto.store.create_edge(project_id, thresholds.id, comfort.id, "thresholds", "thresholds.json")?
+    let _ = auto.store.create_edge(project_id, hourly.id, comfort.id, "hourly", "hourly.json")?
+    let _ = auto.store.create_edge(project_id, comfort.id, brief.id, "comfort", "comfort.json")?
+    let _ = auto.store.create_edge(project_id, thresholds.id, brief.id, "thresholds", "thresholds.json")?
+    let thresh_val = parse_json("{\"location\":\"Big Sur Coast\",\"min_temp_c\":14,\"max_wind_kmh\":22,\"max_rain_mm\":0.5}")
+    seed_file(project_id, thresholds.id, "thresholds.json", thresh_val)?
+    let hourly_val = parse_json(COAST_HOURLY)
+    seed_file(project_id, hourly.id, "hourly.json", hourly_val)?
+    let comfort_val = parse_json(COAST_COMFORT)
+    seed_file(project_id, comfort.id, "comfort.json", comfort_val)?
+    let brief_val = std.json.Value.Str { value: COAST_BRIEF_TEXT.clone() }
+    seed_file(project_id, brief.id, "brief.md", brief_val)?
+}
+
+priv fn seed_coast_weather(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_coast_graph(project.id)?
+    set_brief(project.id, COAST_DESC)?
+    let _ = auto.store.append_event(project.id, "project.created", "", "Seeded coast-weather")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn seed_coast_weather_quiet(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_coast_graph(project.id)?
+    set_brief(project.id, COAST_DESC)?
+    let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Seeded coast-weather")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn holdings_config() -> std.json.Value {
+    parse_json("{\"output_filename\":\"holdings.json\"}")
+}
+
+priv fn quotes_config() -> std.json.Value {
+    parse_json("{\"url\":\"https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR,GBP,JPY,CHF\",\"extract_path\":\"rates\",\"output_filename\":\"quotes.json\"}")
+}
+
+priv fn allocation_config() -> std.json.Value {
+    parse_json("{\"mode\":\"fx_allocation\",\"sort\":\"value_usd\",\"sort_dir\":\"desc\",\"output_filename\":\"allocation.json\"}")
+}
+
+priv fn pulse_brief_config() -> std.json.Value {
+    parse_json("{\"user_prompt_template\":\"Write a crisp portfolio tear-sheet brief from this allocation: {{allocation.allocation.json}}\",\"system_prompt\":\"You are a concise portfolio analyst. Two sentences only.\",\"output_filename\":\"pulse.md\",\"model\":\"openrouter/auto\"}")
+}
+
+priv fn seed_portfolio_graph(project_id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, auto.model.Error } {
+    let holdings = auto.store.create_box(project_id, "holdings", "data_table", -520.0, 0.0, holdings_config())?
+    let quotes = auto.store.create_box(project_id, "live_quotes", "fetch_data", -160.0, 0.0, quotes_config())?
+    let alloc = auto.store.create_box(project_id, "allocation", "transform_data", 220.0, 0.0, allocation_config())?
+    let brief = auto.store.create_box(project_id, "pulse_brief", "ai_prompt", 580.0, 0.0, pulse_brief_config())?
+    let _ = auto.store.create_edge(project_id, holdings.id, alloc.id, "holdings", "holdings.json")?
+    let _ = auto.store.create_edge(project_id, quotes.id, alloc.id, "live_quotes", "quotes.json")?
+    let _ = auto.store.create_edge(project_id, alloc.id, brief.id, "allocation", "allocation.json")?
+    seed_file(project_id, holdings.id, "holdings.json", parse_json(HOLDINGS_JSON))?
+    seed_file(project_id, quotes.id, "quotes.json", parse_json(QUOTES_JSON))?
+    seed_file(project_id, alloc.id, "allocation.json", parse_json(ALLOCATION_JSON))?
+    seed_file(project_id, brief.id, "pulse.md", std.json.Value.Str { value: PULSE_BRIEF.clone() })?
+}
+
+priv fn seed_portfolio_pulse(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_portfolio_graph(project.id)?
+    set_brief(project.id, PULSE_DESC)?
+    let _ = auto.store.append_event(project.id, "project.created", "", "Seeded portfolio-pulse")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn seed_portfolio_pulse_quiet(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_portfolio_graph(project.id)?
+    set_brief(project.id, PULSE_DESC)?
+    let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Seeded portfolio-pulse")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn hn_feed_config() -> std.json.Value {
+    parse_json("{\"url\":\"https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=12\",\"extract_path\":\"hits\",\"output_filename\":\"hn.json\"}")
+}
+
+priv fn top_picks_config() -> std.json.Value {
+    parse_json("{\"filter\":\"points >= 80\",\"fields\":[\"title\",\"points\",\"author\",\"url\"],\"sort\":\"points\",\"sort_dir\":\"desc\",\"limit\":5,\"output_filename\":\"picks.json\",\"mode\":\"collection\"}")
+}
+
+priv fn folio_config() -> std.json.Value {
+    parse_json("{\"user_prompt_template\":\"Distill a calm, non-hype daily reading folio from these picks: {{picks.picks.json}}\",\"system_prompt\":\"You are a quiet editor. Two sentences, no hype.\",\"output_filename\":\"folio.md\",\"model\":\"openrouter/auto\"}")
+}
+
+priv fn seed_culture_graph(project_id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, auto.model.Error } {
+    let feed = auto.store.create_box(project_id, "hn_feed", "fetch_data", -360.0, 0.0, hn_feed_config())?
+    let picks = auto.store.create_box(project_id, "top_picks", "transform_data", 40.0, 0.0, top_picks_config())?
+    let folio = auto.store.create_box(project_id, "editorial_folio", "ai_prompt", 440.0, 0.0, folio_config())?
+    let _ = auto.store.create_edge(project_id, feed.id, picks.id, "hn", "hn.json")?
+    let _ = auto.store.create_edge(project_id, picks.id, folio.id, "picks", "picks.json")?
+    seed_file(project_id, feed.id, "hn.json", parse_json(HN_HITS))?
+    seed_file(project_id, picks.id, "picks.json", parse_json(HN_PICKS))?
+    seed_file(project_id, folio.id, "folio.md", std.json.Value.Str { value: FOLIO_BRIEF.clone() })?
+}
+
+priv fn seed_culture_radar(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_culture_graph(project.id)?
+    set_brief(project.id, RADAR_DESC)?
+    let _ = auto.store.append_event(project.id, "project.created", "", "Seeded culture-radar")?
+    auto.store.get_project(project.id)? ?? project
+}
+
+priv fn seed_culture_radar_quiet(move project: auto.model.Project) -> auto.model.Project
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error }
+{
+    seed_culture_graph(project.id)?
+    set_brief(project.id, RADAR_DESC)?
+    let _ = auto.store.append_event_quiet(project.id, "project.created", "", "Seeded culture-radar")?
     auto.store.get_project(project.id)? ?? project
 }

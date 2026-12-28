@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS boxes(
     last_error TEXT NOT NULL DEFAULT '',
     last_summary_json TEXT NOT NULL DEFAULT 'null',
     outputs_json TEXT NOT NULL DEFAULT '{}',
+    last_good_json TEXT NOT NULL DEFAULT 'null',
     FOREIGN KEY(project_id) REFERENCES projects(id)
 );
 CREATE INDEX IF NOT EXISTS boxes_by_project ON boxes(project_id);
@@ -107,6 +108,7 @@ priv struct BoxRow {
     last_error: str,
     last_summary_json: str,
     outputs_json: str,
+    last_good_json: str,
 }
 
 @derive(sql.Row)
@@ -184,6 +186,8 @@ priv struct ProposalRow {
 
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
+    // Best-effort upgrade for DBs created before Milestone 3.
+    let _ = sql"ALTER TABLE boxes ADD COLUMN last_good_json TEXT NOT NULL DEFAULT 'null'".exec() catch { _ => 0 }
 }
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } {
@@ -229,7 +233,29 @@ priv fn parse_value(text: str) -> std.json.Value {
     std.json.Value.parse(text) ?? .Null
 }
 
+/// Primary display value: first non-null output file, else execution summary.
+priv fn primary_value(outputs: std.json.Value, summary: std.json.Value) -> std.json.Value {
+    if outputs.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(outputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let v = field.value.to_value()
+            if !v.is_null() {
+                return v
+            }
+        }
+    }
+    if !summary.is_null() { return summary.clone() }
+    .Null
+}
+
 priv fn box_from(row: BoxRow) -> auto.model.BoxNode {
+    let outputs = parse_value(row.outputs_json)
+    let summary = parse_value(row.last_summary_json)
+    let last_good = parse_value(row.last_good_json)
+    let value = primary_value(outputs, summary)
     auto.model.BoxNode {
         id: row.id.clone(),
         name: row.name.clone(),
@@ -240,9 +266,11 @@ priv fn box_from(row: BoxRow) -> auto.model.BoxNode {
         execution: auto.model.BoxExec {
             status: row.last_status.clone(),
             error: row.last_error.clone(),
-            summary: parse_value(row.last_summary_json),
+            summary,
         },
-        outputs: parse_value(row.outputs_json),
+        outputs,
+        value: if value.is_null() { last_good.clone() } else { value },
+        last_good_value: last_good,
     }
 }
 
@@ -307,7 +335,7 @@ pub fn create_project(name: str, brief: str) -> auto.model.Project
 }
 
 pub fn list_boxes(project_id: str) -> Vec<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json FROM boxes WHERE project_id = $project_id ORDER BY name, id".query_as<BoxRow>()?
+    let rows = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json FROM boxes WHERE project_id = $project_id ORDER BY name, id".query_as<BoxRow>()?
     let out: Vec<auto.model.BoxNode> = []
     for r in rows {
         out.push(box_from(r))
@@ -316,7 +344,7 @@ pub fn list_boxes(project_id: str) -> Vec<auto.model.BoxNode> needs { sql.Db } f
 }
 
 pub fn get_box(project_id: str, box_id: str) -> Option<BoxRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json FROM boxes WHERE project_id = $project_id AND id = $box_id".query_opt<BoxRow>()?
+    sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json FROM boxes WHERE project_id = $project_id AND id = $box_id".query_opt<BoxRow>()?
 }
 
 pub fn get_box_node(project_id: str, box_id: str) -> Option<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
@@ -325,7 +353,7 @@ pub fn get_box_node(project_id: str, box_id: str) -> Option<auto.model.BoxNode> 
 }
 
 pub fn find_box_by_name(project_id: str, name: str) -> Option<auto.model.BoxNode> needs { sql.Db } fails { sql.Error } {
-    let .Some(row) = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json FROM boxes WHERE project_id = $project_id AND name = $name".query_opt<BoxRow>()? else {
+    let .Some(row) = sql"SELECT id, project_id, name, app_id, pos_x, pos_y, config_json, run_count, last_status, last_error, last_summary_json, outputs_json, coalesce(last_good_json, 'null') AS last_good_json FROM boxes WHERE project_id = $project_id AND name = $name".query_opt<BoxRow>()? else {
         return .None
     }
     .Some(box_from(row))
@@ -422,15 +450,43 @@ pub fn set_box_outputs(project_id: str, box_id: str, outputs: std.json.Value) ne
     let _ = sql"UPDATE boxes SET outputs_json = $body WHERE project_id = $project_id AND id = $box_id".exec()?
 }
 
+/// Seed or refresh the preserved last-good primary value (and optionally current outputs).
+pub fn set_box_last_good(project_id: str, box_id: str, value: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.Value.encode(value)
+    let _ = sql"UPDATE boxes SET last_good_json = $body WHERE project_id = $project_id AND id = $box_id".exec()?
+}
+
+/// Persist outputs + succeeded execution + last_good in one shot (living-example seeds).
+pub fn seed_box_value(project_id: str, box_id: str, outputs: std.json.Value, value: std.json.Value)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let body = std.json.Value.encode(outputs)
+    let summary_json = std.json.Value.encode(value)
+    let good = summary_json.clone()
+    let status = "succeeded"
+    let err = ""
+    let _ = sql"UPDATE boxes SET outputs_json = $body, last_status = $status, last_error = $err, last_summary_json = $summary_json, last_good_json = $good WHERE project_id = $project_id AND id = $box_id".exec()?
+}
+
 pub fn set_box_execution(project_id: str, box_id: str, status: str, error: str, summary: std.json.Value, bump_run: bool)
     needs { sql.Db }
     fails { sql.Error }
 {
     let summary_json = std.json.Value.encode(summary)
+    let ok = status == "succeeded" && !summary.is_null()
     if bump_run {
-        let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+        if ok {
+            let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json, last_good_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+        } else {
+            let _ = sql"UPDATE boxes SET run_count = run_count + 1, last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+        }
     } else {
-        let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+        if ok {
+            let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json, last_good_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+        } else {
+            let _ = sql"UPDATE boxes SET last_status = $status, last_error = $error, last_summary_json = $summary_json WHERE project_id = $project_id AND id = $box_id".exec()?
+        }
     }
 }
 
