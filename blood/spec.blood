@@ -132,15 +132,36 @@ pub fn validate_spec(spec: auto.model.ProjectSpec) -> Vec<auto.model.SpecIssue> 
         titles.insert(title.clone(), b.id.clone())
         titles.insert(b.id.clone(), b.id.clone())
     }
+    let box_names: Vec<str> = []
+    for b in spec.boxes {
+        if !b.id.is_empty() && !box_names.contains(b.id) {
+            box_names.push(b.id.clone())
+        }
+        if !b.title.is_empty() && !box_names.contains(b.title) {
+            box_names.push(b.title.clone())
+        }
+    }
     let edge_seen: Set<str> = Set.new()
     for e in spec.edges {
         let from_id = resolve_box_ref(e.from, titles)
         let to_id = resolve_box_ref(e.to, titles)
         if from_id.is_none() {
-            errors.push(issue("box_not_found", "edge from '${e.from}' not found", .None, field_some("from")))
+            let hint = closest_box_ref_hint(e.from, box_names)
+            errors.push(issue(
+                "box_not_found",
+                "edge from '${e.from}' not found${hint}",
+                .None,
+                field_some("from"),
+            ))
         }
         if to_id.is_none() {
-            errors.push(issue("box_not_found", "edge to '${e.to}' not found", .None, field_some("to")))
+            let hint = closest_box_ref_hint(e.to, box_names)
+            errors.push(issue(
+                "box_not_found",
+                "edge to '${e.to}' not found${hint}",
+                .None,
+                field_some("to"),
+            ))
         }
         let .Some(src) = from_id else { continue }
         let .Some(dst) = to_id else { continue }
@@ -165,6 +186,43 @@ pub fn validate_spec(spec: auto.model.ProjectSpec) -> Vec<auto.model.SpecIssue> 
 
 priv fn resolve_box_ref(name: str, titles: Map<str, str>) -> Option<str> {
     titles.lookup(name)
+}
+
+/// Cheap edit-distance hint against known box ids/titles for edge typos (`from: "bilss"`).
+priv fn closest_box_ref_hint(want: str, names: Vec<str>) -> str {
+    let want_l = lower_ascii_spec(want)
+    let best = ""
+    let best_score: i64 = 1_000_000
+    for key in names {
+        let score = name_distance_spec(want_l, lower_ascii_spec(key))
+        if score < best_score {
+            best_score = score
+            best = key.clone()
+        }
+    }
+    if best.is_empty() || best_score > 4 { "" } else { " (did you mean '${best}'?)" }
+}
+
+priv fn lower_ascii_spec(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        out.push(std.text.from_utf8([lower]) ?? "")
+    }
+    out
+}
+
+priv fn name_distance_spec(a: str, b: str) -> i64 {
+    let la = a.len().to_i64()
+    let lb = b.len().to_i64()
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let mism: i64 = 0
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { mism += 1 }
+    }
+    let diff = if la > lb { la - lb } else { lb - la }
+    mism + diff
 }
 
 /// Build id/title lookup from a validated (or raw) spec.
@@ -568,7 +626,13 @@ priv fn recompute_spec_locals(project_id: str, offline: bool)
 }
 
 priv fn structured_exec_summary(message: str) -> (str, std.json.Value) {
-    let codes: Vec<str> = ["unresolved_ref", "type_mismatch", "invalid_expression", "ai_not_configured"]
+    let codes: Vec<str> = [
+        "unresolved_ref",
+        "type_mismatch",
+        "invalid_expression",
+        "upstream_failed",
+        "ai_not_configured",
+    ]
     for code in codes {
         let p = "${code}: "
         if message.starts_with(p) {
@@ -647,9 +711,13 @@ pub fn apply_spec(project_id: str, move raw: auto.model.ProjectSpec, offline: bo
     }
     let _ = auto.store.append_event_quiet(project_id, "spec.applied", "", "Applied project spec")?
     let inspect = auto.store.build_inspect(project_id)?
+    let errors = inspect.errors.clone()
+    let ok = errors.is_empty()
     auto.model.SpecApplyResult {
         spec: export_spec(project_id)?,
         inspect,
+        errors,
+        ok,
     }
 }
 
@@ -868,15 +936,15 @@ priv fn transform_schema_entry() -> std.json.Value {
     root.push("config_fields", .List { items: fields })
     root.push("kind", .Str { value: "local" })
     let grammar = std.json.object()
-    grammar.push("filter", .Str { value: "Boolean predicate over row fields and $$ref.field; supports &&/||/and/or, comparisons, today(), days_until(field)" })
+    grammar.push("filter", .Str { value: "Boolean predicate over row fields and $$ref.field; supports &&/||/and/or, comparisons (== != < <= > >=), today(), days_until(field). ===/!== → invalid_expression. Unknown unquoted identifiers → unresolved_ref (never string literals)." })
     grammar.push("join", std.json.Value.parse("{\"on\":\"key\",\"left\":\"optional upstream alias\",\"right\":\"optional upstream alias\",\"how\":\"inner|left\"}") ?? .Null)
-    grammar.push("derive", .Str { value: "map of col -> expr with + - * / days_until() and boolean predicates" })
+    grammar.push("derive", .Str { value: "map of col -> expr with + - * / days_until() and boolean predicates; bare identifiers must resolve to row fields" })
     grammar.push("aggregate", std.json.Value.parse("{\"op\":\"sum|count|min|max|avg\",\"field\":\"amount\",\"as\":\"total\",\"group_by\":\"optional\"}") ?? .Null)
     grammar.push("expression", .Str { value: "shorthand sum(field)|count()|min|max|avg OR legacy . / river convert; unknown syntax fails invalid_expression" })
     grammar.push("today", .Str { value: "today() returns YYYY-MM-DD; override via AUTO_TODAY or spec.today; today()+N / today()-$$ref supported" })
     grammar.push("days_until", .Str { value: "days_until(due) signed integer days from today() to ISO date field" })
     grammar.push("pipeline", .Str { value: "join -> derive -> filter -> sort -> limit -> aggregate" })
-    grammar.push("refs", .Str { value: "$$ref.field resolves against edge alias, source box id, and source box title (case-insensitive / slug-normalized). Unresolved refs fail with unresolved_ref. Type-mismatched ordered compares fail with type_mismatch." })
+    grammar.push("refs", .Str { value: "$$ref.field resolves against edge alias, source box id, and source box title (case-insensitive / slug-normalized). Unresolved refs fail with unresolved_ref (field typos suggest closest field on that box; available upstream list is deduplicated). Type-mismatched ordered compares fail with type_mismatch. Failed upstream boxes cause downstream transform_data to fail with upstream_failed." })
     root.push("grammar", grammar.finish())
     root.finish()
 }

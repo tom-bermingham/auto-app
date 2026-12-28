@@ -46,7 +46,9 @@ Notes:
   Expressions use AUTO's built-in grammar (not jq).
   See blood/AGENTS.md and GET /api/v2/schema for the full transform grammar.
 """
-    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    // Tess: `auto --help` / `auto help` must end with a trailing newline.
+    let out = if text.ends_with("\n") { text.clone() } else { "${text}\n" }
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
 }
 
 priv fn serve(port: u16, db_path: str)

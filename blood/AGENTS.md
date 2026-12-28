@@ -48,10 +48,15 @@ auto help | auto --help | auto -h
 
 - Box ids are **project-scoped** (two projects may both use `thresholds`).
 - Duplicate ids in one project → `duplicate_box_id` (validate / `409` on apply).
-- `$ref.field` resolves against edge **alias**, source box **id**, and source box **title** (case-insensitive / slug-normalized). Unresolved → `unresolved_ref` with available upstream + closest-name hint.
+- `$ref.field` resolves against edge **alias**, source box **id**, and source box **title** (case-insensitive / slug-normalized). Unresolved → `unresolved_ref` with available upstream + closest-name hint. Unknown field on a resolved box suggests the closest **field** (e.g. `did you mean 'window.days_ahead'?`), not the box name.
+- Unknown unquoted identifiers in comparisons / derive (typos like `itme`, `tru`, `targt`) → `unresolved_ref` (never silent string literals, never `type_mismatch` pretending the typo is a string).
+- Unsupported operators `===` / `!==` → `invalid_expression`.
 - Type-mismatched ordered compares (ISO date vs number, non-numeric string vs number) → `type_mismatch`.
+- Downstream of a failed upstream box → `upstream_failed` (not `"transform expects an array input"`).
 - `cycle_detected` includes the cycle path (`a -> b -> a`).
 - `unknown_app_id` lists allowed app ids.
+- Edge `from`/`to` typos include a `did you mean '<closest>'?` hint against box ids/titles.
+- `PUT …/spec` response includes top-level `errors` (mirrors `inspect.errors`) and `ok`.
 
 ## `transform_data` pipeline
 

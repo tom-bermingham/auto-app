@@ -280,6 +280,10 @@ pub struct CheckReport {
 pub struct SpecApplyResult {
     pub spec: ProjectSpec,
     pub inspect: Inspect,
+    /// Mirrors `inspect.errors` so callers see box execution failures at the top level.
+    pub errors: Vec<InspectBoxError> = [],
+    /// `true` when `errors` is empty.
+    pub ok: bool = true,
 }
 
 @derive(std.Json, Eq, Show)

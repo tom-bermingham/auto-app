@@ -173,8 +173,10 @@ Validation covers: missing box `id`/`app_id`, duplicate box IDs, unknown `app_id
 When valid: boxes omitting `x` or `y` get topological DAG column coordinates automatically (`x = 80 + column * 320`, `y = 120 + row_in_col * 220`). The server replaces boxes & edges, seeds any supplied `fixture` as `value`/`last_good_value`, runs local boxes (`input_form`, `data_table`, `asset_table`, `transform_data`, `publish_files`) in topological order, persists history, and returns `200`:
 
 ```json
-{ "spec": { }, "inspect": { } }
+{ "spec": { }, "inspect": { }, "errors": [], "ok": true }
 ```
+
+Top-level `errors` mirrors `inspect.errors`; `ok` is `errors.len() == 0` so callers see box execution failures without digging into `inspect`. Duplicate box ids in the request body return `409` `{ "code": "duplicate_box_id", ... }` (not `400 invalid_spec`).
 
 ## Boxes
 

@@ -645,10 +645,46 @@ priv fn inputs_get_fuzzy(inputs: std.json.Value, head: str) -> Option<std.json.V
     .Some(direct)
 }
 
-/// List upstream box keys and a sample of their fields for error messages.
+/// Collect object keys (deduplicated) from a JSON object.
+priv fn object_field_names(obj: std.json.Value) -> Vec<str> {
+    let fields: Vec<str> = []
+    if !obj.is_object() { return fields }
+    let doc = std.json.Doc.parse(std.json.Value.encode(obj)) ?? std.json.Doc.new()
+    let root = doc.root()
+    let it = root.fields()
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        let key = field.key_str()
+        if !fields.contains(key) {
+            fields.push(key)
+        }
+    }
+    fields
+}
+
+/// Field names visible on a primary value (object or first array row).
+priv fn primary_field_names(primary: std.json.Value) -> Vec<str> {
+    if primary.is_object() {
+        return object_field_names(primary)
+    }
+    if primary.is_array() && primary.len() > 0 {
+        let row = primary.at(0) catch { _ => return [] }
+        return object_field_names(row)
+    }
+    []
+}
+
+/// Sample fields for an upstream inputs node (file-map or primary).
+priv fn node_field_names(node: std.json.Value) -> Vec<str> {
+    let primary = if node.is_object() { primary_from_value_map(node) } else { node.clone() }
+    primary_field_names(primary)
+}
+
+/// List upstream box keys and a sample of their fields for error messages (each box once).
 priv fn describe_upstream(inputs: std.json.Value) -> str {
     if !inputs.is_object() { return "(no upstream boxes)" }
     let parts: Vec<str> = []
+    let seen_payloads: Set<str> = Set.new()
     let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
     let root = doc.root()
     let it = root.fields()
@@ -656,55 +692,68 @@ priv fn describe_upstream(inputs: std.json.Value) -> str {
         let .Some(field) = it.next(root) else { break }
         let key = field.key_str()
         let node = field.value.to_value()
-        let primary = if node.is_object() { primary_from_value_map(node) } else { node.clone() }
-        let fields: Vec<str> = []
-        if primary.is_object() {
-            let pdoc = std.json.Doc.parse(std.json.Value.encode(primary)) ?? std.json.Doc.new()
-            let proot = pdoc.root()
-            let pit = proot.fields()
-            loop {
-                let .Some(pf) = pit.next(proot) else { break }
-                fields.push(pf.key_str())
-                if fields.len() >= 8 { break }
-            }
-        } else if primary.is_array() && primary.len() > 0 {
-            let row = primary.at(0) catch { _ => .Null }
-            if row.is_object() {
-                let rdoc = std.json.Doc.parse(std.json.Value.encode(row)) ?? std.json.Doc.new()
-                let rroot = rdoc.root()
-                let rit = rroot.fields()
-                loop {
-                    let .Some(rf) = rit.next(rroot) else { break }
-                    fields.push(rf.key_str())
-                    if fields.len() >= 8 { break }
-                }
-            }
+        // collection_inputs indexes the same box under alias/id/name/slug — show once.
+        let payload_key = std.json.Value.encode(node)
+        if seen_payloads.contains(payload_key) { continue }
+        seen_payloads.insert(payload_key)
+        let fields = node_field_names(node)
+        let capped: Vec<str> = []
+        for f in fields {
+            capped.push(f.clone())
+            if capped.len() >= 8 { break }
         }
-        let field_list = if fields.is_empty() { "?" } else { std.text.join(fields, ", ") }
+        let field_list = if capped.is_empty() { "?" } else { std.text.join(capped, ", ") }
         parts.push("${key}{${field_list}}")
         if parts.len() >= 12 { break }
     }
     if parts.is_empty() { "(no upstream boxes)" } else { std.text.join(parts, "; ") }
 }
 
-priv fn closest_name_hint(want: str, inputs: std.json.Value) -> str {
-    if !inputs.is_object() { return "" }
+/// Deduplicated row-field list for unresolved bare-identifier errors.
+priv fn describe_row_fields(row: std.json.Value) -> str {
+    let fields = object_field_names(row)
+    if fields.is_empty() { "(no row fields)" } else { std.text.join(fields, ", ") }
+}
+
+priv fn closest_among(want: str, candidates: Vec<str>) -> str {
     let want_l = lower_ascii(want)
     let best = ""
     let best_score: i64 = 1_000_000
-    let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
-    let root = doc.root()
-    let it = root.fields()
-    loop {
-        let .Some(field) = it.next(root) else { break }
-        let key = field.key_str()
+    for key in candidates {
         let score = name_distance(want_l, lower_ascii(key))
         if score < best_score {
             best_score = score
             best = key.clone()
         }
     }
-    if best.is_empty() || best_score > 4 { "" } else { " (did you mean '${best}'?)" }
+    if best.is_empty() || best_score > 4 { "" } else { best }
+}
+
+priv fn did_you_mean(name: str) -> str {
+    if name.is_empty() { "" } else { " (did you mean '${name}'?)" }
+}
+
+priv fn closest_name_hint(want: str, inputs: std.json.Value) -> str {
+    if !inputs.is_object() { return "" }
+    let candidates: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+    let root = doc.root()
+    let it = root.fields()
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        let key = field.key_str()
+        if seen.contains(key) { continue }
+        seen.insert(key.clone())
+        candidates.push(key)
+    }
+    did_you_mean(closest_among(want, candidates))
+}
+
+priv fn closest_field_hint(box_name: str, want_field: str, node: std.json.Value) -> str {
+    let fields = node_field_names(node)
+    let best = closest_among(want_field, fields)
+    if best.is_empty() { "" } else { did_you_mean("${box_name}.${best}") }
 }
 
 priv fn name_distance(a: str, b: str) -> i64 {
@@ -752,15 +801,52 @@ priv fn require_upstream_ref(path: str, inputs: std.json.Value) -> std.json.Valu
         return v
     }
     let p = strip_ref_sigils(path)
-    let head = {
-        let parts = p.split(".")
-        if parts.len() > 0 { parts[0].clone() } else { p.clone() }
+    let parts = p.split(".")
+    let head = if parts.len() > 0 { parts[0].clone() } else { p.clone() }
+    let rest_parts: Vec<str> = []
+    for i in 1..parts.len() {
+        rest_parts.push(parts[i].clone())
     }
+    let rest = std.text.join(rest_parts, ".")
     let avail = describe_upstream(inputs)
+    // Box resolved but field missing → suggest closest *field* on that box (not the box name).
+    if !rest.is_empty() {
+        if inputs_get_fuzzy(inputs, head) is .Some(node) {
+            let hint = closest_field_hint(head, rest, node)
+            fail coded_err(
+                "unresolved_ref",
+                "unresolved ref '${path}'${hint}; available upstream: ${avail}",
+            )
+        }
+    }
     let hint = closest_name_hint(head, inputs)
     fail coded_err(
         "unresolved_ref",
         "unresolved ref '${path}'${hint}; available upstream: ${avail}",
+    )
+}
+
+/// True when `field` is a key on the row object (even if its value is null).
+priv fn row_has_field(row: std.json.Value, field: str) -> bool {
+    if !row.is_object() { return false }
+    let _ = row.get(field) catch { _ => return false }
+    true
+}
+
+/// Reject unknown bare identifiers loudly (never coerce them to string literals).
+priv fn require_row_or_literal_ident(row: std.json.Value, ident: str, inputs: std.json.Value) -> std.json.Value
+    fails { RunError }
+{
+    if row_has_field(row, ident) {
+        return row_field(row, ident)
+    }
+    let fields = object_field_names(row)
+    let hint = did_you_mean(closest_among(ident, fields))
+    let avail_rows = describe_row_fields(row)
+    let avail_up = describe_upstream(inputs)
+    fail coded_err(
+        "unresolved_ref",
+        "unknown identifier '${ident}'${hint}; available row fields: ${avail_rows}; available upstream: ${avail_up}",
     )
 }
 
@@ -903,18 +989,13 @@ priv fn eval_value(row: std.json.Value, raw: str, inputs: std.json.Value) -> std
     if looks_like_upstream_ref(t) || t.starts_with("$") {
         return require_upstream_ref(t, inputs)?
     }
-    // Bare identifier: row field first, then upstream single-segment ref,
-    // then unquoted string literal (legacy filters like `market == NYC`).
-    let from_row = row_field(row, t)
-    if !from_row.is_null() {
-        return from_row
-    }
+    // Numeric literal first so `42` is not treated as an identifier.
     let parsed = std.num.parse_f64(t) catch { _ => {
         if t.contains(".") {
             return require_upstream_ref(t, inputs)?
         }
-        // Legacy bare tokens are string literals when they are not a row field.
-        return std.json.Value.Str { value: t.clone() }
+        // Bare identifier: must be an existing row field (never a silent string literal).
+        return require_row_or_literal_ident(row, t, inputs)?
     }}
     std.json.Value.from_f64(parsed)
 }
@@ -958,12 +1039,23 @@ priv fn compare_values_strict(left: std.json.Value, right: std.json.Value, op: s
     )
 }
 
+priv fn reject_unsupported_ops(expr: str) fails { RunError } {
+    // Reject before `==` / `!=` splitting, which would mis-parse these.
+    if expr.contains("===") {
+        fail coded_err("invalid_expression", "Unsupported operator '==='; use '==' instead")
+    }
+    if expr.contains("!==") {
+        fail coded_err("invalid_expression", "Unsupported operator '!=='; use '!=' instead")
+    }
+}
+
 priv fn eval_clause(row: std.json.Value, clause: str, inputs: std.json.Value) -> bool
     needs { std.sys.Env, std.sys.Clock }
     fails { RunError }
 {
     let c = clause.trim()
     if c.is_empty() { return true }
+    reject_unsupported_ops(c)?
     let ops: Vec<str> = ["==", "!=", ">=", "<=", ">", "<"]
     for op in ops {
         let parts = split_top(c, op)
@@ -985,6 +1077,7 @@ priv fn eval_filter(row: std.json.Value, expr: str, inputs: std.json.Value) -> b
     fails { RunError }
 {
     let e = expr.trim()
+    reject_unsupported_ops(e)?
     if e.starts_with("(") && e.ends_with(")") {
         return eval_filter(row, e[1..e.len() - 1].clone(), inputs)?
     }
@@ -1579,6 +1672,16 @@ priv fn run_transform(project_id: str, state: auto.store.BoxState)
     needs { sql.Db, std.sys.Env, std.sys.Clock }
     fails { sql.Error, RunError }
 {
+    // Prefer a loud upstream_failed over a confusing "transform expects an array input".
+    let edges = auto.store.list_edges(project_id)?
+    for e in edges {
+        if e.dst_box_id != state.id { continue }
+        let .Some(src) = auto.store.box_state(project_id, e.src_box_id)? else { continue }
+        if src.last_status == "error" || src.last_status == "failed" {
+            let label = if !src.name.is_empty() { src.name.clone() } else { src.id.clone() }
+            fail coded_err("upstream_failed", "Upstream box '${label}' failed")
+        }
+    }
     let inputs = collection_inputs(project_id, state.id)?
     let result = transform_pipeline(state.config, inputs)?
     let filename = cfg_str(state.config, "output_filename", "output.json")
@@ -1646,7 +1749,13 @@ priv fn split_run_error(message: str) -> (str, str) {
         return (AI_NOT_CONFIGURED.clone(), message[prefix.len()..message.len()].clone())
     }
     // Structured engine codes: `unresolved_ref: ...`, `type_mismatch: ...`, `invalid_expression: ...`
-    let codes: Vec<str> = ["unresolved_ref", "type_mismatch", "invalid_expression", "ai_not_configured"]
+    let codes: Vec<str> = [
+        "unresolved_ref",
+        "type_mismatch",
+        "invalid_expression",
+        "upstream_failed",
+        "ai_not_configured",
+    ]
     for code in codes {
         let p = "${code}: "
         if message.starts_with(p) {

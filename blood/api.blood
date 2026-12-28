@@ -384,10 +384,14 @@ priv fn put_spec(req: http.Request, project_id: str) -> http.Response
     let issues = auto.spec.validate_spec(draft)
     if !issues.is_empty() {
         // Surface missing_field as the unified single-error shape (never invalid_json).
+        // Duplicate box ids → 409 so runtime matches the docs / schema.
         for i in 0..issues.len() {
             let .Some(iss) = issues.get_cloned(i) else { continue }
             if iss.code == "missing_field" {
                 return api_err(400, iss.code, iss.message, iss.box, iss.field)
+            }
+            if iss.code == "duplicate_box_id" {
+                return api_err(409, iss.code, iss.message, iss.box, iss.field)
             }
         }
         return http.Response.json(400, auto.model.InvalidSpecError { errors: issues })
