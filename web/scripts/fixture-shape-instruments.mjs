@@ -206,7 +206,7 @@ const html = `<!doctype html>
         <div class="node-hour-strip">
           <div class="hour-strip-head">
             <span class="hour-strip-window reading-value">10:00 – 16:00</span>
-            <span class="hour-strip-summary">5 hrs calm</span>
+            <span class="hour-strip-summary">5 hrs</span>
           </div>
           <div class="hour-strip-track">
             ${["07","08","09","10","11","12","13","14","15","16","17","18","19","20"]
