@@ -408,29 +408,27 @@ export function formFieldDiffLines(
   return lines;
 }
 
-/** Hour-count label for strips / variation deltas — "calm" only when titled comfort. */
-export function hourCountLabel(n: number, title = ""): string {
-  const calm = /comfort/i.test(title);
-  if (n === 1) return calm ? "1 hr calm" : "1 hr";
-  return calm ? `${n} hrs calm` : `${n} hrs`;
+/** Hour-count label for strips / variation deltas — always plain "N hrs" / "1 hr". */
+export function hourCountLabel(n: number): string {
+  if (n === 1) return "1 hr";
+  return `${n} hrs`;
 }
 
 /** Count/total for quiet variation comparison on array surfaces (hours). */
 export function numericSnapshot(
   content: unknown,
-  title = "",
 ): { count: number; label: string } | null {
   if (Array.isArray(content)) {
     const n = content.length;
     if (!n) return null;
-    return { count: n, label: hourCountLabel(n, title) };
+    return { count: n, label: hourCountLabel(n) };
   }
   return null;
 }
 
 /**
  * Quiet comparison line when this box is a variation of another on the canvas.
- * Forms compare field-by-field; hour lists keep hrs (calm only for comfort titles).
+ * Forms compare field-by-field; hour lists use plain hrs labels.
  */
 export function variationDelta(
   box: BoxNode,
@@ -476,8 +474,8 @@ export function variationDelta(
     }
   }
 
-  const mine = numericSnapshot(mineContent, box.name);
-  const theirs = numericSnapshot(theirsContent, original.name);
+  const mine = numericSnapshot(mineContent);
+  const theirs = numericSnapshot(theirsContent);
   if (!mine || !theirs) return null;
 
   const diff = mine.count - theirs.count;
@@ -897,7 +895,7 @@ export type HourStripSurface = {
   lit: string[];
   /** Headline window, e.g. "10:00 – 14:00". */
   windowLabel: string;
-  /** e.g. "5 hrs" or "5 hrs calm" when the title mentions comfort. */
+  /** e.g. "5 hrs" or "1 hr". */
   summary: string;
 };
 
@@ -2266,7 +2264,7 @@ export function arrayAsHourStrip(
     kind: "hour_strip",
     lit: unique,
     windowLabel,
-    summary: hourCountLabel(n, box?.name || ""),
+    summary: hourCountLabel(n),
   };
 }
 

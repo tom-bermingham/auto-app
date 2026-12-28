@@ -319,11 +319,11 @@ describe("display helpers", () => {
     expect(surface.kind).toBe("hour_strip");
     if (surface.kind !== "hour_strip") return;
     expect(surface.lit).toContain("10:00");
-    expect(surface.summary).toMatch(/5 hrs calm/);
+    expect(surface.summary).toBe("5 hrs");
     expect(surface.windowLabel).toBe("10:00 – 16:00");
   });
 
-  it("uses neutral hour-strip copy when the title is not comfort", () => {
+  it("uses the same plain hour-strip copy for a commute-titled box", () => {
     const commute = box({
       name: "commute_hours",
       app_id: "transform_data",
@@ -339,7 +339,6 @@ describe("display helpers", () => {
     if (surface.kind !== "hour_strip") return;
     expect(surface.lit).toHaveLength(4);
     expect(surface.summary).toBe("4 hrs");
-    expect(surface.summary).not.toMatch(/calm/);
   });
 
   it("keeps dense hourly feeds as series curves with hover pills", () => {
@@ -382,7 +381,8 @@ describe("display helpers", () => {
     });
     expect(baseTitleKey(copy.name)).toBe("comfort windows");
     const delta = variationDelta(copy, [original, copy], []);
-    expect(delta).toMatch(/3 hrs calm/);
+    expect(delta).toMatch(/3 hrs/);
+    expect(delta).not.toMatch(/calm/);
     expect(delta).toMatch(/2 hrs fewer/);
     expect(delta).toMatch(/Comfort windows/);
   });
@@ -919,7 +919,7 @@ describe("display helpers", () => {
     expect(surface.kind).toBe("hour_strip");
     if (surface.kind !== "hour_strip") return;
     expect(surface.lit).toContain("10:00");
-    expect(surface.summary).toMatch(/5 hrs calm/);
+    expect(surface.summary).toBe("5 hrs");
   });
 
   it("keeps Portfolio Pulse allocation as a stacked proportional bar", () => {

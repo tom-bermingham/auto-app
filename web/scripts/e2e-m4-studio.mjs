@@ -61,7 +61,7 @@ await page.waitForTimeout(900);
 
 const comfort = page.locator(".node", { hasText: "Comfort windows" }).first();
 const comfortText = await comfort.innerText();
-if (!/hrs calm|07:00|13:00|20:00|hour-strip|10:00/i.test(comfortText) && !(await comfort.locator(".node-hour-strip").count())) {
+if (!/\d+ hrs?|07:00|13:00|20:00|hour-strip|10:00/i.test(comfortText) && !(await comfort.locator(".node-hour-strip").count())) {
   throw new Error(`Comfort windows missing daytime hour strip after edit:\n${comfortText}`);
 }
 if (!(await comfort.locator(".node-hour-strip, .hour-strip-track").count())) {
