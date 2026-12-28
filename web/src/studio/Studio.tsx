@@ -9,7 +9,12 @@ import type {
   ProjectSummary,
   PurposeDef,
 } from "../api/types";
-import { APP_CATALOG, defaultConfigFor, exampleLabel } from "../api/types";
+import {
+  APP_CATALOG,
+  aiConfiguredFromHealth,
+  defaultConfigFor,
+  exampleLabel,
+} from "../api/types";
 import {
   type Camera,
   fitCamera,
@@ -48,6 +53,12 @@ import { TimeRuler } from "./TimeRuler";
 const SHEET_W = 320;
 /** Prefer overview zoom so intermediaries start compressed. */
 const OVERVIEW_MAX_ZOOM = 0.82;
+/** Click vs drag: movement beyond this (screen px) counts as a drag. */
+const DRAG_THRESHOLD_PX = 4;
+/** Invisible port hit radius in screen pixels (around the visible dot). */
+const PORT_HIT_PX = 20;
+/** Snap / magnetic radius while dragging a wire (screen px). */
+const PORT_MAGNET_PX = 28;
 
 /** Organic cubic with a soft vertical lift so links feel alive, not wireframe. */
 function edgePath(
@@ -61,6 +72,39 @@ function edgePath(
   const midY = (y1 + y2) / 2;
   const bend = y2 >= y1 ? -lift : lift;
   return `M ${x1} ${y1} C ${x1 + dx} ${y1 + bend * 0.35}, ${x2 - dx} ${midY + bend}, ${x2} ${y2}`;
+}
+
+/** Approximate cubic midpoint for the Disconnect pill. */
+function edgeMidpoint(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): { x: number; y: number } {
+  const dx = Math.max(56, Math.abs(x2 - x1) * 0.48);
+  const lift = Math.min(36, Math.abs(y2 - y1) * 0.18 + 10);
+  const midY = (y1 + y2) / 2;
+  const bend = y2 >= y1 ? -lift : lift;
+  const c1x = x1 + dx;
+  const c1y = y1 + bend * 0.35;
+  const c2x = x2 - dx;
+  const c2y = midY + bend;
+  const t = 0.5;
+  const u = 1 - t;
+  return {
+    x: u * u * u * x1 + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * x2,
+    y: u * u * u * y1 + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * y2,
+  };
+}
+
+function boxHeight(
+  box: Inspect["boxes"][number],
+  edges: Inspect["edges"],
+  pubs: Inspect["publications"],
+  zoom: number,
+): number {
+  const role = classifyRole(box, edges, pubs);
+  return role === "intermediary" && roleDetail(role, zoom) < 0.35 ? NODE_H_COMPACT : NODE_H;
 }
 
 /** Nudge camera so a world-space box stays inside the visible stage. */
@@ -116,18 +160,37 @@ export default function Studio() {
   const [runningIds, setRunningIds] = useState<Set<string>>(new Set());
   const [exactBoxId, setExactBoxId] = useState<string | null>(null);
   const [booting, setBooting] = useState(true);
+  const [selectedEdgeId, setSelectedEdgeId] = useState("");
+  const [draggingBoxId, setDraggingBoxId] = useState("");
+  const [wireDraft, setWireDraft] = useState<{
+    srcId: string;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    hoverDstId: string | null;
+  } | null>(null);
+  const [portHotId, setPortHotId] = useState<string | null>(null);
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const drag = useRef<{
-    mode: "pan" | "box";
+    mode: "pan" | "box" | "wire";
     id?: string;
     ox: number;
     oy: number;
     startX: number;
     startY: number;
     moved: boolean;
+    pointerId?: number;
   } | null>(null);
   const spaceDown = useRef(false);
   const liveInspect = useRef<Inspect | null>(null);
   const lastClick = useRef<{ id: string; t: number }>({ id: "", t: 0 });
+  /** Survives past pointerup so click handlers can ignore drag releases. */
+  const lastGestureMoved = useRef(false);
+  const cameraRef = useRef(camera);
+  cameraRef.current = camera;
+  const wireDraftRef = useRef(wireDraft);
+  wireDraftRef.current = wireDraft;
 
   const isScrubbing = scrubCursor !== null;
   const viewCursor = scrubCursor || liveCursor;
@@ -156,12 +219,27 @@ export default function Studio() {
     setInspect(snap);
   }, []);
 
-  // Boot: load examples + projects; auto-seed coast-weather when empty
+  const refreshAiHealth = useCallback(async () => {
+    try {
+      const h = await api.health();
+      const flag = aiConfiguredFromHealth(h);
+      // Older Blood builds omit AI flags — treat absent as not configured so
+      // Ask never fails silently for first-time setup.
+      setAiConfigured(flag ?? false);
+      return flag ?? false;
+    } catch {
+      setAiConfigured(false);
+      return false;
+    }
+  }, []);
+
+  // Boot: health + examples + projects; auto-seed coast-weather when empty
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const [catalog, list] = await Promise.all([
+        const [, catalog, list] = await Promise.all([
+          refreshAiHealth(),
           api.examples().catch(() => ({ examples: [] as ExampleInfo[] })),
           api.projects(),
         ]);
@@ -188,7 +266,7 @@ export default function Studio() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshAiHealth]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -208,12 +286,14 @@ export default function Studio() {
       setInspect(null);
       setHistory([]);
       setSelected("");
+      setSelectedEdgeId("");
       setScrubCursor(null);
       return;
     }
     let cancelled = false;
     setScrubCursor(null);
     setSelected("");
+    setSelectedEdgeId("");
     setFittedFor("");
     void loadLive(projectId, true)
       .then((snap) => {
@@ -333,6 +413,34 @@ export default function Studio() {
     };
   }, []);
 
+  const deleteSelectedEdge = useCallback(async () => {
+    if (!projectId || !selectedEdgeId || isScrubbing) return;
+    const id = selectedEdgeId;
+    setSelectedEdgeId("");
+    try {
+      await api.deleteEdge(projectId, id);
+      const snap = await loadLive(projectId);
+      setInspect(snap);
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e));
+    }
+  }, [projectId, selectedEdgeId, isScrubbing, loadLive]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Backspace" && e.key !== "Delete") return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+        return;
+      }
+      if (!selectedEdgeId) return;
+      e.preventDefault();
+      void deleteSelectedEdge();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedEdgeId, deleteSelectedEdge]);
+
   const selectedBox = useMemo(
     () => inspect?.boxes.find((b) => b.id === selected) || null,
     [inspect, selected],
@@ -353,6 +461,7 @@ export default function Studio() {
   const selectBox = useCallback(
     (id: string) => {
       setAssistantOpen(false);
+      setSelectedEdgeId("");
       setSelected(id);
       const box = inspect?.boxes.find((b) => b.id === id);
       if (!box) return;
@@ -364,7 +473,9 @@ export default function Studio() {
 
   const openAssistant = () => {
     setSelected("");
+    setSelectedEdgeId("");
     setAssistantOpen(true);
+    void refreshAiHealth();
   };
 
   const createProject = async (example: ExampleId) => {
@@ -490,6 +601,30 @@ export default function Studio() {
     setCamera((c) => zoomAt(c, sx, sy, dir > 0 ? 1.12 : 1 / 1.12));
   };
 
+  const findInputPortNear = useCallback(
+    (clientX: number, clientY: number, excludeSrcId?: string) => {
+      if (!inspect || !stageRef.current) return null;
+      const rect = stageRef.current.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const cam = cameraRef.current;
+      let best: { id: string; wx: number; wy: number; dist: number } | null = null;
+      for (const box of inspect.boxes) {
+        if (box.id === excludeSrcId) continue;
+        const h = boxHeight(box, inspect.edges, inspect.publications, cam.zoom);
+        const wx = box.pos_x;
+        const wy = box.pos_y + h / 2;
+        const screen = toScreen(cam, wx, wy);
+        const dist = Math.hypot(screen.x - sx, screen.y - sy);
+        if (dist <= PORT_MAGNET_PX && (!best || dist < best.dist)) {
+          best = { id: box.id, wx, wy, dist };
+        }
+      }
+      return best;
+    },
+    [inspect],
+  );
+
   const onPointerDownStage = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
@@ -498,16 +633,27 @@ export default function Studio() {
       target.closest(".side-sheet") ||
       target.closest(".add-menu") ||
       target.closest(".zoom-control") ||
-      target.closest(".exact-overlay")
+      target.closest(".exact-overlay") ||
+      target.closest(".wire-disconnect") ||
+      target.closest(".edge-hit")
     )
       return;
     setAddMenu(null);
     if (!e.altKey) {
       setSelected("");
+      setSelectedEdgeId("");
       setAssistantOpen(false);
     }
     const rect = stageRef.current!.getBoundingClientRect();
+
+    if (e.detail === 2 && !isScrubbing) {
+      const w = toWorld(camera, e.clientX - rect.left, e.clientY - rect.top);
+      setAddMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top, wx: w.x, wy: w.y });
+      return;
+    }
+
     if (spaceDown.current || e.detail === 1) {
+      lastGestureMoved.current = false;
       drag.current = {
         mode: "pan",
         ox: e.clientX,
@@ -515,23 +661,51 @@ export default function Studio() {
         startX: camera.x,
         startY: camera.y,
         moved: false,
+        pointerId: e.pointerId,
       };
       setPanning(true);
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    }
-
-    if (e.detail === 2 && !isScrubbing) {
-      const w = toWorld(camera, e.clientX - rect.left, e.clientY - rect.top);
-      setAddMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top, wx: w.x, wy: w.y });
     }
   };
 
   const onPointerMoveStage = (e: React.PointerEvent) => {
     const d = drag.current;
-    if (!d) return;
+    if (!d) {
+      // Soft port highlight when idle pointer nears a port
+      if (!wireDraft && inspect) {
+        const nearIn = findInputPortNear(e.clientX, e.clientY);
+        // Also check outputs
+        let nearOut: string | null = null;
+        if (stageRef.current) {
+          const rect = stageRef.current.getBoundingClientRect();
+          const sx = e.clientX - rect.left;
+          const sy = e.clientY - rect.top;
+          const cam = cameraRef.current;
+          let best = PORT_HIT_PX + 1;
+          for (const box of inspect.boxes) {
+            const h = boxHeight(box, inspect.edges, inspect.publications, cam.zoom);
+            const wx = box.pos_x + NODE_W;
+            const wy = box.pos_y + h / 2;
+            const screen = toScreen(cam, wx, wy);
+            const dist = Math.hypot(screen.x - sx, screen.y - sy);
+            if (dist < best) {
+              best = dist;
+              nearOut = box.id;
+            }
+          }
+          if (best > PORT_HIT_PX) nearOut = null;
+        }
+        const hot = nearIn ? `in:${nearIn.id}` : nearOut ? `out:${nearOut}` : null;
+        setPortHotId((prev) => (prev === hot ? prev : hot));
+      }
+      return;
+    }
     const dx = e.clientX - d.ox;
     const dy = e.clientY - d.oy;
-    if (Math.hypot(dx, dy) > 3) d.moved = true;
+    if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+      d.moved = true;
+      lastGestureMoved.current = true;
+    }
     if (d.mode === "pan") {
       setCamera((c) => ({ ...c, x: d.startX + dx, y: d.startY + dy }));
     } else if (d.mode === "box" && d.id && inspect && !isScrubbing) {
@@ -543,6 +717,22 @@ export default function Studio() {
           b.id === d.id ? { ...b, pos_x: d.startX + wdx, pos_y: d.startY + wdy } : b,
         ),
       });
+    } else if (d.mode === "wire" && d.id && stageRef.current) {
+      const rect = stageRef.current.getBoundingClientRect();
+      const cam = cameraRef.current;
+      const world = toWorld(cam, e.clientX - rect.left, e.clientY - rect.top);
+      const snap = findInputPortNear(e.clientX, e.clientY, d.id);
+      setWireDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              x2: snap ? snap.wx : world.x,
+              y2: snap ? snap.wy : world.y,
+              hoverDstId: snap?.id ?? null,
+            }
+          : prev,
+      );
+      setPortHotId(snap ? `in:${snap.id}` : null);
     }
   };
 
@@ -550,7 +740,9 @@ export default function Studio() {
     const d = drag.current;
     drag.current = null;
     setPanning(false);
+    setDraggingBoxId("");
     if (!d) return;
+
     if (d.mode === "box" && d.id && d.moved && projectId && inspect && !isScrubbing) {
       const box = inspect.boxes.find((b) => b.id === d.id);
       if (box) {
@@ -562,18 +754,46 @@ export default function Studio() {
         }
       }
     }
-    void e;
+
+    if (d.mode === "wire" && d.id && projectId && !isScrubbing) {
+      const draft = wireDraftRef.current;
+      const snap = findInputPortNear(e.clientX, e.clientY, d.id);
+      const dstId = snap?.id || draft?.hoverDstId || null;
+      setWireDraft(null);
+      setPortHotId(null);
+      if (dstId && dstId !== d.id) {
+        try {
+          await api.createEdge(projectId, {
+            src_box_id: d.id,
+            dst_box_id: dstId,
+            alias: "in",
+            filename: "",
+          });
+          const snapInspect = await loadLive(projectId);
+          setInspect(snapInspect);
+        } catch (err) {
+          notice(err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
   };
 
   const startBoxDrag = (e: React.PointerEvent, id: string) => {
     if (e.button !== 0 || isScrubbing) return;
     const target = e.target as HTMLElement;
-    if (target.closest(".node-run") || target.closest(".node-data") || target.closest("a")) return;
+    if (
+      target.closest(".node-run") ||
+      target.closest(".node-data") ||
+      target.closest(".node-port") ||
+      target.closest("a")
+    )
+      return;
     e.stopPropagation();
     const box = inspect?.boxes.find((b) => b.id === id);
     if (!box) return;
     selectBox(id);
     setAddMenu(null);
+    lastGestureMoved.current = false;
     drag.current = {
       mode: "box",
       id,
@@ -582,13 +802,44 @@ export default function Studio() {
       startX: box.pos_x,
       startY: box.pos_y,
       moved: false,
+      pointerId: e.pointerId,
+    };
+    setDraggingBoxId(id);
+    // Capture on the stage so fast drags never drop when the pointer leaves the node.
+    stageRef.current?.setPointerCapture(e.pointerId);
+  };
+
+  const startWireDrag = (e: React.PointerEvent, srcId: string) => {
+    if (e.button !== 0 || isScrubbing) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const box = inspect?.boxes.find((b) => b.id === srcId);
+    if (!box || !inspect) return;
+    const h = boxHeight(box, inspect.edges, inspect.publications, camera.zoom);
+    const x1 = box.pos_x + NODE_W;
+    const y1 = box.pos_y + h / 2;
+    setSelected("");
+    setSelectedEdgeId("");
+    setAssistantOpen(false);
+    setAddMenu(null);
+    setWireDraft({ srcId, x1, y1, x2: x1, y2: y1, hoverDstId: null });
+    lastGestureMoved.current = false;
+    drag.current = {
+      mode: "wire",
+      id: srcId,
+      ox: e.clientX,
+      oy: e.clientY,
+      startX: x1,
+      startY: y1,
+      moved: false,
+      pointerId: e.pointerId,
     };
     stageRef.current?.setPointerCapture(e.pointerId);
   };
 
   const onBoxClick = (e: React.MouseEvent, id: string, role: ReturnType<typeof classifyRole>) => {
     e.stopPropagation();
-    if (drag.current?.moved) return;
+    if (lastGestureMoved.current) return;
     const now = Date.now();
     const dbl = lastClick.current.id === id && now - lastClick.current.t < 380;
     lastClick.current = { id, t: now };
@@ -603,6 +854,28 @@ export default function Studio() {
     }
     selectBox(id);
   };
+
+  const selectEdge = (edgeId: string) => {
+    // Keep the box sheet open when selecting a wire — wiring lives on the canvas.
+    setAssistantOpen(false);
+    setSelectedEdgeId(edgeId);
+  };
+
+  const selectedEdgeGeometry = useMemo(() => {
+    if (!inspect || !selectedEdgeId) return null;
+    const edge = inspect.edges.find((ed) => ed.id === selectedEdgeId);
+    if (!edge) return null;
+    const src = inspect.boxes.find((b) => b.id === edge.src_box_id);
+    const dst = inspect.boxes.find((b) => b.id === edge.dst_box_id);
+    if (!src || !dst) return null;
+    const srcH = boxHeight(src, inspect.edges, inspect.publications, camera.zoom);
+    const dstH = boxHeight(dst, inspect.edges, inspect.publications, camera.zoom);
+    const x1 = src.pos_x + NODE_W;
+    const y1 = src.pos_y + srcH / 2;
+    const x2 = dst.pos_x;
+    const y2 = dst.pos_y + dstH / 2;
+    return { edge, mid: edgeMidpoint(x1, y1, x2, y2) };
+  }, [inspect, selectedEdgeId, camera.zoom]);
 
   if (booting && !projectId) {
     return (
@@ -737,34 +1010,66 @@ export default function Studio() {
                 const src = inspect.boxes.find((b) => b.id === edge.src_box_id);
                 const dst = inspect.boxes.find((b) => b.id === edge.dst_box_id);
                 if (!src || !dst) return null;
-                const srcRole = classifyRole(src, inspect.edges, inspect.publications);
-                const dstRole = classifyRole(dst, inspect.edges, inspect.publications);
-                const srcH =
-                  srcRole === "intermediary" && roleDetail(srcRole, camera.zoom) < 0.35
-                    ? NODE_H_COMPACT
-                    : NODE_H;
-                const dstH =
-                  dstRole === "intermediary" && roleDetail(dstRole, camera.zoom) < 0.35
-                    ? NODE_H_COMPACT
-                    : NODE_H;
+                const srcH = boxHeight(src, inspect.edges, inspect.publications, camera.zoom);
+                const dstH = boxHeight(dst, inspect.edges, inspect.publications, camera.zoom);
                 const x1 = src.pos_x + NODE_W;
                 const y1 = src.pos_y + srcH / 2;
                 const x2 = dst.pos_x;
                 const y2 = dst.pos_y + dstH / 2;
+                const d = edgePath(x1, y1, x2, y2);
                 const srcTone = execTone(src.execution?.status || "");
                 const dstTone = execTone(dst.execution?.status || "");
                 const fail = srcTone === "fail" || dstTone === "fail";
                 const flow =
-                  !isScrubbing && (srcTone === "run" || dstTone === "run" || runningIds.has(src.id) || runningIds.has(dst.id));
+                  !isScrubbing &&
+                  (srcTone === "run" ||
+                    dstTone === "run" ||
+                    runningIds.has(src.id) ||
+                    runningIds.has(dst.id));
+                const selected = selectedEdgeId === edge.id;
                 return (
-                  <path
-                    key={edge.id}
-                    d={edgePath(x1, y1, x2, y2)}
-                    className={fail ? "fail-link" : flow ? "flow" : ""}
-                  />
+                  <g key={edge.id} className={selected ? "is-selected-edge" : ""}>
+                    <path
+                      d={d}
+                      className="edge-hit"
+                      onPointerDown={(ev) => {
+                        ev.stopPropagation();
+                        if (ev.button !== 0) return;
+                        selectEdge(edge.id);
+                      }}
+                    />
+                    <path
+                      d={d}
+                      className={`edge-stroke${fail ? " fail-link" : ""}${flow ? " flow" : ""}${selected ? " is-selected" : ""}`}
+                    />
+                  </g>
                 );
               })}
+              {wireDraft && (
+                <path
+                  d={edgePath(wireDraft.x1, wireDraft.y1, wireDraft.x2, wireDraft.y2)}
+                  className="edge-stroke wire-draft"
+                />
+              )}
             </svg>
+
+            {selectedEdgeGeometry && !isScrubbing && (
+              <button
+                type="button"
+                className="wire-disconnect"
+                style={{
+                  left: selectedEdgeGeometry.mid.x,
+                  top: selectedEdgeGeometry.mid.y,
+                }}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  void deleteSelectedEdge();
+                }}
+              >
+                Disconnect
+              </button>
+            )}
 
             {inspect.boxes.map((box) => {
               const tone = execTone(box.execution?.status || "");
@@ -779,10 +1084,15 @@ export default function Studio() {
               const isRunning = runningIds.has(box.id) || tone === "run";
               const compact = role === "intermediary" && detail < 0.55;
 
+              const inHot =
+                portHotId === `in:${box.id}` || wireDraft?.hoverDstId === box.id;
+              const outHot =
+                portHotId === `out:${box.id}` || wireDraft?.srcId === box.id;
+
               return (
                 <div
                   key={box.id}
-                  className={`node tone-${tone} role-${role}${selected === box.id ? " is-selected" : ""}${compact ? " is-compact" : ""}${isRunning ? " is-running" : ""}`}
+                  className={`node tone-${tone} role-${role}${selected === box.id ? " is-selected" : ""}${compact ? " is-compact" : ""}${isRunning ? " is-running" : ""}${draggingBoxId === box.id ? " is-dragging" : ""}`}
                   style={
                     {
                       left: box.pos_x,
@@ -795,8 +1105,23 @@ export default function Studio() {
                   data-role={role}
                   data-app={box.app_id}
                 >
-                  <div className="node-port in" />
-                  <div className="node-port out" />
+                  <button
+                    type="button"
+                    className={`node-port in${inHot ? " is-hot" : ""}`}
+                    aria-label={`Input for ${humanizeBoxTitle(box.name)}`}
+                    tabIndex={-1}
+                    onPointerDown={(e) => {
+                      // Inputs receive wires; don't start a drag from here.
+                      e.stopPropagation();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={`node-port out${outHot ? " is-hot" : ""}`}
+                    aria-label={`Output from ${humanizeBoxTitle(box.name)}`}
+                    tabIndex={-1}
+                    onPointerDown={(e) => startWireDrag(e, box.id)}
+                  />
 
                   <div className="node-actions">
                     <button
@@ -931,16 +1256,6 @@ export default function Studio() {
                 const snap = await loadLive(projectId);
                 setInspect(snap);
               }}
-              onDeleteEdge={async (edgeId) => {
-                await api.deleteEdge(projectId, edgeId);
-                const snap = await loadLive(projectId);
-                setInspect(snap);
-              }}
-              onConnect={async (body) => {
-                await api.createEdge(projectId, body);
-                const snap = await loadLive(projectId);
-                setInspect(snap);
-              }}
               onOpenData={() => setExactBoxId(selectedBox.id)}
               onChangePurpose={(purpose) => changePurpose(selectedBox.id, purpose)}
             />
@@ -949,9 +1264,14 @@ export default function Studio() {
             <Assistant
               projectId={projectId}
               onClose={() => setAssistantOpen(false)}
+              aiConfigured={aiConfigured}
+              onRecheckAi={async () => {
+                await refreshAiHealth();
+              }}
               onApplied={async () => {
                 const snap = await loadLive(projectId);
                 setInspect(snap);
+                await refreshAiHealth();
               }}
             />
           )}

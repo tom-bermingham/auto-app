@@ -1,5 +1,20 @@
 /** Types matching blood/CONTRACT.md Milestone 3. */
 
+/** Health payload — AI flags optional until Blood always ships them. */
+export type HealthStatus = {
+  ok: boolean;
+  ai_configured?: boolean;
+  openrouter_configured?: boolean;
+};
+
+/** True when health explicitly reports AI ready; false when explicitly not; null if unknown. */
+export function aiConfiguredFromHealth(h: HealthStatus | null | undefined): boolean | null {
+  if (!h) return null;
+  if (h.ai_configured === false || h.openrouter_configured === false) return false;
+  if (h.ai_configured === true || h.openrouter_configured === true) return true;
+  return null;
+}
+
 export type ProjectSummary = {
   id: string;
   name: string;

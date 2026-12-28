@@ -5,6 +5,7 @@ import type {
   CreateProjectBody,
   Edge,
   ExamplesResponse,
+  HealthStatus,
   HistoryEvent,
   Inspect,
   PatchBoxBody,
@@ -75,7 +76,7 @@ export function isRunResult(v: unknown): v is RunResult {
 }
 
 export const api = {
-  health: () => request<{ ok: boolean }>("/health"),
+  health: () => request<HealthStatus>("/health"),
   examples: () => request<ExamplesResponse>("/examples"),
   projects: () => request<ProjectSummary[]>("/projects"),
   createProject: (body: CreateProjectBody) =>
@@ -233,13 +234,15 @@ export async function postAssistantMessage(
     const text = await res.text();
     let msg = text.slice(0, 200) || res.statusText;
     try {
-      const j = JSON.parse(text) as { message?: string };
+      const j = JSON.parse(text) as { message?: string; error?: string };
       if (j.message) msg = j.message;
+      else if (j.error) msg = j.error;
     } catch {
       /* keep */
     }
     throw new ApiError(msg, res.status);
   }
+  let sawTerminal = false;
   await readSse(
     res,
     (frame) => {
@@ -258,6 +261,7 @@ export async function postAssistantMessage(
             (data.proposal as Proposal | undefined) ?? (data as unknown as Proposal);
           if (prop?.id) onFrame({ type: "proposal", proposal: prop });
         } else if (frame.event === "done") {
+          sawTerminal = true;
           onFrame({
             type: "done",
             id: String(data.id ?? ""),
@@ -266,6 +270,7 @@ export async function postAssistantMessage(
           });
           return false;
         } else if (frame.event === "error") {
+          sawTerminal = true;
           onFrame({ type: "error", message: String(data.message ?? "Assistant error") });
           return false;
         }
@@ -275,4 +280,10 @@ export async function postAssistantMessage(
     },
     signal,
   );
+  if (!sawTerminal && !signal?.aborted) {
+    onFrame({
+      type: "error",
+      message: "The reply ended before it finished. Check your connection and try again.",
+    });
+  }
 }

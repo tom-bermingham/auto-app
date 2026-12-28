@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { isRunResult, parseSseBlock } from "./client";
+import { aiConfiguredFromHealth } from "./types";
+
+describe("aiConfiguredFromHealth", () => {
+  it("reads ai_configured / openrouter_configured", () => {
+    expect(aiConfiguredFromHealth({ ok: true, ai_configured: false })).toBe(false);
+    expect(aiConfiguredFromHealth({ ok: true, openrouter_configured: false })).toBe(
+      false,
+    );
+    expect(aiConfiguredFromHealth({ ok: true, ai_configured: true })).toBe(true);
+    expect(aiConfiguredFromHealth({ ok: true, openrouter_configured: true })).toBe(
+      true,
+    );
+  });
+
+  it("returns null when flags are absent", () => {
+    expect(aiConfiguredFromHealth({ ok: true })).toBeNull();
+    expect(aiConfiguredFromHealth(null)).toBeNull();
+  });
+});
 
 describe("parseSseBlock", () => {
   it("parses event frames with id", () => {
