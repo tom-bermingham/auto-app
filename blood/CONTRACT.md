@@ -56,12 +56,14 @@ Request:
 { "name": "Coast & Weather", "example": "coast-weather" }
 ```
 
+`name` is optional when `example` is set: if `name` is omitted or empty, it defaults to the example display name (`Coast & Weather`, `Portfolio Pulse`, `Reading & Culture Radar`, `River Levels`, `Northeast`).
+
 `example` may be:
 
 | id | Notes |
 |---|---|
 | `""` | Blank project |
-| `coast-weather` | thresholds → hourly_feed → comfort_windows → forecast_brief (Open-Meteo) |
+| `coast-weather` | thresholds → hourly_feed → comfort_windows → forecast_brief (Open-Meteo); `comfort_windows` keeps daytime hours only (`hour` in `07:00`–`20:00`) |
 | `portfolio-pulse` | holdings → live_quotes → allocation → pulse_brief (Frankfurter FX) |
 | `culture-radar` | hn_feed → top_picks → editorial_folio (Algolia HN) |
 | `river-levels` | Backward-compatible seed alias (Stations → Gauge → Convert → River feed) |
@@ -182,8 +184,8 @@ For `northeast`, run **New York leases** once: publication `offers.json` contain
 | `fetch_data` | `url`, `output_filename`, optional `responses`, optional **`extract_path`** | `fixture:readings` cycles fixtures; `http(s)://` GET via `Fetch`; `extract_path` (e.g. `"hits"`, `"hourly"`, `"rates"`) normalizes nested JSON / columnar time-series / rate maps into row arrays |
 | `transform_data` | `expression` **or** `filter` / `fields` / `sort` / `sort_dir` / `limit`; `mode: "fx_allocation"` | River convert; declarative filters; FX holdings × rates → allocation rows |
 | `publish_files` | `slots[{slot_name,source_filter}]` | Writes publications |
-| `ai_prompt` | `user_prompt_template`, `system_prompt`, `model`, `output_filename` | Renders `{{inputs}}` / `{{alias}}` / `{{alias.file}}` and calls OpenRouter |
-| `ai_search` | `query_template`, `system_prompt`, `model` | OpenRouter when keyed; otherwise deterministic local substring/field search over upstream rows |
+| `ai_prompt` | `user_prompt_template`, `system_prompt`, `model`, `output_filename` | Renders `{{inputs}}` / `{{alias}}` / `{{alias.file}}` and calls OpenRouter; missing key → `ai_not_configured` |
+| `ai_search` | `query_template`, `system_prompt`, `model` | Calls OpenRouter; missing key → `ai_not_configured` |
 | `timer` | `interval_sec` and/or `label`, optional `calendar` | Manual run emits `tick.json`; outbound edges optionally propagate |
 
 ### `fetch_data` `extract_path`
@@ -276,8 +278,17 @@ On failure:
 
 ```
 event: error
-data: {"message":"..."}
+data: {"code":"","message":"..."}
 ```
+
+When `OPENROUTER_API_KEY` is missing or empty (env and `.env`):
+
+```
+event: error
+data: {"code":"ai_not_configured","message":"OpenRouter API key not configured. Add OPENROUTER_API_KEY to your .env file and restart AUTO."}
+```
+
+The same `ai_not_configured` structured error is recorded on `ai_prompt` / `ai_search` box runs (`execution.status = "error"`, human message in `execution.error`, `{code,message}` in `execution.summary`).
 
 When the model reply contains a line `PROPOSAL:{...}` with `kind` of `add_box`, `update_box`, or `add_edge`, the server persists the proposal and emits:
 
@@ -302,7 +313,9 @@ Applies a `ready` proposal atomically (`add_box` / `update_box` / `add_edge`), m
 
 ## Health & SPA
 
-- `GET /api/v2/health` → `{ "ok": true }`
+- `GET /api/v2/health` → `{ "ok": true, "ai_configured": true|false, "ai_provider": "openrouter" }`
+  - `ai_configured` is `true` iff the process environment variable `OPENROUTER_API_KEY` is non-empty
+  - `ai_provider` is always `"openrouter"`
 - Non-API `GET` routes serve `web/dist` (override with `AUTO_WEB_DIST`) when present:
   - `/` and top-level static files (`favicon.ico`, …)
   - `/assets/*` with accurate `Content-Type` for `.js`, `.css`, `.svg`, `.png`, `.ico`, `.json`, `.woff2`, `.html`

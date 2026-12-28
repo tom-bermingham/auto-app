@@ -64,7 +64,13 @@ priv fn create_project(req: http.Request) -> http.Response
 {
     let draft = try { req.json<auto.model.CreateProject>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
     try {
-        let project = auto.store.create_project(draft.name, "")?
+        let name = draft.name.trim()
+        let name = if name.is_empty() {
+            auto.apps.example_display_name(draft.example) ?? name.clone()
+        } else {
+            name.clone()
+        }
+        let project = auto.store.create_project(name, "")?
         let seeded = auto.apps.seed_example(move project, draft.example)?
         http.Response.json(201, seeded)
     } catch {
@@ -72,6 +78,14 @@ priv fn create_project(req: http.Request) -> http.Response
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
+}
+
+priv fn health() -> http.Response needs { std.sys.Env } {
+    http.Response.json(200, auto.model.Health {
+        ok: true,
+        ai_configured: auto.openrouter.env_key_configured(),
+        ai_provider: "openrouter",
+    })
 }
 
 priv fn inspect(req: http.Request, project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio } {
@@ -432,7 +446,7 @@ pub layer Api.Live: http.Exchange
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
         if meta.route_id == HEALTH {
-            return .Reply(http.Response.json(200, std.json.Value.parse("{\"ok\":true}") ?? .Null))
+            return .Reply(health())
         }
         if meta.route_id == LIST_EXAMPLES { return .Reply(list_examples()) }
         if meta.route_id == LIST_PROJECTS { return .Reply(list_projects()) }

@@ -41,6 +41,21 @@ priv struct ChatResponse {
     choices: Vec<ChatChoice> = [],
 }
 
+const NOT_CONFIGURED_MSG: str = "OpenRouter API key not configured. Add OPENROUTER_API_KEY to your .env file and restart AUTO."
+
+/// True when the process environment has a non-empty `OPENROUTER_API_KEY`.
+pub fn env_key_configured() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("OPENROUTER_API_KEY") is .Some(v) {
+        return !v.trim().is_empty()
+    }
+    false
+}
+
+/// Human-readable message for missing OpenRouter credentials.
+pub fn not_configured_message() -> str {
+    NOT_CONFIGURED_MSG.clone()
+}
+
 /// Read `OPENROUTER_API_KEY` from the process environment or a local `.env` file.
 pub fn api_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("OPENROUTER_API_KEY") is .Some(v) {
