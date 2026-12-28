@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ExactView } from "./display";
+import { humanizeFieldLabel, type ExactView } from "./display";
 
 /** Complete, untruncated exact data — table and raw JSON. Monospace only for JSON. */
 export function ExactDataModal({
@@ -33,7 +33,7 @@ export function ExactDataModal({
         <header className="exact-head">
           <div>
             <h2>{view.title}</h2>
-            <p className="exact-count">{countLabel} · exact view</p>
+            <p className="exact-count">{countLabel}</p>
           </div>
           <button type="button" className="sheet-close" onClick={onClose}>
             Close
@@ -64,7 +64,7 @@ export function ExactDataModal({
                 <thead>
                   <tr>
                     {view.table.columns.map((c) => (
-                      <th key={c}>{c}</th>
+                      <th key={c}>{humanizeFieldLabel(c)}</th>
                     ))}
                   </tr>
                 </thead>

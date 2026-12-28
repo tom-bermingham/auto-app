@@ -8,7 +8,7 @@ type ChatItem =
   | { kind: "proposal"; proposal: Proposal; applied?: boolean; stale?: boolean; error?: string };
 
 const AI_SETUP_HINT =
-  "Add OPENROUTER_API_KEY to the .env file in your AUTO folder, then restart AUTO.";
+  "Add your OpenRouter key (OPENROUTER_API_KEY) to the .env file in your AUTO folder, then restart AUTO.";
 
 function humanAskError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -311,7 +311,7 @@ export function Assistant({
       <div className="assistant-thread" ref={scroller}>
         {!items.length && !streaming && !error && !showAiNotice && (
           <div className="assistant-empty">
-            Ask about this project’s instruments and publications.
+            Ask about the boxes on this canvas.
           </div>
         )}
         {items.map((it) => {

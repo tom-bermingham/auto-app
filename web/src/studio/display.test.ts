@@ -336,6 +336,9 @@ describe("display helpers", () => {
     expect(humanizeFieldLabel("min_temp_c")).toBe("Min temp (°C)");
     expect(humanizeFieldLabel("max_wind_kmh")).toBe("Max wind (km/h)");
     expect(humanizeFieldLabel("max_rain_mm")).toBe("Max rain (mm)");
+    expect(humanizeFieldLabel("weight_pct")).toBe("Share (%)");
+    expect(humanizeFieldLabel("value_usd")).toBe("Value (USD)");
+    expect(humanizeFieldLabel("cost_usd")).toBe("Cost (USD)");
   });
 
   it("humanizes seed and run history messages for the time ruler", () => {

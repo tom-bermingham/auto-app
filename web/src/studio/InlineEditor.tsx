@@ -108,7 +108,9 @@ export function InlineEditor({
       try {
         config = JSON.parse(configText) as Record<string, unknown>;
       } catch {
-        throw new Error("Settings must be valid JSON");
+        throw new Error(
+          "These settings couldn't be read. Check the punctuation and try again.",
+        );
       }
       await onPatch({ name: name.trim() || box.name, config });
     } catch (e) {
@@ -248,7 +250,7 @@ export function InlineEditor({
                 }
               }}
             >
-              Run
+              Refresh
             </button>
           )}
           <button type="button" className="data-btn" disabled={busy} onClick={onOpenData}>

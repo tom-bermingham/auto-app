@@ -883,8 +883,8 @@ export default function Studio() {
         <div className="home">
           <div className="home-panel">
             <Brand />
-            <h1>Opening studio</h1>
-            <p>Preparing a living canvas…</p>
+            <h1>Opening AUTO</h1>
+            <p>Getting your canvas ready…</p>
           </div>
         </div>
       </div>
@@ -898,7 +898,7 @@ export default function Studio() {
           <div className="home-panel">
             <Brand />
             <h1>Open a project</h1>
-            <p>Instruments and live readings share one calm canvas.</p>
+            <p>Your data and the steps that shape it, on one canvas.</p>
             <div className="home-actions">
               {(examples.length
                 ? examples
@@ -921,7 +921,7 @@ export default function Studio() {
               ))}
               <button type="button" onClick={() => void createProject("")}>
                 <strong>Blank canvas</strong>
-                <span>empty</span>
+                <span>Start from scratch</span>
               </button>
             </div>
             {projects.length > 0 && (
@@ -968,7 +968,7 @@ export default function Studio() {
           <button
             type="button"
             className="ghost-btn"
-            aria-label="New instrument"
+            aria-label="Add a box"
             onClick={() =>
               setAddMenu({
                 x: viewport.w / 2,
@@ -1127,8 +1127,8 @@ export default function Studio() {
                     <button
                       type="button"
                       className={`node-run${isRunning ? " is-pulse" : ""}`}
-                      aria-label={`Run ${humanizeBoxTitle(box.name)}`}
-                      title="Run"
+                      aria-label={`Refresh ${humanizeBoxTitle(box.name)}`}
+                      title="Refresh"
                       disabled={isScrubbing || isRunning}
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
@@ -1136,10 +1136,24 @@ export default function Studio() {
                         void runBoxDirect(box.id);
                       }}
                     >
-                      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
-                        <path d="M3.2 1.8v8.4L10 6Z" fill="currentColor" />
+                      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden>
+                        <path
+                          d="M11.5 7a4.5 4.5 0 1 1-1.2-3.05"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                        />
+                        <path
+                          d="M10.2 1.6v3.1h-3"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
                       </svg>
-                      <span className="node-run-label">Run</span>
+                      <span className="node-run-label">Refresh</span>
                     </button>
                     <button
                       type="button"
@@ -1182,6 +1196,31 @@ export default function Studio() {
           </div>
         )}
 
+        {inspect && inspect.boxes.length === 0 && !isScrubbing && !addMenu && (
+          <div className="canvas-empty" aria-live="polite">
+            <h2>Nothing here yet</h2>
+            <p>
+              Add a box to hold some data, such as a table, a few settings, or a
+              live source, then connect boxes so each one shows what it makes
+              from the others.
+            </p>
+            <button
+              type="button"
+              className="canvas-empty-add"
+              onClick={() =>
+                setAddMenu({
+                  x: viewport.w / 2,
+                  y: viewport.h / 2,
+                  wx: toWorld(camera, viewport.w / 2, viewport.h / 2).x,
+                  wy: toWorld(camera, viewport.w / 2, viewport.h / 2).y,
+                })
+              }
+            >
+              Add a box
+            </button>
+          </div>
+        )}
+
         <div className="zoom-control" aria-label="Zoom">
           <button type="button" aria-label="Zoom out" onClick={() => nudgeZoom(-1)}>
             −
@@ -1198,7 +1237,7 @@ export default function Studio() {
             style={{ left: addMenu.x, top: addMenu.y }}
             onPointerDown={(e) => e.stopPropagation()}
           >
-            <p className="add-menu-title">Choose a purpose</p>
+            <p className="add-menu-title">Add a box</p>
             {APP_CATALOG.map((app) => (
               <button
                 key={app.id}

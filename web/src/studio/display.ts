@@ -48,6 +48,9 @@ const FIELD_LABELS: Record<string, string> = {
   max_rain_mm: "Max rain (mm)",
   min_rain_mm: "Min rain (mm)",
   rain_mm: "Rain (mm)",
+  weight_pct: "Share (%)",
+  value_usd: "Value (USD)",
+  cost_usd: "Cost (USD)",
 };
 
 /**
@@ -109,8 +112,8 @@ export function humanizeEventMessage(message: string, kind = ""): string {
   }
   if (!msg) return "Earlier";
 
-  if (/non-numeric|offline/i.test(msg)) return "Convert failed";
-  if (kind === "box.failed") return "Convert failed";
+  if (/non-numeric|offline/i.test(msg)) return "Couldn't update";
+  if (kind === "box.failed") return "Couldn't update";
 
   const seeded = /^Seeded\s+(.+)$/i.exec(msg);
   if (seeded) {
@@ -172,12 +175,12 @@ export function purposeOf(appId: string): PurposeDef {
   const hit = APP_CATALOG.find((a) => a.id === appId);
   if (hit) return hit;
   if (appId === "ai_search") {
-    return { id: appId, label: "Search", hint: "Search across upstream rows", icon: "search" };
+    return { id: appId, label: "Search", hint: "Search the rows that feed this box", icon: "search" };
   }
   if (appId === "timer") {
     return { id: appId, label: "Timer", hint: "Tick on a quiet schedule", icon: "timer" };
   }
-  return { id: appId, label: appLabel(appId), hint: "Instrument", icon: "transform" };
+  return { id: appId, label: appLabel(appId), hint: "Box", icon: "transform" };
 }
 
 export function execTone(status: string): "idle" | "ok" | "fail" | "run" {
@@ -914,7 +917,7 @@ export function compactCue(box: BoxNode, pubs: Publication[], surface: BoxSurfac
   const note = attentionNote(box);
   if (note) return note;
   const tone = execTone(box.execution?.status || "");
-  if (tone === "run") return "Running";
+  if (tone === "run") return "Updating";
   if (tone === "fail") return "Needs attention";
   return purposeOf(box.app_id).label;
 }
@@ -1029,7 +1032,7 @@ export function transformSummary(box: BoxNode): string | null {
   if (typeof expr === "string" && /cm\s*\/\s*100/.test(expr)) {
     return "Centimetres → metres";
   }
-  if (typeof box.config?.filter === "string") return "Filter & project rows";
+  if (typeof box.config?.filter === "string") return "Keep matching rows";
   if (typeof expr === "string" && expr.trim() && expr.trim() !== ".") {
     return "Reshape inputs";
   }
