@@ -2,7 +2,7 @@ import type { BoxNode, Edge, ExampleId, Publication, PurposeDef } from "../api/t
 import { APP_CATALOG, exampleLabel } from "../api/types";
 
 export const NODE_W = 248;
-export const NODE_H = 148;
+export const NODE_H = 168;
 export const NODE_H_COMPACT = 72;
 
 /** Semantic zoom: below this, intermediaries compress; above, they expand. */
@@ -22,6 +22,18 @@ const TITLE_ACRONYMS = new Set(["hn", "ai", "fx", "usd", "api", "id"]);
 export function humanizeBoxTitle(name: string): string {
   const trimmed = (name || "").trim();
   if (!trimmed) return trimmed;
+
+  // "foo_bar copy" / "Foo (copy)" → humanize the base, keep a calm copy suffix.
+  const copyParen = /\s*\(copy\)\s*$/i.exec(trimmed);
+  const copyWord = /\s+copy\s*$/i.exec(trimmed);
+  if (copyParen || copyWord) {
+    const base = trimmed
+      .replace(/\s*\(copy\)\s*$/i, "")
+      .replace(/\s+copy\s*$/i, "")
+      .trim();
+    return `${humanizeBoxTitle(base)} copy`;
+  }
+
   // Preserve intentional human copy (spaces or capitals already present).
   if (/\s/.test(trimmed) || /[A-Z]/.test(trimmed)) return trimmed;
 
@@ -202,6 +214,138 @@ export function attentionNote(box: BoxNode): string | null {
     return short.length > 42 ? `${short.slice(0, 40)}…` : short;
   }
   return "Needs attention";
+}
+
+/** Concise error detail for the dedicated status slot (never blanks the value). */
+export function statusErrorDetail(box: BoxNode): string | null {
+  const tone = execTone(box.execution?.status || "");
+  if (tone !== "fail") return null;
+  const err = (box.execution?.error || "").trim();
+  if (!err) return null;
+  return err.length > 72 ? `${err.slice(0, 70)}…` : err;
+}
+
+/** Daytime hour axis labels for the 14-hour strip. */
+export const DAYTIME_HOURS = [
+  "07:00",
+  "08:00",
+  "09:00",
+  "10:00",
+  "11:00",
+  "12:00",
+  "13:00",
+  "14:00",
+  "15:00",
+  "16:00",
+  "17:00",
+  "18:00",
+  "19:00",
+  "20:00",
+] as const;
+
+const ALLOCATION_TONES = [
+  "#5a7a68",
+  "#8a7355",
+  "#6a7a8a",
+  "#7a6a5a",
+  "#5a6a7a",
+  "#6a8a72",
+  "#8a6a5a",
+  "#5a7a8a",
+];
+
+/** Strip trailing " copy" / "(copy)" suffixes for variation matching. */
+export function baseTitleKey(name: string): string {
+  const stripped = (name || "")
+    .replace(/\s*\(copy\)\s*$/i, "")
+    .replace(/\s+copy\s*$/i, "")
+    .trim();
+  return humanizeBoxTitle(stripped).toLowerCase();
+}
+
+/** True when `name` looks like a duplicate/variation title. */
+export function isCopyTitle(name: string): boolean {
+  return /\s*\(copy\)\s*$/i.test(name.trim()) || /\s+copy\s*$/i.test(name.trim());
+}
+
+/** Count/total for quiet variation comparison (array length or numeric sum). */
+export function numericSnapshot(content: unknown): { count: number; label: string } | null {
+  if (Array.isArray(content)) {
+    const n = content.length;
+    if (!n) return null;
+    return { count: n, label: n === 1 ? "1 hr calm" : `${n} hrs calm` };
+  }
+  if (isPlainObject(content)) {
+    let sum = 0;
+    let nums = 0;
+    for (const v of Object.values(content)) {
+      if (typeof v === "number" && Number.isFinite(v)) {
+        sum += v;
+        nums += 1;
+      }
+    }
+    if (nums >= 2) {
+      return { count: sum, label: formatCell(sum) };
+    }
+  }
+  return null;
+}
+
+/**
+ * Quiet comparison line when this box is a variation of another on the canvas.
+ * e.g. "3 hrs calm · 2 hrs fewer than Comfort windows"
+ */
+export function variationDelta(
+  box: BoxNode,
+  allBoxes: BoxNode[],
+  pubs: Publication[],
+): string | null {
+  if (!isCopyTitle(box.name) && !(box as { duplicated_from?: string }).duplicated_from) {
+    // Also match when another box's name is this title + " copy"
+    const selfKey = humanizeBoxTitle(box.name).trim().toLowerCase();
+    const child = allBoxes.find(
+      (b) => b.id !== box.id && baseTitleKey(b.name) === selfKey && isCopyTitle(b.name),
+    );
+    if (!child) return null;
+    // Prefer showing the delta on the copy, not the original.
+    return null;
+  }
+
+  const key = baseTitleKey(box.name);
+  const dupFrom = (box as { duplicated_from?: string }).duplicated_from;
+  const original =
+    (dupFrom && allBoxes.find((b) => b.id === dupFrom)) ||
+    allBoxes.find(
+      (b) =>
+        b.id !== box.id &&
+        !isCopyTitle(b.name) &&
+        baseTitleKey(b.name) === key,
+    );
+  if (!original) return null;
+
+  const mine = numericSnapshot(primaryContent(box, pubs));
+  const theirs = numericSnapshot(primaryContent(original, pubs));
+  if (!mine || !theirs) return null;
+
+  const diff = mine.count - theirs.count;
+  const otherTitle = humanizeBoxTitle(original.name);
+  if (diff === 0) return `${mine.label} · same as ${otherTitle}`;
+  if (diff < 0) {
+    const fewer = Math.abs(diff);
+    const unit = Array.isArray(primaryContent(box, pubs))
+      ? fewer === 1
+        ? "1 hr fewer"
+        : `${fewer} hrs fewer`
+      : `${formatCell(fewer)} fewer`;
+    return `${mine.label} · ${unit} than ${otherTitle}`;
+  }
+  const more = diff;
+  const unit = Array.isArray(primaryContent(box, pubs))
+    ? more === 1
+      ? "1 hr more"
+      : `${more} hrs more`
+    : `${formatCell(more)} more`;
+  return `${mine.label} · ${unit} than ${otherTitle}`;
 }
 
 type Reading = { label: string; value: string };
@@ -402,6 +546,8 @@ export type SeriesSurface = {
   current: string;
   min: string;
   max: string;
+  /** Optional hover pills, e.g. "11:00 · 16.4°C · 14 km/h". */
+  hoverPills?: string[];
 };
 
 export type BarsSurface = {
@@ -423,7 +569,26 @@ export type ProseSurface = {
 
 export type FormSurface = {
   kind: "form";
-  fields: { name: string; value: string }[];
+  fields: { name: string; value: string; numeric?: boolean; raw?: number }[];
+};
+
+/** 14-hour daytime strip (07:00–20:00) with lit comfort hours. */
+export type HourStripSurface = {
+  kind: "hour_strip";
+  /** Lit hour labels within 07:00–20:00, e.g. ["10:00","11:00"]. */
+  lit: string[];
+  /** Headline window, e.g. "10:00 – 14:00". */
+  windowLabel: string;
+  /** e.g. "5 hrs calm". */
+  summary: string;
+};
+
+/** Single stacked proportional allocation bar + legend. */
+export type AllocationSurface = {
+  kind: "allocation";
+  items: { label: string; pct: number; value: string; color: string }[];
+  /** Headline total, e.g. "4 holdings · 100%". */
+  totalLabel: string;
 };
 
 export type TextSurface = {
@@ -442,6 +607,8 @@ export type BoxSurface =
   | GaugeSurface
   | SeriesSurface
   | BarsSurface
+  | AllocationSurface
+  | HourStripSurface
   | LinksSurface
   | ProseSurface
   | FormSurface
@@ -676,6 +843,20 @@ export function arrayAsSeries(rows: unknown[]): SeriesSurface | null {
           ? "Rain"
           : "Value";
 
+  const hoverPills = objects.map((r) => {
+    const parts: string[] = [String(r.hour)];
+    if (typeof r.temp_c === "number") parts.push(`${formatCell(r.temp_c)}°C`);
+    else if (typeof r.temperature === "number") parts.push(`${formatCell(r.temperature)}°C`);
+    if (typeof r.wind_kmh === "number") parts.push(`${formatCell(r.wind_kmh)} km/h`);
+    if (typeof r.rain_mm === "number" && r.rain_mm > 0) {
+      parts.push(`${formatCell(r.rain_mm)} mm`);
+    }
+    if (parts.length === 1) {
+      parts.push(`${formatCell(Number(r[metric!]))}${unit}`);
+    }
+    return parts.join(" · ");
+  });
+
   return {
     kind: "series",
     points,
@@ -684,6 +865,7 @@ export function arrayAsSeries(rows: unknown[]): SeriesSurface | null {
     current: `${formatCell(current)}${unit}`,
     min: `${formatCell(min)}${unit}`,
     max: `${formatCell(max)}${unit}`,
+    hoverPills,
   };
 }
 
@@ -783,13 +965,135 @@ export function asFormSurface(box: BoxNode, content: unknown): FormSurface | nul
       ? fieldsCfg.map((f) => {
           const name = f.name || "field";
           const raw = values[name];
-          return { name, value: raw == null ? "—" : formatCell(raw) };
+          const numeric =
+            f.type === "number" || typeof raw === "number";
+          return {
+            name,
+            value: raw == null ? (numeric ? "0" : "—") : formatCell(raw),
+            numeric,
+            raw: typeof raw === "number" ? raw : numeric ? Number(raw) || 0 : undefined,
+          };
         })
-      : Object.entries(values).map(([name, raw]) => ({
-          name,
-          value: formatCell(raw),
-        }));
-  return { kind: "form", fields: fields.slice(0, 4) };
+      : Object.entries(values).map(([name, raw]) => {
+          const numeric = typeof raw === "number";
+          return {
+            name,
+            value: formatCell(raw),
+            numeric,
+            raw: numeric ? (raw as number) : undefined,
+          };
+        });
+  return { kind: "form", fields: fields.slice(0, 6) };
+}
+
+function parseHourLabel(raw: unknown): string | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const h = Math.floor(raw);
+    if (h < 0 || h > 23) return null;
+    return `${String(h).padStart(2, "0")}:00`;
+  }
+  if (typeof raw !== "string") return null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  if (h < 0 || h > 23) return null;
+  return `${String(h).padStart(2, "0")}:${m[2]}`;
+}
+
+function hourToIndex(label: string): number {
+  const h = Number(label.slice(0, 2));
+  return h;
+}
+
+/** Daytime hour strip for comfort-window style selections (07:00–20:00). */
+export function arrayAsHourStrip(
+  rows: unknown[],
+  box?: BoxNode,
+): HourStripSurface | null {
+  if (!rows.length) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+
+  const hours: string[] = [];
+  for (const r of objects) {
+    const label = parseHourLabel(r.hour);
+    if (!label) return null;
+    const idx = hourToIndex(label);
+    if (idx < 7 || idx > 20) return null;
+    hours.push(label);
+  }
+
+  // Prefer strip for transform/filter windows; fetch / dense curves stay series.
+  const unique = [...new Set(hours)].sort(
+    (a, b) => hourToIndex(a) - hourToIndex(b),
+  );
+  const contiguous =
+    unique.length >= 2 &&
+    unique.every((h, i) => {
+      if (i === 0) return true;
+      return hourToIndex(h) - hourToIndex(unique[i - 1]) === 1;
+    });
+  const isTransform = box?.app_id === "transform_data";
+  const nameHint = /comfort|window/i.test(box?.name || "");
+  if (box?.app_id === "fetch_data") return null;
+  if (!isTransform && !nameHint && contiguous) return null;
+
+  const first = unique[0];
+  const last = unique[unique.length - 1];
+  const n = unique.length;
+  const windowLabel = first === last ? first : `${first} – ${last}`;
+  const summary = n === 1 ? "1 hr calm" : `${n} hrs calm`;
+  return {
+    kind: "hour_strip",
+    lit: unique,
+    windowLabel,
+    summary,
+  };
+}
+
+/** Stacked proportional allocation bar from weight_pct / share_pct rows. */
+export function arrayAsAllocation(rows: unknown[]): AllocationSurface | null {
+  if (!rows.length) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+  const withPct = objects.filter(
+    (r) =>
+      typeof r.weight_pct === "number" ||
+      typeof r.share_pct === "number" ||
+      typeof r.pct === "number",
+  );
+  if (withPct.length < Math.ceil(objects.length * 0.6)) return null;
+
+  const items = objects.map((r, i) => {
+    const pct =
+      typeof r.weight_pct === "number"
+        ? r.weight_pct
+        : typeof r.share_pct === "number"
+          ? r.share_pct
+          : Number(r.pct) || 0;
+    const label =
+      (typeof r.asset === "string" && r.asset) ||
+      (typeof r.symbol === "string" && r.symbol) ||
+      (typeof r.name === "string" && r.name) ||
+      "Item";
+    const value = `${formatCell(pct)}%`;
+    return {
+      label,
+      pct: Math.max(0, pct),
+      value:
+        typeof r.value_usd === "number"
+          ? `${value} · $${Math.round(r.value_usd).toLocaleString("en-US")}`
+          : value,
+      color: ALLOCATION_TONES[i % ALLOCATION_TONES.length],
+    };
+  });
+  const totalPct = items.reduce((s, it) => s + it.pct, 0);
+  const n = items.length;
+  const totalLabel =
+    Math.abs(totalPct - 100) < 0.6
+      ? `${n} holding${n === 1 ? "" : "s"} · 100%`
+      : `${n} holding${n === 1 ? "" : "s"} · ${formatCell(totalPct)}%`;
+  return { kind: "allocation", items, totalLabel };
 }
 
 /** Visual surface for a box card — never blank when data exists. */
@@ -823,6 +1127,10 @@ export function boxSurface(
   if (prose) return prose;
 
   if (Array.isArray(content)) {
+    const strip = arrayAsHourStrip(content, box);
+    if (strip) return strip;
+    const allocation = arrayAsAllocation(content);
+    if (allocation) return allocation;
     const series = arrayAsSeries(content);
     if (series) return series;
     const bars = arrayAsBars(content);
@@ -854,6 +1162,10 @@ export function boxSurface(
     // Object of arrays? take first array
     for (const v of Object.values(content)) {
       if (Array.isArray(v) && v.length) {
+        const strip = arrayAsHourStrip(v, box);
+        if (strip) return strip;
+        const allocation = arrayAsAllocation(v);
+        if (allocation) return allocation;
         const series = arrayAsSeries(v);
         if (series) return series;
         const bars = arrayAsBars(v);
@@ -903,6 +1215,8 @@ export function compactCue(box: BoxNode, pubs: Publication[], surface: BoxSurfac
   if (reading) return reading.value;
   if (surface.kind === "gauges" && surface.items[0]) return surface.items[0].value;
   if (surface.kind === "series") return surface.current;
+  if (surface.kind === "hour_strip") return `${surface.windowLabel} · ${surface.summary}`;
+  if (surface.kind === "allocation") return surface.totalLabel;
   if (surface.kind === "bars" && surface.items[0]) return surface.items[0].value;
   if (surface.kind === "links") return `${surface.totalItems} stories`;
   if (surface.kind === "prose") {
@@ -914,12 +1228,24 @@ export function compactCue(box: BoxNode, pubs: Publication[], surface: BoxSurfac
   }
   if (surface.kind === "table") return `${surface.totalRows} rows`;
   if (surface.kind === "text") return surface.itemCount > 1 ? `${surface.itemCount} items` : "Ready";
+  if (box.stale) return "Out of date";
   const note = attentionNote(box);
   if (note) return note;
   const tone = execTone(box.execution?.status || "");
   if (tone === "run") return "Updating";
   if (tone === "fail") return "Needs attention";
   return purposeOf(box.app_id).label;
+}
+
+/** Build input_form config patch with updated values (keeps fields/title intact). */
+export function formConfigWithValues(
+  box: BoxNode,
+  values: Record<string, string | number>,
+): Record<string, unknown> {
+  return {
+    ...(box.config ?? {}),
+    values,
+  };
 }
 
 function countItems(content: unknown): number {

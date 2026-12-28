@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   attentionNote,
+  baseTitleKey,
   boxSurface,
   classifyRole,
   compactCue,
@@ -18,6 +19,7 @@ import {
   publicationLines,
   purposeOf,
   roleDetail,
+  variationDelta,
 } from "./display";
 import type { BoxNode, Edge, Publication } from "../api/types";
 
@@ -247,7 +249,7 @@ describe("display helpers", () => {
     expect(surface.current).toContain("15.4");
   });
 
-  it("renders allocation as bars and headlines as links", () => {
+  it("renders allocation as a stacked proportional bar and headlines as links", () => {
     const alloc = box({
       name: "allocation",
       app_id: "transform_data",
@@ -256,8 +258,12 @@ describe("display helpers", () => {
         { asset: "Euro Reserve", weight_pct: 18.5, value_usd: 13043 },
       ],
     });
-    const bars = boxSurface(alloc, []);
-    expect(bars.kind).toBe("bars");
+    const surface = boxSurface(alloc, []);
+    expect(surface.kind).toBe("allocation");
+    if (surface.kind === "allocation") {
+      expect(surface.items).toHaveLength(2);
+      expect(surface.totalLabel).toMatch(/holding/i);
+    }
 
     const picks = box({
       name: "top_picks",
@@ -272,6 +278,71 @@ describe("display helpers", () => {
     });
     const links = boxSurface(picks, []);
     expect(links.kind).toBe("links");
+  });
+
+  it("renders comfort windows as a daytime hour strip", () => {
+    const comfort = box({
+      name: "comfort_windows",
+      app_id: "transform_data",
+      value: [
+        { hour: "10:00", temp_c: 15.4, wind_kmh: 14, rain_mm: 0 },
+        { hour: "11:00", temp_c: 16.8, wind_kmh: 12, rain_mm: 0 },
+        { hour: "12:00", temp_c: 17.6, wind_kmh: 15, rain_mm: 0.1 },
+        { hour: "13:00", temp_c: 17.2, wind_kmh: 19.5, rain_mm: 0 },
+        { hour: "16:00", temp_c: 14.3, wind_kmh: 20, rain_mm: 0 },
+      ],
+    });
+    const surface = boxSurface(comfort, []);
+    expect(surface.kind).toBe("hour_strip");
+    if (surface.kind !== "hour_strip") return;
+    expect(surface.lit).toContain("10:00");
+    expect(surface.summary).toMatch(/5 hrs calm/);
+    expect(surface.windowLabel).toBe("10:00 – 16:00");
+  });
+
+  it("keeps dense hourly feeds as series curves with hover pills", () => {
+    const feed = box({
+      name: "hourly_feed",
+      app_id: "fetch_data",
+      value: [
+        { hour: "08:00", temp_c: 13.2, wind_kmh: 18, rain_mm: 0 },
+        { hour: "09:00", temp_c: 14.1, wind_kmh: 16.5, rain_mm: 0 },
+        { hour: "10:00", temp_c: 15.4, wind_kmh: 14, rain_mm: 0 },
+        { hour: "11:00", temp_c: 16.8, wind_kmh: 12.2, rain_mm: 0 },
+        { hour: "12:00", temp_c: 17.6, wind_kmh: 15, rain_mm: 0.1 },
+        { hour: "13:00", temp_c: 17.2, wind_kmh: 19.5, rain_mm: 0 },
+      ],
+    });
+    const surface = boxSurface(feed, []);
+    expect(surface.kind).toBe("series");
+    if (surface.kind !== "series") return;
+    expect(surface.hoverPills?.[1]).toMatch(/09:00/);
+    expect(surface.hoverPills?.[1]).toMatch(/°C/);
+    expect(surface.hoverPills?.[1]).toMatch(/km\/h/);
+  });
+
+  it("phrases variation deltas for duplicate boxes", () => {
+    const original = box({
+      id: "c1",
+      name: "comfort_windows",
+      value: [
+        { hour: "10:00" },
+        { hour: "11:00" },
+        { hour: "12:00" },
+        { hour: "13:00" },
+        { hour: "14:00" },
+      ],
+    });
+    const copy = box({
+      id: "c2",
+      name: "comfort_windows copy",
+      value: [{ hour: "10:00" }, { hour: "11:00" }, { hour: "12:00" }],
+    });
+    expect(baseTitleKey(copy.name)).toBe("comfort windows");
+    const delta = variationDelta(copy, [original, copy], []);
+    expect(delta).toMatch(/3 hrs calm/);
+    expect(delta).toMatch(/2 hrs fewer/);
+    expect(delta).toMatch(/Comfort windows/);
   });
 
   it("renders AI briefs as editorial prose, never raw JSON strings on the card", () => {
@@ -329,6 +400,8 @@ describe("display helpers", () => {
     expect(humanizeBoxTitle("Coast Weather")).toBe("Coast Weather");
     expect(humanizeBoxTitle("My Custom Box")).toBe("My Custom Box");
     expect(humanizeBoxTitle("HourlyFeed")).toBe("HourlyFeed");
+    expect(humanizeBoxTitle("comfort_windows copy")).toBe("Comfort windows copy");
+    expect(humanizeBoxTitle("Comfort windows (copy)")).toBe("Comfort windows copy");
   });
 
   it("humanizes input_form field labels with clean units", () => {

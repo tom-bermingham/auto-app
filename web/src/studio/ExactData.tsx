@@ -1,15 +1,26 @@
 import { useEffect, useState } from "react";
-import { humanizeFieldLabel, type ExactView } from "./display";
+import { api } from "../api/client";
+import type { BoxHistoryEntry } from "../api/types";
+import { humanizeFieldLabel, shortTime, type ExactView } from "./display";
 
-/** Complete, untruncated exact data — table and raw JSON. Monospace only for JSON. */
+/** Complete, untruncated exact data — table, history, and raw JSON. */
 export function ExactDataModal({
   view,
+  projectId,
+  boxId,
   onClose,
 }: {
   view: ExactView;
+  projectId: string;
+  boxId: string;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"table" | "json">(view.table ? "table" : "json");
+  const [tab, setTab] = useState<"table" | "history" | "json">(
+    view.table ? "table" : "json",
+  );
+  const [entries, setEntries] = useState<BoxHistoryEntry[]>([]);
+  const [histLoading, setHistLoading] = useState(false);
+  const [histErr, setHistErr] = useState("");
 
   useEffect(() => {
     setTab(view.table ? "table" : "json");
@@ -22,6 +33,27 @@ export function ExactDataModal({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  useEffect(() => {
+    if (tab !== "history") return;
+    let cancelled = false;
+    setHistLoading(true);
+    setHistErr("");
+    void api
+      .boxHistory(projectId, boxId, 25)
+      .then((h) => {
+        if (!cancelled) setEntries(h.entries || []);
+      })
+      .catch((e) => {
+        if (!cancelled) setHistErr(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setHistLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, projectId, boxId]);
 
   const countLabel =
     view.itemCount === 1 ? "1 item" : `${view.itemCount} items`;
@@ -51,6 +83,13 @@ export function ExactDataModal({
           )}
           <button
             type="button"
+            className={tab === "history" ? "is-on" : ""}
+            onClick={() => setTab("history")}
+          >
+            History
+          </button>
+          <button
+            type="button"
             className={tab === "json" ? "is-on" : ""}
             onClick={() => setTab("json")}
           >
@@ -78,6 +117,39 @@ export function ExactDataModal({
                   ))}
                 </tbody>
               </table>
+            </div>
+          ) : tab === "history" ? (
+            <div className="exact-history">
+              {histLoading && <p className="sheet-summary">Loading history…</p>}
+              {histErr && <div className="err">{histErr}</div>}
+              {!histLoading && !histErr && !entries.length && (
+                <p className="sheet-summary">No earlier snapshots yet.</p>
+              )}
+              <ul className="box-history-list">
+                {entries.map((e) => {
+                  const preview =
+                    e.value == null
+                      ? "—"
+                      : typeof e.value === "string"
+                        ? e.value.slice(0, 120)
+                        : Array.isArray(e.value)
+                          ? `${e.value.length} item${e.value.length === 1 ? "" : "s"}`
+                          : typeof e.value === "object"
+                            ? JSON.stringify(e.value).slice(0, 120)
+                            : String(e.value);
+                  return (
+                    <li key={`${e.seq}-${e.timestamp}`} className="box-history-item">
+                      <div className="box-history-meta">
+                        <span className="box-history-time">
+                          {e.timestamp ? shortTime(e.timestamp) : `seq ${e.seq}`}
+                        </span>
+                        <span className="box-history-status">{e.status || "—"}</span>
+                      </div>
+                      <div className="box-history-preview">{e.error?.trim() || preview}</div>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           ) : (
             <pre className="exact-json mono">{view.json}</pre>

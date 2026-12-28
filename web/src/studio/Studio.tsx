@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
-import { api, isRunResult, openProjectEvents } from "../api/client";
+import { api, isBoxMutationResult, isRunResult, openProjectEvents } from "../api/client";
 import type {
   ExampleId,
   ExampleInfo,
@@ -29,18 +29,20 @@ import {
   NODE_H,
   NODE_H_COMPACT,
   NODE_W,
-  attentionNote,
   boxSurface,
   classifyRole,
   compactCue,
   cursorSeq,
   exactView,
   execTone,
+  formConfigWithValues,
   formFieldValues,
   humanizeBoxTitle,
   purposeOf,
   roleDetail,
+  statusErrorDetail,
   transformSummary,
+  variationDelta,
 } from "./display";
 import { Assistant } from "./Assistant";
 import { BoxSurfaceView } from "./BoxSurface";
@@ -233,7 +235,7 @@ export default function Studio() {
     }
   }, []);
 
-  // Boot: health + examples + projects; auto-seed coast-weather when empty
+  // Boot: health + examples + projects; honor ?project=; auto-seed coast-weather when empty
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -246,7 +248,13 @@ export default function Studio() {
         if (cancelled) return;
         setExamples(catalog.examples || []);
         setProjects(list);
-        if (list.length === 0) {
+        const fromUrl =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search).get("project") || ""
+            : "";
+        if (fromUrl && list.some((p) => p.id === fromUrl)) {
+          setProjectId(fromUrl);
+        } else if (list.length === 0) {
           const p = await api.createProject({
             name: "Coast & Weather",
             example: "coast-weather",
@@ -256,6 +264,9 @@ export default function Studio() {
           if (cancelled) return;
           setProjects(refreshed);
           setProjectId(p.id);
+        } else if (fromUrl && !list.some((p) => p.id === fromUrl) && list[0]) {
+          // Unknown id in URL — open first project rather than dropping to home.
+          setProjectId(list[0].id);
         }
       } catch (e) {
         notice(e instanceof Error ? e.message : String(e));
@@ -267,6 +278,32 @@ export default function Studio() {
       cancelled = true;
     };
   }, [refreshAiHealth]);
+
+  // Keep active project in the URL so reloads stay on the same canvas.
+  // Wait until boot finishes so we never strip ?project= before it is read.
+  useEffect(() => {
+    if (typeof window === "undefined" || booting) return;
+    const url = new URL(window.location.href);
+    if (!projectId) {
+      if (url.searchParams.has("project")) {
+        url.searchParams.delete("project");
+        const q = url.searchParams.toString();
+        window.history.replaceState(
+          {},
+          "",
+          `${url.pathname}${q ? `?${q}` : ""}${url.hash}`,
+        );
+      }
+      return;
+    }
+    if (url.searchParams.get("project") === projectId) return;
+    url.searchParams.set("project", projectId);
+    window.history.replaceState(
+      {},
+      "",
+      `${url.pathname}?${url.searchParams.toString()}${url.hash}`,
+    );
+  }, [projectId, booting]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -349,6 +386,21 @@ export default function Studio() {
                 boxes: base.boxes.map((b) => (b.id === box.id ? { ...b, ...box } : b)),
               };
             }
+          } else if (frame.type === "box.created") {
+            const box = frame.box;
+            setInspect((prev) => {
+              if (!prev || scrubRef.current) return prev;
+              if (prev.boxes.some((b) => b.id === box.id)) return prev;
+              const next = { ...prev, boxes: [...prev.boxes, box] };
+              liveInspect.current = next;
+              return next;
+            });
+          } else if (frame.type === "project.updated") {
+            const snap = frame.inspect;
+            liveInspect.current = snap;
+            setLiveCursor(snap.cursor);
+            after = Math.max(after, cursorSeq(snap.cursor));
+            if (!scrubRef.current) setInspect(snap);
           } else if (frame.type === "run.finished") {
             const snap = frame.result.inspect;
             liveInspect.current = snap;
@@ -506,6 +558,60 @@ export default function Studio() {
     setScrubCursor(cursor);
     try {
       await loadScrub(projectId, cursor);
+    } catch (e) {
+      notice(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const applyMutationInspect = (snap: Inspect) => {
+    liveInspect.current = snap;
+    setLiveCursor(snap.cursor);
+    if (!scrubRef.current) setInspect(snap);
+  };
+
+  const patchBoxDirect = async (
+    boxId: string,
+    body: {
+      name?: string;
+      pos_x?: number;
+      pos_y?: number;
+      config?: Record<string, unknown>;
+      auto_propagate?: boolean;
+    },
+  ) => {
+    if (!projectId || isScrubbing) return;
+    const result = await api.patchBox(projectId, boxId, body);
+    if (isBoxMutationResult(result)) {
+      applyMutationInspect(result.inspect);
+      return result;
+    }
+    const snap = await loadLive(projectId);
+    applyMutationInspect(snap);
+    return result;
+  };
+
+  const duplicateBoxDirect = async (boxId: string) => {
+    if (!projectId || isScrubbing) return;
+    const result = await api.duplicateBox(projectId, boxId);
+    applyMutationInspect(result.inspect);
+    setSelected(result.box.id);
+    setAssistantOpen(false);
+    const hist = await api.history(projectId).catch(() => null);
+    if (hist) setHistory(hist);
+    return result;
+  };
+
+  const commitFormField = async (boxId: string, field: string, next: string | number) => {
+    if (!projectId || isScrubbing) return;
+    const box = (liveInspect.current || inspect)?.boxes.find((b) => b.id === boxId);
+    if (!box || box.app_id !== "input_form") return;
+    const current = formFieldValues(box);
+    const values = { ...current, [field]: next };
+    try {
+      await patchBoxDirect(boxId, {
+        config: formConfigWithValues(box, values),
+        auto_propagate: true,
+      });
     } catch (e) {
       notice(e instanceof Error ? e.message : String(e));
     }
@@ -784,8 +890,16 @@ export default function Studio() {
     if (
       target.closest(".node-run") ||
       target.closest(".node-data") ||
+      target.closest(".node-dup") ||
+      target.closest(".node-status") ||
+      target.closest(".form-stepper") ||
+      target.closest(".form-step") ||
+      target.closest(".form-step-input") ||
+      target.closest(".form-step-value") ||
       target.closest(".node-port") ||
-      target.closest("a")
+      target.closest("a") ||
+      target.closest("input") ||
+      target.closest("button")
     )
       return;
     e.stopPropagation();
@@ -1073,7 +1187,7 @@ export default function Studio() {
 
             {inspect.boxes.map((box) => {
               const tone = execTone(box.execution?.status || "");
-              const note = attentionNote(box);
+              const errDetail = statusErrorDetail(box);
               const role = classifyRole(box, inspect.edges, inspect.publications);
               const detail = roleDetail(role, camera.zoom);
               const purpose = purposeOf(box.app_id);
@@ -1081,8 +1195,14 @@ export default function Studio() {
               const cue = compactCue(box, inspect.publications, surface);
               const summary = transformSummary(box);
               const exact = exactView(box, inspect.publications);
+              const delta = variationDelta(box, inspect.boxes, inspect.publications);
               const isRunning = runningIds.has(box.id) || tone === "run";
               const compact = role === "intermediary" && detail < 0.55;
+              const isStale = box.stale === true;
+              const isError = tone === "fail";
+              const seriesHover =
+                surface.kind === "series" &&
+                (/hourly/i.test(box.name) || box.app_id === "fetch_data");
 
               const inHot =
                 portHotId === `in:${box.id}` || wireDraft?.hoverDstId === box.id;
@@ -1092,7 +1212,7 @@ export default function Studio() {
               return (
                 <div
                   key={box.id}
-                  className={`node tone-${tone} role-${role}${selected === box.id ? " is-selected" : ""}${compact ? " is-compact" : ""}${isRunning ? " is-running" : ""}${draggingBoxId === box.id ? " is-dragging" : ""}`}
+                  className={`node tone-${tone} role-${role}${selected === box.id ? " is-selected" : ""}${compact ? " is-compact" : ""}${isRunning ? " is-running" : ""}${draggingBoxId === box.id ? " is-dragging" : ""}${isStale ? " is-stale" : ""}`}
                   style={
                     {
                       left: box.pos_x,
@@ -1155,6 +1275,41 @@ export default function Studio() {
                       </svg>
                       <span className="node-run-label">Refresh</span>
                     </button>
+                    {selected === box.id && !isScrubbing && (
+                      <button
+                        type="button"
+                        className="node-dup"
+                        aria-label={`Duplicate ${humanizeBoxTitle(box.name)}`}
+                        title="Duplicate"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void duplicateBoxDirect(box.id).catch((err) =>
+                            notice(err instanceof Error ? err.message : String(err)),
+                          );
+                        }}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden>
+                          <rect
+                            x="4.5"
+                            y="4.5"
+                            width="7"
+                            height="7"
+                            rx="1.2"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.4"
+                          />
+                          <path
+                            d="M3 9.5H2.5A1.5 1.5 0 0 1 1 8V2.5A1.5 1.5 0 0 1 2.5 1H8A1.5 1.5 0 0 1 9.5 2.5V3"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.4"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="node-data"
@@ -1176,19 +1331,59 @@ export default function Studio() {
                       <PurposeIcon icon={purpose.icon} size={12} />
                       <span>{purpose.label}</span>
                     </div>
-                    {note && <span className="node-note">{note}</span>}
                   </div>
                   <h2 className="node-name">{humanizeBoxTitle(box.name)}</h2>
+
+                  {/* Dedicated status slot — never collides with Refresh */}
+                  <div className="node-status" aria-live="polite">
+                    {isStale && (
+                      <button
+                        type="button"
+                        className="status-pill is-stale"
+                        disabled={isScrubbing || isRunning}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void runBoxDirect(box.id);
+                        }}
+                      >
+                        Out of date · Refresh
+                      </button>
+                    )}
+                    {isError && !isStale && (
+                      <div className="status-error-block">
+                        <span className="status-pill is-error">Couldn&apos;t update</span>
+                        {errDetail && (
+                          <span className="status-error-detail">{errDetail}</span>
+                        )}
+                      </div>
+                    )}
+                    {delta && <p className="variation-delta">{delta}</p>}
+                  </div>
 
                   <div className="node-compact-cue" aria-hidden={detail > 0.55}>
                     <span className="reading-value">{cue}</span>
                   </div>
 
-                  <div className="node-preview" aria-hidden={detail < 0.2}>
+                  <div
+                    className={`node-preview${surface.kind === "form" || seriesHover ? " is-interactive" : ""}`}
+                    aria-hidden={detail < 0.2}
+                  >
                     {summary && role === "intermediary" && (
                       <p className="node-summary">{summary}</p>
                     )}
-                    <BoxSurfaceView surface={surface} />
+                    <BoxSurfaceView
+                      surface={surface}
+                      readOnly={isScrubbing}
+                      seriesHover={seriesHover}
+                      onFormCommit={
+                        box.app_id === "input_form" && !isScrubbing
+                          ? (field, next) => {
+                              void commitFormField(box.id, field, next);
+                            }
+                          : undefined
+                      }
+                    />
                   </div>
                 </div>
               );
@@ -1279,12 +1474,11 @@ export default function Studio() {
             <InlineEditor
               box={selectedBox}
               inspect={inspect}
+              projectId={projectId}
               readOnly={isScrubbing}
               onClose={() => setSelected("")}
               onPatch={async (body) => {
-                await api.patchBox(projectId, selectedBox.id, body);
-                const snap = await loadLive(projectId);
-                setInspect(snap);
+                await patchBoxDirect(selectedBox.id, body);
               }}
               onRun={async (body) => {
                 await runBoxDirect(selectedBox.id, body);
@@ -1294,6 +1488,9 @@ export default function Studio() {
                 setSelected("");
                 const snap = await loadLive(projectId);
                 setInspect(snap);
+              }}
+              onDuplicate={async () => {
+                await duplicateBoxDirect(selectedBox.id);
               }}
               onOpenData={() => setExactBoxId(selectedBox.id)}
               onChangePurpose={(purpose) => changePurpose(selectedBox.id, purpose)}
@@ -1320,6 +1517,8 @@ export default function Studio() {
       {exactBox && inspect && (
         <ExactDataModal
           view={exactView(exactBox, inspect.publications)}
+          projectId={projectId}
+          boxId={exactBox.id}
           onClose={() => setExactBoxId(null)}
         />
       )}
