@@ -1,0 +1,267 @@
+import { useEffect, useState } from "react";
+import type { BoxNode, Edge, Inspect, Publication } from "../api/types";
+import { appLabel, publicationLines } from "./display";
+
+function outputsDisplay(box: BoxNode, pubs: Publication[]): string {
+  const raw = box.outputs ?? {};
+  const empty =
+    !raw ||
+    (typeof raw === "object" && !Array.isArray(raw) && Object.keys(raw).length === 0);
+  if (box.app_id === "publish_files" && empty) {
+    const lines = publicationLines(box, pubs);
+    if (lines.length) {
+      return lines
+        .map((p) => `${p.slot}\n${p.lines.map((l) => `  ${l}`).join("\n")}`)
+        .join("\n");
+    }
+  }
+  return JSON.stringify(raw, null, 2);
+}
+
+export function InlineEditor({
+  box,
+  inspect,
+  readOnly,
+  onClose,
+  onPatch,
+  onRun,
+  onDelete,
+  onDeleteEdge,
+  onConnect,
+}: {
+  box: BoxNode;
+  inspect: Inspect;
+  readOnly: boolean;
+  onClose: () => void;
+  onPatch: (body: { name?: string; config?: Record<string, unknown> }) => Promise<void>;
+  onRun: () => Promise<void>;
+  onDelete: () => Promise<void>;
+  onDeleteEdge: (edgeId: string) => Promise<void>;
+  onConnect: (body: {
+    src_box_id: string;
+    dst_box_id: string;
+    alias: string;
+    filename: string;
+  }) => Promise<void>;
+}) {
+  const [name, setName] = useState(box.name);
+  const [configText, setConfigText] = useState(() =>
+    JSON.stringify(box.config ?? {}, null, 2),
+  );
+  const [configOpen, setConfigOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [alias, setAlias] = useState("in");
+  const [filename, setFilename] = useState("");
+  const [targetId, setTargetId] = useState("");
+
+  useEffect(() => {
+    setName(box.name);
+    setConfigText(JSON.stringify(box.config ?? {}, null, 2));
+    setErr("");
+    setConfigOpen(false);
+  }, [box.id, box.name, box.config]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const edgesIn = inspect.edges.filter((e) => e.dst_box_id === box.id);
+  const edgesOut = inspect.edges.filter((e) => e.src_box_id === box.id);
+  const others = inspect.boxes.filter((b) => b.id !== box.id);
+
+  const save = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      let config: Record<string, unknown> | undefined;
+      try {
+        config = JSON.parse(configText) as Record<string, unknown>;
+      } catch {
+        throw new Error("Config must be valid JSON");
+      }
+      await onPatch({ name: name.trim() || box.name, config });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="side-sheet-body"
+      onPointerDown={(e) => e.stopPropagation()}
+      role="dialog"
+      aria-label={`Edit ${box.name}`}
+    >
+      <div className="side-sheet-head">
+        <div>
+          <span className="side-sheet-kicker">{appLabel(box.app_id)}</span>
+          <h2>{box.name}</h2>
+        </div>
+        <button type="button" className="sheet-close" onClick={onClose}>
+          Close
+        </button>
+      </div>
+
+      <div className="side-sheet-scroll">
+        <label>
+          Name
+          <input
+            value={name}
+            disabled={readOnly}
+            onChange={(e) => setName(e.target.value)}
+            onBlur={() => {
+              if (!readOnly && name.trim() && name !== box.name)
+                void onPatch({ name: name.trim() });
+            }}
+          />
+        </label>
+
+        <div className="sheet-section">
+          <button
+            type="button"
+            className="section-toggle"
+            onClick={() => setConfigOpen((v) => !v)}
+          >
+            Config <span>{configOpen ? "−" : "+"}</span>
+          </button>
+          {configOpen && (
+            <textarea
+              value={configText}
+              disabled={readOnly}
+              onChange={(e) => setConfigText(e.target.value)}
+              spellCheck={false}
+            />
+          )}
+        </div>
+
+        {!readOnly && (
+          <div className="row-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => void save()}
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => {
+                setBusy(true);
+                void onRun().finally(() => setBusy(false));
+              }}
+            >
+              Run
+            </button>
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={() => {
+                if (confirm(`Delete “${box.name}”?`)) void onDelete();
+              }}
+            >
+              Delete
+            </button>
+          </div>
+        )}
+
+        {box.execution?.error && <div className="err">{box.execution.error}</div>}
+
+        <div className="sheet-section">
+          <h3>Outputs</h3>
+          <div className="outputs">
+            {outputsDisplay(box, inspect.publications)}
+          </div>
+        </div>
+
+        <div className="sheet-section">
+          <h3>Edges</h3>
+          <ul className="edge-list">
+            {[...edgesIn, ...edgesOut].map((e: Edge) => {
+              const inbound = e.dst_box_id === box.id;
+              const other = inspect.boxes.find(
+                (b) => b.id === (inbound ? e.src_box_id : e.dst_box_id),
+              );
+              return (
+                <li key={e.id}>
+                  <span>
+                    {inbound ? "←" : "→"} {other?.name || "?"}{" "}
+                    <code>
+                      {e.alias}
+                      {e.filename ? ` · ${e.filename}` : ""}
+                    </code>
+                  </span>
+                  {!readOnly && (
+                    <button type="button" onClick={() => void onDeleteEdge(e.id)}>
+                      Remove
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+            {!edgesIn.length && !edgesOut.length && (
+              <li className="empty">No connections</li>
+            )}
+          </ul>
+        </div>
+
+        {!readOnly && others.length > 0 && (
+          <div className="sheet-section">
+            <h3>Connect out</h3>
+            <label>
+              Target
+              <select value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+                <option value="">Select…</option>
+                {others.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Alias
+              <input value={alias} onChange={(e) => setAlias(e.target.value)} />
+            </label>
+            <label>
+              Filename
+              <input
+                value={filename}
+                onChange={(e) => setFilename(e.target.value)}
+                placeholder="optional"
+              />
+            </label>
+            <div className="row-actions">
+              <button
+                type="button"
+                disabled={!targetId || !alias.trim() || busy}
+                onClick={() =>
+                  void onConnect({
+                    src_box_id: box.id,
+                    dst_box_id: targetId,
+                    alias: alias.trim(),
+                    filename: filename.trim(),
+                  })
+                }
+              >
+                Add edge
+              </button>
+            </div>
+          </div>
+        )}
+
+        {err && <div className="err">{err}</div>}
+      </div>
+    </div>
+  );
+}
