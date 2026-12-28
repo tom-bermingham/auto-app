@@ -124,10 +124,10 @@ test "river convert transform" {
 test "transform filter project sort limit" {
     provide { std.sys.Host } {
         let rows = std.json.Value.parse("[{\"id\":\"1\",\"market\":\"NYC\",\"status\":\"active\",\"monthly\":499},{\"id\":\"2\",\"market\":\"Albany\",\"status\":\"active\",\"monthly\":799},{\"id\":\"3\",\"market\":\"Newark\",\"status\":\"active\",\"monthly\":529},{\"id\":\"4\",\"market\":\"NYC\",\"status\":\"expired\",\"monthly\":100}]")?
-        let filtered = auto.engine.filter_rows(rows, "(market == NYC or market == Albany) and status == active")?
+        let filtered = auto.engine.filter_rows(rows, "(market == \"NYC\" or market == \"Albany\") and status == \"active\"")?
         assert filtered.len() == 2
         let cfg = std.json.object()
-        cfg.push("filter", .Str { value: "(market == NYC or market == Albany) and status == active" })
+        cfg.push("filter", .Str { value: "(market == \"NYC\" or market == \"Albany\") and status == \"active\"" })
         cfg.push("fields", std.json.Value.parse("[\"id\",\"market\",\"monthly\"]")?)
         cfg.push("sort", .Str { value: "monthly" })
         cfg.push("limit", std.json.Value.from_i64(1))

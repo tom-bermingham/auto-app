@@ -699,15 +699,16 @@ pub fn inspect_summaries(boxes: Vec<auto.model.BoxNode>) -> (Vec<auto.model.Insp
     let errors: Vec<auto.model.InspectBoxError> = []
     let stale: Vec<str> = []
     for b in boxes {
-        if b.execution.status == "error" && !b.execution.error.is_empty() {
+        let failed = b.execution.status == "error" || b.execution.status == "failed"
+        if failed && !b.execution.error.is_empty() {
             errors.push(auto.model.InspectBoxError {
                 box_id: b.id.clone(),
                 error: b.execution.error.clone(),
             })
-        } else if b.execution.status == "error" {
+        } else if failed {
             errors.push(auto.model.InspectBoxError {
                 box_id: b.id.clone(),
-                error: "error",
+                error: b.execution.status.clone(),
             })
         }
         if b.stale {

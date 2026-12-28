@@ -244,3 +244,292 @@ test "m6 downstream history snapshot on reactive patch" {
         assert saw_recomputed
     }
 }
+
+priv fn exec_error_of(inspect: auto.model.Inspect, id: str) -> str {
+    for b in inspect.boxes {
+        if b.id == id { return b.execution.error.clone() }
+    }
+    ""
+}
+
+test "m6.1 reject unknown unquoted identifiers as unresolved_ref" {
+    provide { std.sys.Host } {
+        let rows = std.json.Value.parse("[{\"item\":\"a\",\"ok\":true,\"rain_mm\":0.1,\"price\":10,\"target_price\":12}]")?
+        let cases: Vec<(str, str)> = [
+            ("item == itme", "itme"),
+            ("ok == tru", "tru"),
+            ("rainn_mm == \"x\"", "rainn_mm"),
+            ("price <= targt", "targt"),
+        ]
+        for c in cases {
+            let err = try {
+                let _ = auto.engine.filter_rows(rows, c.0.clone())?
+                ""
+            } catch {
+                auto.engine.RunError { message } => message,
+            }
+            assert err.contains("unresolved_ref")
+            assert err.contains(c.1)
+            assert !err.contains("type_mismatch")
+        }
+    }
+}
+
+test "m6.1 reject === and !== as invalid_expression" {
+    provide { std.sys.Host } {
+        let rows = std.json.Value.parse("[{\"n\":1}]")?
+        let err_eq = try {
+            let _ = auto.engine.filter_rows(rows, "n === 1")?
+            ""
+        } catch {
+            auto.engine.RunError { message } => message,
+        }
+        assert err_eq.contains("invalid_expression")
+        assert err_eq.contains("===")
+        assert err_eq.contains("==")
+
+        let err_ne = try {
+            let _ = auto.engine.filter_rows(rows, "n !== 1")?
+            ""
+        } catch {
+            auto.engine.RunError { message } => message,
+        }
+        assert err_ne.contains("invalid_expression")
+        assert err_ne.contains("!==")
+    }
+}
+
+test "m6.1 auto check non-zero on identifier typos" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let spec = auto.model.ProjectSpec {
+            version: 1,
+            name: "typo-check",
+            boxes: [
+                auto.model.SpecBox {
+                    id: "rows",
+                    app_id: "data_table",
+                    title: "rows",
+                    config: std.json.Value.parse("{\"output_filename\":\"data.json\"}")?,
+                    fixture: std.json.Value.parse("[{\"item\":\"x\",\"price\":1,\"target_price\":2}]")?,
+                },
+                auto.model.SpecBox {
+                    id: "bad",
+                    app_id: "transform_data",
+                    title: "bad",
+                    config: std.json.Value.parse("{\"filter\":\"item == itme\",\"output_filename\":\"out.json\"}")?,
+                },
+            ],
+            edges: [auto.model.SpecEdge { from: "rows", to: "bad" }],
+        }
+        let report = auto.spec.check_spec_in_store(spec)?
+        assert !report.ok
+        let err = exec_error_of(report.inspect, "bad")
+        assert err.contains("unresolved_ref") || err.contains("itme")
+    }
+}
+
+test "m6.1 PUT spec top-level errors and 409 duplicate_box_id" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([61u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            name: "M61",
+            example: "",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+
+        let put = server.call(http.TestReq.put("/api/v2/projects/${project.id}/spec").body_json(
+            "{\"version\":1,\"name\":\"M61\",\"boxes\":[{\"id\":\"rows\",\"app_id\":\"data_table\",\"title\":\"rows\",\"config\":{\"output_filename\":\"data.json\"},\"fixture\":[{\"item\":\"a\",\"price\":1}]},{\"id\":\"bad\",\"app_id\":\"transform_data\",\"title\":\"bad\",\"config\":{\"filter\":\"item == itme\",\"output_filename\":\"out.json\"}}],\"edges\":[{\"from\":\"rows\",\"to\":\"bad\"}]}",
+        ))
+        assert put.status == 200
+        let body = std.text.from_utf8(put.body) ?? ""
+        assert body.contains("\"ok\"")
+        assert body.contains("\"errors\"")
+        let applied = std.json.decode<auto.model.SpecApplyResult>(body)?
+        assert !applied.ok
+        assert applied.errors.len() >= 1
+        assert applied.inspect.errors.len() >= 1
+        assert applied.errors[0].error.contains("unresolved_ref") || applied.errors[0].error.contains("itme")
+
+        let dup = server.call(http.TestReq.put("/api/v2/projects/${project.id}/spec").body_json(
+            "{\"version\":1,\"name\":\"Dup\",\"boxes\":[{\"id\":\"a\",\"app_id\":\"input_form\",\"title\":\"A\",\"config\":{}},{\"id\":\"a\",\"app_id\":\"input_form\",\"title\":\"A2\",\"config\":{}}],\"edges\":[]}",
+        ))
+        assert dup.status == 409
+        let dup_body = std.text.from_utf8(dup.body) ?? ""
+        assert dup_body.contains("duplicate_box_id")
+    }
+}
+
+test "m6.1 edge typo hint and field typo hint" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let bad_edge = auto.model.ProjectSpec {
+            version: 1,
+            boxes: [
+                auto.model.SpecBox {
+                    id: "bills",
+                    app_id: "data_table",
+                    title: "bills",
+                    config: std.json.object().finish(),
+                },
+                auto.model.SpecBox {
+                    id: "due_soon",
+                    app_id: "transform_data",
+                    title: "due_soon",
+                    config: std.json.object().finish(),
+                },
+            ],
+            edges: [auto.model.SpecEdge { from: "bilss", to: "due_soon" }],
+        }
+        let issues = auto.spec.validate_spec(bad_edge)
+        assert issues.len() >= 1
+        assert issues[0].code == "box_not_found"
+        assert issues[0].message.contains("did you mean")
+        assert issues[0].message.contains("bills")
+
+        // Field typo on a resolved upstream box suggests the field, not the box name alone.
+        auto.store.migrate()?
+        let p = auto.store.create_project("hints", "")?
+        let win = auto.store.create_box_with_id(
+            p.id,
+            "window",
+            "window",
+            "input_form",
+            0.0,
+            0.0,
+            std.json.Value.parse("{\"output_filename\":\"window.json\",\"values\":{\"days_ahead\":7}}")?,
+        )?
+        let sink = auto.store.create_box_with_id(
+            p.id,
+            "calc",
+            "calc",
+            "transform_data",
+            10.0,
+            0.0,
+            std.json.Value.parse("{\"filter\":\"n <= $$window.days_ahed\",\"output_filename\":\"out.json\"}")?,
+        )?
+        let src = auto.store.create_box_with_id(
+            p.id,
+            "rows",
+            "rows",
+            "data_table",
+            -10.0,
+            0.0,
+            std.json.Value.parse("{\"output_filename\":\"data.json\"}")?,
+        )?
+        let _ = auto.store.create_edge(p.id, win.id, sink.id, "window", "window.json")?
+        let _ = auto.store.create_edge(p.id, src.id, sink.id, "rows", "data.json")?
+        auto.store.seed_box_value(
+            p.id,
+            win.id,
+            auto.engine.outputs_with(std.json.object().finish(), "window.json", std.json.Value.parse("{\"days_ahead\":7}")?),
+            std.json.Value.parse("{\"days_ahead\":7}")?,
+        )?
+        auto.store.seed_box_value(
+            p.id,
+            src.id,
+            auto.engine.outputs_with(std.json.object().finish(), "data.json", std.json.Value.parse("[{\"n\":1}]")?),
+            std.json.Value.parse("[{\"n\":1}]")?,
+        )?
+        let _ = auto.engine.recompute_local(p.id, sink.id) catch {
+            auto.engine.RunError { message } => {
+                assert message.contains("unresolved_ref")
+                assert message.contains("did you mean")
+                assert message.contains("days_ahead")
+                // Must suggest the field path, not only the box name 'window'.
+                assert message.contains("window.days_ahead") || message.contains("'days_ahead'")
+                auto.store.set_box_execution(p.id, sink.id, "error", message, .Null, false)?
+            }
+            other => fail other,
+        }
+        let .Some(node) = auto.store.get_box_node(p.id, sink.id)? else { assert false; return }
+        assert node.execution.status == "error"
+    }
+}
+
+test "m6.1 upstream_failed propagation and deduped available list" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        auto.store.migrate()?
+        let p = auto.store.create_project("upfail", "")?
+        let due = auto.store.create_box_with_id(
+            p.id,
+            "due_soon",
+            "due_soon",
+            "transform_data",
+            0.0,
+            0.0,
+            std.json.Value.parse("{\"filter\":\"item == itme\",\"output_filename\":\"due.json\"}")?,
+        )?
+        let bills = auto.store.create_box_with_id(
+            p.id,
+            "bills",
+            "bills",
+            "data_table",
+            -10.0,
+            0.0,
+            std.json.Value.parse("{\"output_filename\":\"bills.json\"}")?,
+        )?
+        let total = auto.store.create_box_with_id(
+            p.id,
+            "total",
+            "total",
+            "transform_data",
+            10.0,
+            0.0,
+            std.json.Value.parse("{\"expression\":\"sum(amount)\",\"output_filename\":\"total.json\"}")?,
+        )?
+        let _ = auto.store.create_edge(p.id, bills.id, due.id, "bills", "bills.json")?
+        let _ = auto.store.create_edge(p.id, due.id, total.id, "due_soon", "due.json")?
+        auto.store.seed_box_value(
+            p.id,
+            bills.id,
+            auto.engine.outputs_with(
+                std.json.object().finish(),
+                "bills.json",
+                std.json.Value.parse("[{\"item\":\"Electric\",\"amount\":94.5}]")?,
+            ),
+            std.json.Value.parse("[{\"item\":\"Electric\",\"amount\":94.5}]")?,
+        )?
+        // Fail due_soon first; available upstream must list bills once (alias/id/name deduped).
+        let due_err = try {
+            auto.engine.recompute_local(p.id, due.id)?
+            ""
+        } catch {
+            auto.engine.RunError { message } => message,
+            other => fail other,
+        }
+        assert due_err.contains("unresolved_ref")
+        let count: i64 = 0
+        let needle = "bills{"
+        let i: u64 = 0
+        while i + needle.len() <= due_err.len() {
+            if due_err[i..i + needle.len()].clone() == needle {
+                count += 1
+                i += needle.len()
+            } else {
+                i += 1
+            }
+        }
+        assert count <= 1
+        auto.store.set_box_execution(p.id, due.id, "error", due_err, .Null, false)?
+
+        // Downstream transform should fail with upstream_failed, not "expects an array".
+        let down_err = try {
+            auto.engine.recompute_local(p.id, total.id)?
+            ""
+        } catch {
+            auto.engine.RunError { message } => message,
+            other => fail other,
+        }
+        assert down_err.contains("upstream_failed")
+        assert down_err.contains("due_soon")
+        assert !down_err.contains("transform expects an array input")
+    }
+}
