@@ -408,19 +408,29 @@ export function formFieldDiffLines(
   return lines;
 }
 
-/** Count/total for quiet variation comparison on array surfaces (hours calm). */
-export function numericSnapshot(content: unknown): { count: number; label: string } | null {
+/** Hour-count label for strips / variation deltas — "calm" only when titled comfort. */
+export function hourCountLabel(n: number, title = ""): string {
+  const calm = /comfort/i.test(title);
+  if (n === 1) return calm ? "1 hr calm" : "1 hr";
+  return calm ? `${n} hrs calm` : `${n} hrs`;
+}
+
+/** Count/total for quiet variation comparison on array surfaces (hours). */
+export function numericSnapshot(
+  content: unknown,
+  title = "",
+): { count: number; label: string } | null {
   if (Array.isArray(content)) {
     const n = content.length;
     if (!n) return null;
-    return { count: n, label: n === 1 ? "1 hr calm" : `${n} hrs calm` };
+    return { count: n, label: hourCountLabel(n, title) };
   }
   return null;
 }
 
 /**
  * Quiet comparison line when this box is a variation of another on the canvas.
- * Forms compare field-by-field; hour lists keep the calm/hrs phrasing.
+ * Forms compare field-by-field; hour lists keep hrs (calm only for comfort titles).
  */
 export function variationDelta(
   box: BoxNode,
@@ -466,8 +476,8 @@ export function variationDelta(
     }
   }
 
-  const mine = numericSnapshot(mineContent);
-  const theirs = numericSnapshot(theirsContent);
+  const mine = numericSnapshot(mineContent, box.name);
+  const theirs = numericSnapshot(theirsContent, original.name);
   if (!mine || !theirs) return null;
 
   const diff = mine.count - theirs.count;
@@ -887,7 +897,7 @@ export type HourStripSurface = {
   lit: string[];
   /** Headline window, e.g. "10:00 – 14:00". */
   windowLabel: string;
-  /** e.g. "5 hrs calm". */
+  /** e.g. "5 hrs" or "5 hrs calm" when the title mentions comfort. */
   summary: string;
 };
 
@@ -1045,11 +1055,36 @@ function isMeaningful(v: unknown): boolean {
   return contentScore(v) > 0;
 }
 
+/** Keys allowed on the unified API / run error envelope. */
+const ERROR_ENVELOPE_KEYS = new Set([
+  "code",
+  "message",
+  "box",
+  "field",
+  "error",
+  "allowed",
+  "errors",
+]);
+
+/**
+ * True when `v` is a `{ code, message, … }` error envelope — not box data.
+ * Used so a first-run failure does not render as a 2-row "Data" table.
+ */
+function isErrorEnvelope(v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  if (typeof v.code !== "string" || typeof v.message !== "string") return false;
+  const keys = Object.keys(v);
+  return keys.length >= 2 && keys.every((k) => ERROR_ENVELOPE_KEYS.has(k));
+}
+
 /** Prefer box.value, then last_good_value on error, then outputs / publications. */
 export function primaryContent(box: BoxNode, pubs: Publication[]): unknown {
-  if (isMeaningful(box.value)) return box.value;
-
   const tone = execTone(box.execution?.status || "");
+  // On fail, skip a value that is just the error envelope — keep last_good instead.
+  const valueUsable =
+    isMeaningful(box.value) && !(tone === "fail" && isErrorEnvelope(box.value));
+  if (valueUsable) return box.value;
+
   if (tone === "fail" && isMeaningful(box.last_good_value)) {
     return box.last_good_value;
   }
@@ -1066,7 +1101,7 @@ export function primaryContent(box: BoxNode, pubs: Publication[]): unknown {
         score = s;
       }
     }
-    if (score > 0) return best;
+    if (score > 0 && !(tone === "fail" && isErrorEnvelope(best))) return best;
   }
 
   if (isMeaningful(box.last_good_value)) return box.last_good_value;
@@ -1786,27 +1821,24 @@ export function asMetricSurface(
   return null;
 }
 
-/** Bills / spend rows with a label + money column → headline total + list. */
-export function arrayAsListTotal(
-  rows: unknown[],
-  box?: BoxNode,
+/** Detect label + amount columns on sample rows (any count, including schema probes). */
+function listTotalSchema(
+  objects: Record<string, unknown>[],
   opts: { forced?: boolean } = {},
-): ListTotalSurface | null {
-  if (!opts.forced && rows.length < 2) return null;
-  if (!rows.length) return null;
-  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
-  if (objects.length !== rows.length) return null;
+): { amountKey: string; hasDue: boolean } | null {
+  if (!objects.length) return null;
   if (!opts.forced) {
     if (objects.some(looksLikeAllocationRow)) return null;
     if (objects.every(looksLikeHourRow)) return null;
-    if (arrayAsTargetMark(objects, box)) return null;
   }
 
   let amountKey: string | null = null;
   let labeled = 0;
   let numbered = 0;
+  let hasDue = false;
   for (const r of objects) {
     if (pickStringField(r, LABEL_KEYS)) labeled++;
+    if ("days_until" in r || "due" in r) hasDue = true;
     let amt = pickNumberField(r, MONEY_AMOUNT_KEYS);
     if (!amt && opts.forced) {
       // Forced: first numeric column that isn't an obvious timing field.
@@ -1826,9 +1858,93 @@ export function arrayAsListTotal(
   const need = opts.forced ? 1 : Math.ceil(objects.length * 0.6);
   if (labeled < need) return null;
   if (numbered < need) return null;
+  return { amountKey, hasDue };
+}
 
+function listTotalCountLabel(n: number, dueish: boolean): string {
+  if (dueish) return n === 1 ? "1 due" : `${n} due`;
+  return n === 1 ? "1 item" : `${n} items`;
+}
+
+function emptyListTotalSurface(
+  box: BoxNode | undefined,
+  amountKey: string,
+  dueish: boolean,
+): ListTotalSurface {
   const title = box?.name || "";
-  const dueish = /due|bill|invoice|payment/i.test(title);
+  return {
+    kind: "list_total",
+    total: formatMetricNumber(0, { money: true, title, key: amountKey }),
+    countLabel: listTotalCountLabel(0, dueish),
+    rows: [],
+    totalRows: 0,
+  };
+}
+
+/** Immediate upstream row tables used to keep empty filters shaped as list_total. */
+function upstreamListTotalSchema(
+  box: BoxNode,
+  allBoxes: BoxNode[],
+  edges: Edge[],
+  pubs: Publication[],
+  opts: { forced?: boolean } = {},
+): { amountKey: string; hasDue: boolean } | null {
+  const inbound = edges.filter((e) => e.dst_box_id === box.id);
+  for (const edge of inbound) {
+    const src = allBoxes.find((b) => b.id === edge.src_box_id);
+    if (!src) continue;
+    const content = primaryContent(src, pubs);
+    if (!Array.isArray(content) || !content.length) continue;
+    const objects = content.filter(isPlainObject) as Record<string, unknown>[];
+    if (objects.length !== content.length) continue;
+    const schema = listTotalSchema(objects, opts);
+    if (schema) return schema;
+  }
+  return null;
+}
+
+/**
+ * Bills / spend rows with a label + money column → headline total + list.
+ * Column-shaped for any row count (0/1/N). Empty filters borrow upstream schema
+ * so the card stays list_total ($0.00 · 0 items/due) day to day.
+ */
+export function arrayAsListTotal(
+  rows: unknown[],
+  box?: BoxNode,
+  opts: { forced?: boolean } = {},
+  allBoxes: BoxNode[] = [],
+  edges: Edge[] = [],
+  pubs: Publication[] = [],
+): ListTotalSurface | null {
+  const title = box?.name || "";
+  const titleDueish = /due|bill|invoice|payment/i.test(title);
+
+  if (!rows.length) {
+    const upstream =
+      box && (allBoxes.length || edges.length)
+        ? upstreamListTotalSchema(box, allBoxes, edges, pubs, opts)
+        : null;
+    if (upstream) {
+      return emptyListTotalSurface(
+        box,
+        upstream.amountKey,
+        titleDueish || upstream.hasDue,
+      );
+    }
+    if (opts.forced) {
+      return emptyListTotalSurface(box, "amount", titleDueish);
+    }
+    return null;
+  }
+
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+  if (!opts.forced && arrayAsTargetMark(objects, box)) return null;
+
+  const schema = listTotalSchema(objects, opts);
+  if (!schema) return null;
+
+  const dueish = titleDueish || schema.hasDue;
   let sum = 0;
   const listRows = objects.map((r) => {
     const label = pickStringField(r, LABEL_KEYS) || "Item";
@@ -1840,7 +1956,7 @@ export function arrayAsListTotal(
       label,
       amount: formatMetricNumber(value, {
         money: true,
-        key: amountKey || undefined,
+        key: schema.amountKey,
         title,
       }),
       cue: due?.cue,
@@ -1849,18 +1965,14 @@ export function arrayAsListTotal(
   });
 
   const n = listRows.length;
-  const countLabel = dueish
-    ? n === 1
-      ? "1 due"
-      : `${n} due`
-    : n === 1
-      ? "1 item"
-      : `${n} items`;
-
   return {
     kind: "list_total",
-    total: formatMetricNumber(sum, { money: true, title, key: amountKey }),
-    countLabel,
+    total: formatMetricNumber(sum, {
+      money: true,
+      title,
+      key: schema.amountKey,
+    }),
+    countLabel: listTotalCountLabel(n, dueish),
     rows: listRows.slice(0, 5),
     totalRows: n,
   };
@@ -2150,12 +2262,11 @@ export function arrayAsHourStrip(
   const last = unique[unique.length - 1];
   const n = unique.length;
   const windowLabel = first === last ? first : `${first} – ${last}`;
-  const summary = n === 1 ? "1 hr calm" : `${n} hrs calm`;
   return {
     kind: "hour_strip",
     lit: unique,
     windowLabel,
-    summary,
+    summary: hourCountLabel(n, box?.name || ""),
   };
 }
 
@@ -2221,7 +2332,7 @@ function inferArraySurface(
   if (targetMark) return targetMark;
   const series = arrayAsSeries(content);
   if (series) return series;
-  const listTotal = arrayAsListTotal(content, box);
+  const listTotal = arrayAsListTotal(content, box, {}, allBoxes, edges, pubs);
   if (listTotal) return listTotal;
   const metric = asMetricSurface(content, box);
   if (metric) return metric;
@@ -2297,7 +2408,9 @@ export function surfaceFromDisplayMode(
       return null;
     }
     case "list_total":
-      return rows ? arrayAsListTotal(rows, box, { forced: true }) : null;
+      return rows
+        ? arrayAsListTotal(rows, box, { forced: true }, allBoxes, edges, pubs)
+        : arrayAsListTotal([], box, { forced: true }, allBoxes, edges, pubs);
     case "hour_status":
       return rows
         ? arrayAsHourStatus(rows, box, allBoxes, edges, pubs, { forced: true })
