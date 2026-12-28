@@ -72,7 +72,7 @@ export function ProjectSwitcher({
                 setOpen(false);
               }}
             >
-              New river-levels
+              New River levels
             </button>
             <button
               type="button"
