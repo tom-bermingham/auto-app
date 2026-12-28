@@ -4,6 +4,8 @@ import { APP_CATALOG } from "../api/types";
 import {
   exactView,
   formFieldValues,
+  humanizeBoxTitle,
+  humanizeFieldLabel,
   purposeOf,
   publicationLines,
   transformSummary,
@@ -29,10 +31,6 @@ function outputsDisplay(box: BoxNode, pubs: Inspect["publications"]): string {
     );
   }
   return JSON.stringify(raw, null, 2);
-}
-
-function fieldLabel(name: string): string {
-  return name.replace(/_/g, " ");
 }
 
 export function InlineEditor({
@@ -86,6 +84,7 @@ export function InlineEditor({
   const purpose = purposeOf(box.app_id);
   const exact = exactView(box, inspect.publications);
   const summary = transformSummary(box);
+  const displayTitle = humanizeBoxTitle(box.name);
   const isForm = box.app_id === "input_form";
   const fieldDefs = Array.isArray(box.config?.fields)
     ? (box.config.fields as { name?: string; type?: string }[])
@@ -168,14 +167,14 @@ export function InlineEditor({
       className="side-sheet-body"
       onPointerDown={(e) => e.stopPropagation()}
       role="dialog"
-      aria-label={`Edit ${box.name}`}
+      aria-label={`Edit ${displayTitle}`}
     >
       <div className="side-sheet-head">
         <div>
           <span className="side-sheet-kicker">
             <PurposeIcon icon={purpose.icon} size={12} /> {purpose.label}
           </span>
-          <h2>{box.name}</h2>
+          <h2>{displayTitle}</h2>
         </div>
         <button type="button" className="sheet-close" onClick={onClose}>
           Close
@@ -248,7 +247,7 @@ export function InlineEditor({
               const key = def.name || "field";
               return (
                 <label key={key}>
-                  {fieldLabel(key)}
+                  {humanizeFieldLabel(key)}
                   <input
                     type={def.type === "number" ? "number" : "text"}
                     value={fields[key] ?? ""}
@@ -318,7 +317,7 @@ export function InlineEditor({
               className="danger"
               disabled={busy}
               onClick={() => {
-                if (confirm(`Delete “${box.name}”?`)) void onDelete();
+                if (confirm(`Delete “${displayTitle}”?`)) void onDelete();
               }}
             >
               Delete

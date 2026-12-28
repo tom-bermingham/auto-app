@@ -98,22 +98,46 @@ for (const a of assetOk) {
 }
 console.log(`assets OK (${assetOk.length})`);
 
-const hourly = page.locator(".node", { hasText: "hourly_feed" }).first();
+const hourly = page.locator(".node", { hasText: "Hourly feed" }).first();
 await hourly.waitFor({ state: "visible" });
 const hourlyText = await hourly.innerText();
 if (!/°C|Temp|14|15|16|17/i.test(hourlyText)) {
-  console.warn("hourly_feed cue may be compact; checking Exact Data instead");
+  console.warn("Hourly feed cue may be compact; checking Exact Data instead");
 }
 if (!(await hourly.locator(".node-run").count())) {
-  throw new Error("hourly_feed missing direct Run");
+  throw new Error("Hourly feed missing direct Run");
 }
 if (!(await hourly.locator(".node-spark, .node-series, .node-table, .reading-value").count())) {
   // series may be present via SVG
   const hasSpark = await hourly.locator("svg.node-spark").count();
   if (!hasSpark && !/°C|km\/h|rows/i.test(hourlyText)) {
-    throw new Error(`hourly_feed missing series visual:\n${hourlyText}`);
+    throw new Error(`Hourly feed missing series visual:\n${hourlyText}`);
   }
 }
+
+// Surface must not leak snake_case box ids or hyphenated seed slugs as UI copy.
+const coastUi = await page.locator(".studio").innerText();
+for (const leak of [
+  "hourly_feed",
+  "comfort_windows",
+  "forecast_brief",
+  "thresholds",
+  "Seeded coast-weather",
+  "coast-weather",
+]) {
+  if (coastUi.includes(leak)) {
+    throw new Error(`UI still shows raw identifier “${leak}”:\n${coastUi.slice(0, 800)}`);
+  }
+}
+if (!/Hourly feed|Comfort windows|Forecast brief|Thresholds/i.test(coastUi)) {
+  throw new Error(`expected humanized Coast titles:\n${coastUi.slice(0, 800)}`);
+}
+
+await page.screenshot({
+  path: `${OUT}/studio-m3-humanized.png`,
+  type: "png",
+});
+console.log("shot studio-m3-humanized.png");
 
 await page.screenshot({
   path: `${OUT}/studio-m3-coast-weather.png`,
@@ -122,7 +146,7 @@ await page.screenshot({
 console.log("shot studio-m3-coast-weather.png");
 
 // Exact Data on thresholds / forecast
-const thresholds = page.locator(".node", { hasText: "thresholds" }).first();
+const thresholds = page.locator(".node", { hasText: "Thresholds" }).first();
 await thresholds.locator(".node-data").click();
 await page.waitForSelector(".exact-overlay", { timeout: 5000 });
 await page.waitForTimeout(250);
@@ -197,11 +221,11 @@ const pulsePill = await page.locator(".project-switch > button").innerText();
 if (!/Portfolio/i.test(pulsePill)) {
   throw new Error(`expected Portfolio Pulse, got ${pulsePill}`);
 }
-const holdings = page.locator(".node", { hasText: "holdings" }).first();
+const holdings = page.locator(".node", { hasText: "Holdings" }).first();
 await holdings.waitFor({ state: "visible" });
 const holdingsText = await holdings.innerText();
 if (!/USD|EUR|Cash|Reserve/i.test(holdingsText)) {
-  throw new Error(`holdings missing table rows:\n${holdingsText}`);
+  throw new Error(`Holdings missing table rows:\n${holdingsText}`);
 }
 
 await page.screenshot({
@@ -211,11 +235,11 @@ await page.screenshot({
 console.log("shot studio-m3-portfolio-pulse.png");
 
 // Run live_quotes / fetch_data
-const quotes = page.locator(".node", { hasText: "live_quotes" }).first();
+const quotes = page.locator(".node", { hasText: "Live quotes" }).first();
 if (await quotes.count()) {
   await quotes.locator(".node-run").click();
   await page.waitForTimeout(1500);
-  console.log("ran live_quotes");
+  console.log("ran Live quotes");
 }
 
 // Culture radar
@@ -229,14 +253,14 @@ const radarPill = await page.locator(".project-switch > button").innerText();
 if (!/Culture|Reading/i.test(radarPill)) {
   throw new Error(`expected Culture Radar, got ${radarPill}`);
 }
-const hn = page.locator(".node", { hasText: "hn_feed" }).first();
+const hn = page.locator(".node", { hasText: "HN feed" }).first();
 await hn.waitFor({ state: "visible" });
 const hnText = await hn.innerText();
 if (!/SQLite|fog|reading|JSON|pts|Show HN/i.test(hnText)) {
-  throw new Error(`hn_feed missing headlines:\n${hnText}`);
+  throw new Error(`HN feed missing headlines:\n${hnText}`);
 }
 
-const folio = page.locator(".node", { hasText: "editorial_folio" }).first();
+const folio = page.locator(".node", { hasText: "Editorial folio" }).first();
 if (await folio.count()) {
   const folioText = await folio.innerText();
   if (/^\s*\{/.test(folioText) || /\\n/.test(folioText)) {

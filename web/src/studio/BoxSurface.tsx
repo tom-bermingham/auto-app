@@ -1,4 +1,4 @@
-import type { BoxSurface as Surface } from "./display";
+import { humanizeFieldLabel, type BoxSurface as Surface } from "./display";
 
 /** Build a calm hairline SVG sparkline from numeric points. */
 function Sparkline({ points }: { points: number[] }) {
@@ -59,7 +59,7 @@ export function BoxSurfaceView({ surface }: { surface: Surface }) {
       <div className="node-form-preview">
         {surface.fields.map((f) => (
           <div key={f.name} className="form-preview-row">
-            <span className="form-preview-name">{f.name.replace(/_/g, " ")}</span>
+            <span className="form-preview-name">{humanizeFieldLabel(f.name)}</span>
             <span className="form-preview-value reading-value">{f.value}</span>
           </div>
         ))}
