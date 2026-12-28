@@ -1043,3 +1043,179 @@ test "milestone5 input_form empty run preserves values and data_table uses rows"
         assert asset_result.run.value.len() == 1
     }
 }
+
+/// Assert a JSON error body matches the unified `{ code, message, box, field }` schema shape.
+priv fn assert_unified_error(body: str, code: str) {
+    assert body.contains("\"code\":\"${code}\"")
+    assert body.contains("\"message\":")
+    assert body.contains("\"box\":")
+    assert body.contains("\"field\":")
+    assert !body.contains("\"box_id\"")
+}
+
+test "milestone5 qa unknown example leaves zero ghost projects" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([21u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let before = server.get("/api/v2/projects")
+        assert before.status == 200
+        let before_list = std.json.decode<Vec<auto.model.ProjectSummary>>(std.text.from_utf8(before.body) ?? "")?
+        let before_n = before_list.len()
+
+        let ghost = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            name: "Should Not Exist",
+            example: "not-a-real-example",
+        })
+        assert ghost.status == 404
+        let ghost_body = std.text.from_utf8(ghost.body) ?? ""
+        assert_unified_error(ghost_body, "unknown_example")
+        assert ghost_body.contains("\"field\":\"example\"")
+        assert !ghost_body.contains("expected JSON body")
+
+        let after = server.get("/api/v2/projects")
+        assert after.status == 200
+        let after_list = std.json.decode<Vec<auto.model.ProjectSummary>>(std.text.from_utf8(after.body) ?? "")?
+        assert after_list.len() == before_n
+    }
+}
+
+test "milestone5 qa unified error shape and missing field vs invalid json" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([22u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            name: "QA Errors",
+            example: "",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+
+        let schema = server.get("/api/v2/schema")
+        assert schema.status == 200
+        let schema_body = std.text.from_utf8(schema.body) ?? ""
+        assert schema_body.contains("\"error_shape\"")
+        assert schema_body.contains("\"code\"")
+        assert schema_body.contains("\"message\"")
+        assert schema_body.contains("\"box\"")
+        assert schema_body.contains("\"field\"")
+        assert !schema_body.contains("box_id optional")
+
+        let a = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"Source\",\"app_id\":\"input_form\",\"config\":{}}")?,
+        )
+        assert a.status == 201
+        let box_a = std.json.decode<auto.model.BoxNode>(std.text.from_utf8(a.body) ?? "")?
+        let b = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"Sink\",\"app_id\":\"transform_data\",\"config\":{\"expression\":\".\"}}")?,
+        )
+        assert b.status == 201
+        let box_b = std.json.decode<auto.model.BoxNode>(std.text.from_utf8(b.body) ?? "")?
+
+        // Box route errors use the unified shape (message + box + field; no box_id).
+        let bad_app = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"X\",\"app_id\":\"nope\",\"config\":{}}")?,
+        )
+        assert bad_app.status == 400
+        let bad_app_body = std.text.from_utf8(bad_app.body) ?? ""
+        assert_unified_error(bad_app_body, "unknown_app_id")
+        assert bad_app_body.contains("\"field\":\"app_id\"")
+        assert bad_app_body.contains("\"message\":")
+
+        let missing_box = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"missing\",\"dst_box_id\":\"${box_b.id}\",\"alias\":\"in\"}")?,
+        )
+        assert missing_box.status == 404
+        let missing_box_body = std.text.from_utf8(missing_box.body) ?? ""
+        assert_unified_error(missing_box_body, "box_not_found")
+        assert missing_box_body.contains("\"field\":\"from_box_id\"")
+
+        // Omitted alias defaults from source box name.
+        let edge_default = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"${box_a.id}\",\"dst_box_id\":\"${box_b.id}\"}")?,
+        )
+        assert edge_default.status == 201
+        let edge = std.json.decode<auto.model.Edge>(std.text.from_utf8(edge_default.body) ?? "")?
+        assert edge.alias == box_a.name
+        assert edge.alias == "Source"
+
+        // Missing source/target ids → missing_field (never invalid_json).
+        let no_src = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"dst_box_id\":\"${box_b.id}\"}")?,
+        )
+        assert no_src.status == 400
+        let no_src_body = std.text.from_utf8(no_src.body) ?? ""
+        assert_unified_error(no_src_body, "missing_field")
+        assert no_src_body.contains("\"field\":\"source_id\"")
+        assert !no_src_body.contains("expected JSON body")
+        assert !no_src_body.contains("invalid_json")
+
+        let no_dst = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"${box_a.id}\"}")?,
+        )
+        assert no_dst.status == 400
+        let no_dst_body = std.text.from_utf8(no_dst.body) ?? ""
+        assert_unified_error(no_dst_body, "missing_field")
+        assert no_dst_body.contains("\"field\":\"target_id\"")
+        assert !no_dst_body.contains("expected JSON body")
+
+        // Truly malformed JSON still reports invalid_json.
+        let junk = server.call(http.TestReq.post("/api/v2/projects/${project.id}/edges").body_json("{"))
+        assert junk.status == 400
+        let junk_body = std.text.from_utf8(junk.body) ?? ""
+        assert_unified_error(junk_body, "invalid_json")
+        assert junk_body.contains("expected JSON body")
+
+        // PUT /spec missing box id → missing_field with boxes[i].id (never invalid_json).
+        let miss_id = server.call(http.TestReq.put("/api/v2/projects/${project.id}/spec").body_json(
+            "{\"version\":1,\"name\":\"Bad\",\"boxes\":[{\"app_id\":\"input_form\",\"title\":\"A\",\"config\":{}}],\"edges\":[]}",
+        ))
+        assert miss_id.status == 400
+        let miss_id_body = std.text.from_utf8(miss_id.body) ?? ""
+        assert_unified_error(miss_id_body, "missing_field")
+        assert miss_id_body.contains("\"field\":\"boxes[0].id\"")
+        assert !miss_id_body.contains("expected JSON body")
+        assert !miss_id_body.contains("invalid_json")
+        assert !miss_id_body.contains("\"box_id\"")
+
+        let miss_app = server.call(http.TestReq.put("/api/v2/projects/${project.id}/spec").body_json(
+            "{\"version\":1,\"name\":\"Bad\",\"boxes\":[{\"id\":\"a\",\"title\":\"A\",\"config\":{}}],\"edges\":[]}",
+        ))
+        assert miss_app.status == 400
+        let miss_app_body = std.text.from_utf8(miss_app.body) ?? ""
+        assert_unified_error(miss_app_body, "missing_field")
+        assert miss_app_body.contains("\"field\":\"boxes[0].app_id\"")
+        assert !miss_app_body.contains("expected JSON body")
+
+        // Other /spec validation still uses invalid_spec with nested `box` (not box_id).
+        let bad_spec = server.call(http.TestReq.put("/api/v2/projects/${project.id}/spec").body_json(
+            "{\"version\":1,\"name\":\"Broken\",\"boxes\":[{\"id\":\"a\",\"app_id\":\"nope\",\"title\":\"A\",\"config\":{}}],\"edges\":[]}",
+        ))
+        assert bad_spec.status == 400
+        let bad_spec_body = std.text.from_utf8(bad_spec.body) ?? ""
+        assert bad_spec_body.contains("invalid_spec")
+        assert bad_spec_body.contains("unknown_app_id")
+        assert bad_spec_body.contains("\"box\"")
+        assert !bad_spec_body.contains("\"box_id\"")
+    }
+}

@@ -50,6 +50,11 @@ pub fn example_display_name(example: str) -> Option<str> {
     }
 }
 
+/// True for blank (`""`) or any known seed example id. Unknown ids must not create project rows.
+pub fn is_known_example(example: str) -> bool {
+    example.is_empty() || example_display_name(example).is_some()
+}
+
 /// Catalog for `GET /api/v2/examples` (coast-weather and portfolio-pulse first).
 pub fn list_examples() -> auto.model.ExamplesResponse {
     auto.model.ExamplesResponse {
@@ -102,7 +107,7 @@ pub fn seed_example(move project: auto.model.Project, example: str) -> auto.mode
     if example == "northeast" {
         return seed_northeast(project)?
     }
-    fail auto.model.err("not_found", "unknown example '$example'")
+    fail auto.model.err("unknown_example", "unknown example '$example'")
 }
 
 pub fn seed_example_quiet(move project: auto.model.Project, example: str) -> auto.model.Project
@@ -128,7 +133,7 @@ pub fn seed_example_quiet(move project: auto.model.Project, example: str) -> aut
     if example == "northeast" {
         return seed_northeast_quiet(project)?
     }
-    fail auto.model.err("not_found", "unknown example '$example'")
+    fail auto.model.err("unknown_example", "unknown example '$example'")
 }
 
 priv fn stations_config() -> std.json.Value {

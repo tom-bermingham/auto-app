@@ -23,13 +23,21 @@ pub fn config_is_object(config: std.json.Value) -> bool {
     config.is_object() || config.is_null()
 }
 
-pub fn issue(code: str, message: str, box_id: str, field: str) -> auto.model.SpecIssue {
+pub fn issue(code: str, message: str, box_ref: Option<str>, field: Option<str>) -> auto.model.SpecIssue {
     auto.model.SpecIssue {
         code: code.clone(),
         message: message.clone(),
-        box_id: box_id.clone(),
+        box: box_ref.clone(),
         field: field.clone(),
     }
+}
+
+priv fn box_some(id: str) -> Option<str> {
+    if id.is_empty() { .None } else { .Some(id.clone()) }
+}
+
+priv fn field_some(name: str) -> Option<str> {
+    if name.is_empty() { .None } else { .Some(name.clone()) }
 }
 
 /// Validate a declarative project spec in memory (no SQLite writes).
@@ -37,21 +45,36 @@ pub fn validate_spec(spec: auto.model.ProjectSpec) -> Vec<auto.model.SpecIssue> 
     let errors: Vec<auto.model.SpecIssue> = []
     let seen: Set<str> = Set.new()
     let titles: Map<str, str> = Map.new()
-    for b in spec.boxes {
+    for i in 0..spec.boxes.len() {
+        let .Some(b) = spec.boxes.get_cloned(i) else { continue }
+        let path_id = "boxes[${i}].id"
+        let path_app = "boxes[${i}].app_id"
         if b.id.is_empty() {
-            errors.push(issue("missing_box_id", "box id is required", "", "id"))
+            errors.push(issue(
+                "missing_field",
+                "${path_id} is required",
+                .None,
+                .Some(path_id.clone()),
+            ))
             continue
         }
         if seen.contains(b.id) {
-            errors.push(issue("duplicate_box_id", "duplicate box id '${b.id}'", b.id, "id"))
+            errors.push(issue("duplicate_box_id", "duplicate box id '${b.id}'", box_some(b.id), field_some("id")))
         } else {
             seen.insert(b.id.clone())
         }
-        if !is_known_app_id(b.app_id) {
-            errors.push(issue("unknown_app_id", "unknown app_id '${b.app_id}'", b.id, "app_id"))
+        if b.app_id.is_empty() {
+            errors.push(issue(
+                "missing_field",
+                "${path_app} is required",
+                box_some(b.id),
+                .Some(path_app.clone()),
+            ))
+        } else if !is_known_app_id(b.app_id) {
+            errors.push(issue("unknown_app_id", "unknown app_id '${b.app_id}'", box_some(b.id), field_some("app_id")))
         }
         if !config_is_object(b.config) {
-            errors.push(issue("invalid_config", "config must be a JSON object", b.id, "config"))
+            errors.push(issue("invalid_config", "config must be a JSON object", box_some(b.id), field_some("config")))
         }
         let title = if b.title.is_empty() { b.id.clone() } else { b.title.clone() }
         titles.insert(title.clone(), b.id.clone())
@@ -62,27 +85,27 @@ pub fn validate_spec(spec: auto.model.ProjectSpec) -> Vec<auto.model.SpecIssue> 
         let from_id = resolve_box_ref(e.from, titles)
         let to_id = resolve_box_ref(e.to, titles)
         if from_id.is_none() {
-            errors.push(issue("box_not_found", "edge from '${e.from}' not found", "", "from"))
+            errors.push(issue("box_not_found", "edge from '${e.from}' not found", .None, field_some("from")))
         }
         if to_id.is_none() {
-            errors.push(issue("box_not_found", "edge to '${e.to}' not found", "", "to"))
+            errors.push(issue("box_not_found", "edge to '${e.to}' not found", .None, field_some("to")))
         }
         let .Some(src) = from_id else { continue }
         let .Some(dst) = to_id else { continue }
         if src == dst {
-            errors.push(issue("self_loop", "edge cannot connect a box to itself", src, ""))
+            errors.push(issue("self_loop", "edge cannot connect a box to itself", box_some(src), .None))
             continue
         }
         let key = "$src->$dst"
         if edge_seen.contains(key) {
-            errors.push(issue("duplicate_edge", "duplicate edge $key", "", ""))
+            errors.push(issue("duplicate_edge", "duplicate edge $key", .None, .None))
         } else {
             edge_seen.insert(key)
         }
     }
     if errors.is_empty() {
         if would_cycle(spec, titles) {
-            errors.push(issue("cycle_detected", "edges form a cycle", "", ""))
+            errors.push(issue("cycle_detected", "edges form a cycle", .None, .None))
         }
     }
     errors
@@ -475,7 +498,7 @@ pub fn schema_catalog() -> std.json.Value {
     root.push("version", std.json.Value.from_i64(1))
     root.push("allowed_app_ids", .List { items: allowed })
     root.push("apps", apps.finish())
-    root.push("error_shape", std.json.Value.parse("{\"code\":\"string\",\"message\":\"string\",\"box\":\"box_id optional\",\"field\":\"field optional\"}") ?? .Null)
+    root.push("error_shape", std.json.Value.parse("{\"code\":\"string\",\"message\":\"string\",\"box\":null,\"field\":null}") ?? .Null)
     root.push("spec", std.json.Value.parse("{\"version\":1,\"name\":\"string\",\"boxes\":[{\"id\":\"string\",\"app_id\":\"string\",\"title\":\"string\",\"config\":{},\"x\":0,\"y\":0,\"fixture\":null}],\"edges\":[{\"from\":\"id_or_title\",\"to\":\"id_or_title\"}]}") ?? .Null)
     root.finish()
 }

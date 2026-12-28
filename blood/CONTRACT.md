@@ -73,6 +73,8 @@ Living examples (`coast-weather`, `portfolio-pulse`, `culture-radar`) seed an **
 
 Response `201`: project object `{ id, name, slug, brief, created_at_ms }`.
 
+Unknown `example` is rejected **before** any SQLite insert: `404` `{ "code": "unknown_example", "message": "...", "box": null, "field": "example", "error": "..." }` and `GET /api/v2/projects` count is unchanged (no ghost rows).
+
 ## Inspect
 
 ### `GET /api/v2/projects/{id}/inspect`
@@ -124,7 +126,15 @@ Inspect (and run results that embed inspect) also include additive summaries:
 
 ### `GET /api/v2/schema`
 
-Self-describing catalog for agents: `allowed_app_ids`, per-app `config_fields` / kind, error shape `{ code, message, box, field }`, and the `/spec` JSON format.
+Self-describing catalog for agents: `allowed_app_ids`, per-app `config_fields` / kind, unified error shape, and the `/spec` JSON format.
+
+Every `400` / `404` / `409` JSON error from `/api/v2/*` uses:
+
+```json
+{ "code": "...", "message": "...", "box": null, "field": null, "error": "..." }
+```
+
+`box` and `field` are strings when applicable, otherwise `null`. `error` mirrors `message` for older clients. Nested `/spec` validation issues use the same `{ code, message, box, field }` fields (no `box_id`).
 
 ## Project spec (one file)
 
@@ -147,15 +157,16 @@ Returns the clean declarative project spec:
 
 ### `PUT /api/v2/projects/{id}/spec`
 
-Validates the **entire** spec in memory **before** writing anything to SQLite. On any error: `400` with
+Validates the **entire** spec in memory **before** writing anything to SQLite. On any error the existing project is left untouched.
+
+- Missing `boxes[i].id` / `boxes[i].app_id` → `400` unified `{ "code": "missing_field", "field": "boxes[i].id"|"boxes[i].app_id", "message": "...", "box": null, "error": "..." }` (never `invalid_json` / `"expected JSON body"`).
+- Other validation failures → `400` with
 
 ```json
-{ "code": "invalid_spec", "errors": [{ "code": "unknown_app_id", "box_id": "...", "field": "app_id", "message": "..." }] }
+{ "code": "invalid_spec", "errors": [{ "code": "unknown_app_id", "box": "...", "field": "app_id", "message": "..." }] }
 ```
 
-and the existing project is left untouched.
-
-Validation covers: duplicate box IDs, unknown `app_id`, non-object `config`, edges referencing missing box id/title/name, self-loops, duplicate edges, and DAG cycles. Edges may use box `id` **or** `title`/`name` in `from` / `to`.
+Validation covers: missing box `id`/`app_id`, duplicate box IDs, unknown `app_id`, non-object `config`, edges referencing missing box id/title/name, self-loops, duplicate edges, and DAG cycles. Edges may use box `id` **or** `title`/`name` in `from` / `to`.
 
 When valid: boxes omitting `x` or `y` get topological DAG column coordinates automatically (`x = 80 + column * 320`, `y = 120 + row_in_col * 220`). The server replaces boxes & edges, seeds any supplied `fixture` as `value`/`last_good_value`, runs local boxes (`input_form`, `data_table`, `asset_table`, `transform_data`, `publish_files`) in topological order, persists history, and returns `200`:
 
@@ -175,8 +186,9 @@ Strict validation:
 
 | Condition | Status | Body |
 |---|---|---|
-| Unknown `app_id` | `400` | `{ "error", "code": "unknown_app_id", "field": "app_id", "allowed": […​] }` |
-| Non-object `config` (string/array/number/bool) | `400` | `{ "error", "code": "invalid_config", "field": "config" }` |
+| Missing `name` / `app_id` | `400` | `{ "code": "missing_field", "message", "box": null, "field": "name"|"app_id", "error" }` |
+| Unknown `app_id` | `400` | `{ "code": "unknown_app_id", "message", "box": null, "field": "app_id", "error", "allowed": […​] }` |
+| Non-object `config` (string/array/number/bool) | `400` | `{ "code": "invalid_config", "message", "box": null, "field": "config", "error" }` |
 
 ### `PATCH /api/v2/projects/{id}/boxes/{box_id}`
 
@@ -291,15 +303,19 @@ Optional `?limit=25` (default 25). Newest-first snapshots of what that individua
 { "src_box_id": "...", "dst_box_id": "...", "alias": "levels", "filename": "readings.json" }
 ```
 
-Strict validation (never misleading `"expected JSON body"` for missing boxes):
+`alias` may be omitted or empty: it defaults from the source box's name (else id), matching `/spec` ergonomics.
+
+Strict validation (never misleading `"expected JSON body"` for missing fields or boxes):
 
 | Condition | Status | Body |
 |---|---|---|
-| Missing source box | `404` | `{ "error", "code": "box_not_found", "field": "from_box_id" }` |
-| Missing target box | `404` | `{ "error", "code": "box_not_found", "field": "to_box_id" }` |
-| Self-loop (`src == dst`) | `400` | `{ "error", "code": "self_loop" }` |
-| Duplicate edge | `409` | `{ "error", "code": "duplicate_edge" }` |
-| Would create a DAG cycle | `400` | `{ "error", "code": "cycle_detected" }` |
+| Missing `src_box_id` | `400` | `{ "code": "missing_field", "field": "source_id", … }` |
+| Missing `dst_box_id` | `400` | `{ "code": "missing_field", "field": "target_id", … }` |
+| Missing source box | `404` | `{ "code": "box_not_found", "field": "from_box_id", … }` |
+| Missing target box | `404` | `{ "code": "box_not_found", "field": "to_box_id", … }` |
+| Self-loop (`src == dst`) | `400` | `{ "code": "self_loop", … }` |
+| Duplicate edge | `409` | `{ "code": "duplicate_edge", … }` |
+| Would create a DAG cycle | `400` | `{ "code": "cycle_detected", … }` |
 
 ### `DELETE /api/v2/projects/{id}/edges/{edge_id}`
 
