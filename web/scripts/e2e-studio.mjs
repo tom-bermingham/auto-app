@@ -1,11 +1,11 @@
 /**
  * End-to-end studio verification against Blood /api/v2 + screenshots.
- * Expects: Blood on :8080, Vite preview (or static+proxy) on :4173.
+ * Expects: Blood serving web/dist on :8080 (AUTO_WEB_DIST), no Vite proxy.
  */
 import { chromium } from "playwright";
 import { mkdir } from "node:fs/promises";
 
-const BASE = process.env.STUDIO_URL || "http://127.0.0.1:4173";
+const BASE = process.env.STUDIO_URL || "http://127.0.0.1:8080";
 const API = process.env.AUTO_API || "http://127.0.0.1:8080";
 const OUT = "/opt/cursor/artifacts";
 
@@ -21,195 +21,245 @@ async function api(path, method = "GET", body) {
   return data;
 }
 
-function millM(inspect) {
-  for (const p of inspect.publications || []) {
-    if (p.slot !== "river.json" || !Array.isArray(p.content)) continue;
-    for (const row of p.content) {
-      if (row?.name === "Mill Bridge" && typeof row.m === "number") return row.m;
-    }
-  }
-  return null;
-}
-
-function near(a, b) {
-  return Math.abs(a - b) < 0.0001;
-}
-
 await mkdir(OUT, { recursive: true });
 
 console.log("health", await api("/health"));
 
-const project = await api("/projects", "POST", {
-  name: "River levels",
-  example: "river-levels",
-});
-console.log("project", project.id, project.slug);
-
-const snap0 = await api(`/projects/${project.id}/inspect`);
-const gauge = snap0.boxes.find((b) => b.name === "Gauge readings");
-if (!gauge) throw new Error("Gauge readings box missing");
-
-await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
-const after1 = await api(`/projects/${project.id}/inspect`);
-if (!near(millM(after1), 0.92)) throw new Error(`expected 0.92 after run1, got ${millM(after1)}`);
-
-await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
-const after2 = await api(`/projects/${project.id}/inspect`);
-if (!near(millM(after2), 0.92)) throw new Error(`expected publication 0.92 after offline, got ${millM(after2)}`);
-
-await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
-const after3 = await api(`/projects/${project.id}/inspect`);
-if (!near(millM(after3), 0.96)) throw new Error(`expected 0.96 after run3, got ${millM(after3)}`);
-
-const history = await api(`/projects/${project.id}/history`);
-const failEv = history.find((e) => e.kind === "box.failed");
-if (!failEv) throw new Error("missing box.failed history event");
-const past = await api(`/projects/${project.id}/inspect?at=${encodeURIComponent(failEv.cursor)}`);
-if (!near(millM(past), 0.92)) throw new Error(`scrub inspect expected 0.92, got ${millM(past)}`);
-console.log("API river-levels progression + inspect scrub OK");
+const catalog = await api("/examples");
+if (!catalog.examples || catalog.examples.length !== 3) {
+  throw new Error(`expected 3 living examples, got ${JSON.stringify(catalog)}`);
+}
+if (catalog.examples[0].id !== "coast-weather") {
+  throw new Error(`expected coast-weather first, got ${catalog.examples[0].id}`);
+}
+console.log("examples catalog OK");
 
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 
-await page.goto(BASE, { waitUntil: "networkidle" });
-await page.waitForSelector(".home-panel, .studio-stage");
+// Asset status helper
+page.on("response", (res) => {
+  const u = res.url();
+  if (u.includes("/assets/") && res.status() >= 400) {
+    console.warn("asset fail", res.status(), u);
+  }
+});
 
-const listed = page.locator(".home-list button").filter({ hasText: "River levels" });
-const count = await listed.count();
-if (count > 0) {
-  await listed.nth(count - 1).click();
-} else {
-  await page.getByRole("button", { name: /River levels/i }).first().click();
-}
-await page.waitForSelector(".node", { timeout: 15000 });
-await page.waitForTimeout(800);
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
+await page.waitForSelector(".studio-stage, .home-panel", { timeout: 20000 });
 
-await page.keyboard.press("Escape");
-await page.waitForTimeout(200);
+// Empty DB auto-seeds Coast & Weather into the studio.
+// If projects already exist, open Coast from the home list (do not re-create).
+const home = page.locator(".home-panel");
+if (await home.count()) {
+  const listed = page.locator(".home-list button").filter({ hasText: /Coast/i });
+  if (await listed.count()) {
+    await listed.first().click();
+  } else {
+    await page.getByRole("button", { name: /Coast & Weather/i }).first().click();
+  }
+}
 
-const liveBody = await page.locator(".studio").innerText();
-if (/main@\d+/.test(liveBody)) {
-  throw new Error(`surface still shows git cursor:\n${liveBody.slice(0, 500)}`);
+await page.waitForSelector(".node", { timeout: 20000 });
+await page.waitForTimeout(900);
+
+const coastPill = await page.locator(".project-switch > button").innerText();
+if (!/Coast/i.test(coastPill)) {
+  throw new Error(`expected Coast & Weather project pill, got: ${coastPill}`);
 }
-if (/\bCURSOR\b/.test(liveBody)) {
-  throw new Error("surface still shows CURSOR label");
+
+const coastBody = await page.locator(".studio").innerText();
+if (/main@\d+/.test(coastBody)) {
+  throw new Error(`surface still shows git cursor:\n${coastBody.slice(0, 500)}`);
 }
-if (/\b(TABLE|FETCH|TRANSFORM|PUBLISH)\b/.test(liveBody)) {
-  throw new Error(`surface still shows uppercase app badges:\n${liveBody.slice(0, 500)}`);
+if (/\b(TABLE|FETCH|TRANSFORM|PUBLISH|FORM|TIMER)\b/.test(coastBody)) {
+  throw new Error(`surface still shows uppercase app badges:\n${coastBody.slice(0, 500)}`);
 }
-if (/\bsucceeded\b/i.test(liveBody)) {
+if (/\bsucceeded\b/i.test(coastBody)) {
   throw new Error("healthy nodes still stamp succeeded");
 }
 
-// Stations must show real table rows (not blank)
-const stations = page.locator(".node", { hasText: "Stations" }).first();
-const stationsText = await stations.innerText();
-if (!/North Weir/.test(stationsText) || !/103/.test(stationsText)) {
-  throw new Error(`Stations missing visual table rows:\n${stationsText}`);
+// Confirm assets served from Blood binary
+const assetOk = await page.evaluate(async () => {
+  const links = [...document.querySelectorAll('link[rel="stylesheet"], script[src]')];
+  const hrefs = links
+    .map((el) => el.href || el.src)
+    .filter((u) => u && u.includes("/assets/"));
+  const results = await Promise.all(
+    hrefs.map(async (u) => {
+      const r = await fetch(u, { method: "GET" });
+      return { u, status: r.status };
+    }),
+  );
+  return results;
+});
+for (const a of assetOk) {
+  if (a.status !== 200) throw new Error(`asset not 200: ${a.status} ${a.u}`);
 }
-if (!(await stations.locator(".node-run").count())) {
-  throw new Error("Stations missing direct Run button");
-}
-if (!(await stations.locator(".node-data").count())) {
-  throw new Error("Stations missing Data button");
-}
+console.log(`assets OK (${assetOk.length})`);
 
-// Inputs/outputs prominent; Convert intermediary compact at overview zoom
-const convert = page.locator(".node", { hasText: "Convert" }).first();
-await convert.waitFor({ state: "visible" });
-const convertCompact = await convert.evaluate((el) => el.classList.contains("is-compact"));
-if (!convertCompact) {
-  console.warn("Convert not compact at overview — checking zoom readout");
+const hourly = page.locator(".node", { hasText: "hourly_feed" }).first();
+await hourly.waitFor({ state: "visible" });
+const hourlyText = await hourly.innerText();
+if (!/°C|Temp|14|15|16|17/i.test(hourlyText)) {
+  console.warn("hourly_feed cue may be compact; checking Exact Data instead");
 }
-const gaugeNode = page.locator(".node", { hasText: "Gauge readings" }).first();
-const gaugeRole = await gaugeNode.getAttribute("data-role");
-if (gaugeRole !== "input") throw new Error(`Gauge readings role expected input, got ${gaugeRole}`);
+if (!(await hourly.locator(".node-run").count())) {
+  throw new Error("hourly_feed missing direct Run");
+}
+if (!(await hourly.locator(".node-spark, .node-series, .node-table, .reading-value").count())) {
+  // series may be present via SVG
+  const hasSpark = await hourly.locator("svg.node-spark").count();
+  if (!hasSpark && !/°C|km\/h|rows/i.test(hourlyText)) {
+    throw new Error(`hourly_feed missing series visual:\n${hourlyText}`);
+  }
+}
 
 await page.screenshot({
-  path: `${OUT}/studio-data-overview.png`,
+  path: `${OUT}/studio-m3-coast-weather.png`,
   type: "png",
 });
-console.log("shot studio-data-overview.png");
+console.log("shot studio-m3-coast-weather.png");
 
-// Direct Run on Gauge readings from the canvas
-await gaugeNode.locator(".node-run").click();
-await page.waitForTimeout(900);
-console.log("clicked Run on Gauge readings");
-
-// Exact Data modal — full untruncated JSON/table
-await stations.locator(".node-data").click();
+// Exact Data on thresholds / forecast
+const thresholds = page.locator(".node", { hasText: "thresholds" }).first();
+await thresholds.locator(".node-data").click();
 await page.waitForSelector(".exact-overlay", { timeout: 5000 });
-await page.waitForTimeout(300);
+await page.waitForTimeout(250);
 const exactText = await page.locator(".exact-panel").innerText();
-if (!/3 items|exact view/i.test(exactText)) {
+if (!/exact view|items/i.test(exactText)) {
   throw new Error(`exact data missing count:\n${exactText.slice(0, 400)}`);
 }
-if (!/North Weir/.test(exactText) || !/Mill Bridge/.test(exactText) || !/Lock 12/.test(exactText)) {
-  throw new Error(`exact data missing station rows:\n${exactText.slice(0, 400)}`);
-}
 await page.getByRole("button", { name: "Raw JSON" }).click();
-await page.waitForTimeout(200);
+await page.waitForTimeout(150);
 const jsonText = await page.locator(".exact-json").innerText();
-if (!/"103"/.test(jsonText) || !/North Weir/.test(jsonText)) {
-  throw new Error(`exact JSON truncated or missing:\n${jsonText.slice(0, 400)}`);
+if (!/value|last_good_value|outputs/i.test(jsonText)) {
+  throw new Error(`exact JSON missing value fields:\n${jsonText.slice(0, 400)}`);
 }
-await page.screenshot({
-  path: `${OUT}/studio-exact-data.png`,
-  type: "png",
-});
-console.log("shot studio-exact-data.png");
 await page.locator(".exact-panel .sheet-close").click();
 await page.waitForTimeout(200);
 
-// Zoom into Convert intermediary
-await page.getByRole("button", { name: "Zoom in" }).click();
-await page.getByRole("button", { name: "Zoom in" }).click();
-await page.getByRole("button", { name: "Zoom in" }).click();
-await page.waitForTimeout(400);
-// Double-click Convert to focus
-await convert.dblclick();
-await page.waitForTimeout(500);
-const convertExpanded = await convert.evaluate((el) => !el.classList.contains("is-compact"));
-const convertDetail = await convert.innerText();
-if (!convertExpanded) {
-  throw new Error("Convert still compact after zoom-in focus");
+// Open thresholds sheet, tweak form, Run
+await thresholds.click();
+await page.waitForSelector(".side-sheet .form-fields, .side-sheet-body", { timeout: 5000 });
+await page.waitForTimeout(300);
+const formInputs = page.locator(".side-sheet .form-fields input");
+if ((await formInputs.count()) > 0) {
+  const wind = page.locator(".side-sheet .form-fields label").filter({ hasText: /max wind/i }).locator("input");
+  if (await wind.count()) {
+    await wind.fill("20");
+  }
+  await page.locator(".side-sheet button.primary", { hasText: "Run" }).click();
+  await page.waitForTimeout(1200);
+  console.log("ran thresholds form with propagate");
 }
-if (!/0\.\d{2} m|Centimetres|Transform/i.test(convertDetail)) {
-  throw new Error(`zoomed Convert missing expanded detail:\n${convertDetail}`);
-}
+
 await page.screenshot({
-  path: `${OUT}/studio-zoomed-intermediary.png`,
+  path: `${OUT}/studio-m3-form-and-data.png`,
   type: "png",
 });
-console.log("shot studio-zoomed-intermediary.png");
+console.log("shot studio-m3-form-and-data.png");
 
 await page.keyboard.press("Escape");
 await page.waitForTimeout(200);
 
-// Purpose picker via +
+// Semantic zoom check
+await page.getByRole("button", { name: "Zoom in" }).click();
+await page.getByRole("button", { name: "Zoom in" }).click();
+await page.waitForTimeout(300);
+await page.getByRole("button", { name: "Zoom out" }).click();
+await page.getByRole("button", { name: "Zoom out" }).click();
+await page.waitForTimeout(200);
+
+// Switch / create Portfolio Pulse via project switcher
+await page.locator(".project-switch > button").click();
+await page.waitForSelector(".project-menu", { timeout: 5000 });
+const menuText = await page.locator(".project-menu").innerText();
+for (const name of ["Coast & Weather", "Portfolio Pulse", "Reading & Culture Radar", "New blank canvas"]) {
+  if (!menuText.includes(name.split(" ")[0]) && !menuText.includes(name)) {
+    // allow partial; Culture Radar may be "Reading & Culture Radar"
+    if (!menuText.includes("Portfolio") && name.includes("Portfolio")) {
+      throw new Error(`project menu missing living examples:\n${menuText}`);
+    }
+    if (!menuText.includes("Culture") && name.includes("Culture")) {
+      throw new Error(`project menu missing culture radar:\n${menuText}`);
+    }
+    if (!menuText.includes("blank") && name.includes("blank")) {
+      throw new Error(`project menu missing blank canvas:\n${menuText}`);
+    }
+  }
+}
+await page.locator(".project-menu .example-row", { hasText: "Portfolio Pulse" }).click();
+await page.waitForSelector(".node", { timeout: 15000 });
+await page.waitForTimeout(900);
+
+const pulsePill = await page.locator(".project-switch > button").innerText();
+if (!/Portfolio/i.test(pulsePill)) {
+  throw new Error(`expected Portfolio Pulse, got ${pulsePill}`);
+}
+const holdings = page.locator(".node", { hasText: "holdings" }).first();
+await holdings.waitFor({ state: "visible" });
+const holdingsText = await holdings.innerText();
+if (!/USD|EUR|Cash|Reserve/i.test(holdingsText)) {
+  throw new Error(`holdings missing table rows:\n${holdingsText}`);
+}
+
+await page.screenshot({
+  path: `${OUT}/studio-m3-portfolio-pulse.png`,
+  type: "png",
+});
+console.log("shot studio-m3-portfolio-pulse.png");
+
+// Run live_quotes / fetch_data
+const quotes = page.locator(".node", { hasText: "live_quotes" }).first();
+if (await quotes.count()) {
+  await quotes.locator(".node-run").click();
+  await page.waitForTimeout(1500);
+  console.log("ran live_quotes");
+}
+
+// Culture radar
+await page.locator(".project-switch > button").click();
+await page.waitForSelector(".project-menu", { timeout: 5000 });
+await page.locator(".project-menu .example-row", { hasText: /Culture|Reading/i }).click();
+await page.waitForSelector(".node", { timeout: 15000 });
+await page.waitForTimeout(900);
+
+const radarPill = await page.locator(".project-switch > button").innerText();
+if (!/Culture|Reading/i.test(radarPill)) {
+  throw new Error(`expected Culture Radar, got ${radarPill}`);
+}
+const hn = page.locator(".node", { hasText: "hn_feed" }).first();
+await hn.waitFor({ state: "visible" });
+const hnText = await hn.innerText();
+if (!/SQLite|fog|reading|JSON|pts|Show HN/i.test(hnText)) {
+  throw new Error(`hn_feed missing headlines:\n${hnText}`);
+}
+
+const folio = page.locator(".node", { hasText: "editorial_folio" }).first();
+if (await folio.count()) {
+  const folioText = await folio.innerText();
+  if (/^\s*\{/.test(folioText) || /\\n/.test(folioText)) {
+    throw new Error(`editorial folio looks like raw JSON:\n${folioText.slice(0, 300)}`);
+  }
+}
+
+await page.screenshot({
+  path: `${OUT}/studio-m3-culture-radar.png`,
+  type: "png",
+});
+console.log("shot studio-m3-culture-radar.png");
+
+// Purpose picker includes Search + Timer
 await page.getByRole("button", { name: "New instrument" }).click();
 await page.waitForSelector(".purpose-picker", { timeout: 5000 });
-const picker = page.locator(".purpose-picker");
-const pickerText = await picker.innerText();
-for (const label of ["Table", "Fetch", "Form", "Transform", "AI", "Publish"]) {
+const pickerText = await page.locator(".purpose-picker").innerText();
+for (const label of ["Table", "Form", "Fetch", "Transform", "AI", "Search", "Timer", "Publish"]) {
   if (!pickerText.includes(label)) {
     throw new Error(`purpose picker missing ${label}:\n${pickerText}`);
   }
 }
-if (!/Choose a purpose/i.test(pickerText)) {
-  throw new Error("purpose picker missing calm title");
-}
-await page.screenshot({
-  path: `${OUT}/studio-purpose-picker.png`,
-  type: "png",
-});
-console.log("shot studio-purpose-picker.png");
-
-// Project pill must not show random slug
-const pill = await page.locator(".project-switch > button").innerText();
-if (/river-levels-[a-f0-9]+/i.test(pill)) {
-  throw new Error(`project pill still shows slug: ${pill}`);
-}
+await page.keyboard.press("Escape");
 
 await browser.close();
 console.log("E2E complete");

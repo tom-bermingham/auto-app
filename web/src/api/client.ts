@@ -4,11 +4,14 @@ import type {
   CreateEdgeBody,
   CreateProjectBody,
   Edge,
+  ExamplesResponse,
   HistoryEvent,
   Inspect,
   PatchBoxBody,
   Project,
   ProjectSummary,
+  Proposal,
+  RunResult,
   Thread,
   ThreadDetail,
 } from "./types";
@@ -17,6 +20,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -48,14 +52,31 @@ async function request<T>(
     }
   }
   if (!res.ok) {
-    const err = data as { message?: string; error?: string } | null;
-    throw new ApiError(err?.message || err?.error || res.statusText, res.status);
+    const err = data as { message?: string; error?: string; code?: string } | null;
+    throw new ApiError(
+      err?.message || err?.error || res.statusText,
+      res.status,
+      err?.code || err?.error,
+    );
   }
   return data as T;
 }
 
+/** True when POST .../run returned the Milestone 3 `{ run, inspect }` shape. */
+export function isRunResult(v: unknown): v is RunResult {
+  return (
+    !!v &&
+    typeof v === "object" &&
+    "run" in v &&
+    "inspect" in v &&
+    !!(v as RunResult).run &&
+    !!(v as RunResult).inspect
+  );
+}
+
 export const api = {
   health: () => request<{ ok: boolean }>("/health"),
+  examples: () => request<ExamplesResponse>("/examples"),
   projects: () => request<ProjectSummary[]>("/projects"),
   createProject: (body: CreateProjectBody) =>
     request<Project>("/projects", "POST", body),
@@ -69,8 +90,9 @@ export const api = {
     request<BoxNode>(`/projects/${id}/boxes/${boxId}`, "PATCH", body),
   deleteBox: (id: string, boxId: string) =>
     request<void>(`/projects/${id}/boxes/${boxId}`, "DELETE"),
-  runBox: (id: string, boxId: string) =>
-    request<BoxNode>(`/projects/${id}/boxes/${boxId}/run`, "POST", {}),
+  /** Milestone 3 returns `{ run, inspect }`; older shapes may return a bare box. */
+  runBox: (id: string, boxId: string, body: Record<string, unknown> = { propagate: true }) =>
+    request<RunResult | BoxNode>(`/projects/${id}/boxes/${boxId}/run`, "POST", body),
   createEdge: (id: string, body: CreateEdgeBody) =>
     request<Edge>(`/projects/${id}/edges`, "POST", body),
   deleteEdge: (id: string, edgeId: string) =>
@@ -82,6 +104,10 @@ export const api = {
     request<Thread>(`/projects/${id}/threads`, "POST", { title }),
   thread: (id: string, tid: string) =>
     request<ThreadDetail>(`/projects/${id}/threads/${tid}`),
+  getProposal: (id: string, pid: string) =>
+    request<Proposal>(`/projects/${id}/proposals/${pid}`),
+  applyProposal: (id: string, pid: string) =>
+    request<Proposal>(`/projects/${id}/proposals/${pid}/apply`, "POST", {}),
 };
 
 /** Parse one SSE block into event name + data payload. */
@@ -135,11 +161,16 @@ export async function readSse(
   }
 }
 
+export type ProjectLiveFrame =
+  | { type: "event"; event: HistoryEvent }
+  | { type: "box.updated"; box: BoxNode }
+  | { type: "run.finished"; result: RunResult };
+
 /** Open project event stream: GET .../events?after={seq} */
 export function openProjectEvents(
   projectId: string,
   after: number,
-  onEvent: (ev: HistoryEvent) => void,
+  onFrame: (frame: ProjectLiveFrame) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   return fetch(`/api/v2/projects/${projectId}/events?after=${after}`, {
@@ -153,9 +184,14 @@ export function openProjectEvents(
     await readSse(
       res,
       (frame) => {
-        if (frame.event !== "event") return;
         try {
-          onEvent(JSON.parse(frame.data) as HistoryEvent);
+          if (frame.event === "event") {
+            onFrame({ type: "event", event: JSON.parse(frame.data) as HistoryEvent });
+          } else if (frame.event === "box.updated") {
+            onFrame({ type: "box.updated", box: JSON.parse(frame.data) as BoxNode });
+          } else if (frame.event === "run.finished") {
+            onFrame({ type: "run.finished", result: JSON.parse(frame.data) as RunResult });
+          }
         } catch {
           /* ignore malformed */
         }
@@ -168,10 +204,11 @@ export function openProjectEvents(
 export type AssistantFrame =
   | { type: "turn"; id: string; role: string }
   | { type: "delta"; text: string }
-  | { type: "done"; id: string; content: string }
+  | { type: "done"; id: string; content: string; proposal?: Proposal | null }
+  | { type: "proposal"; proposal: Proposal }
   | { type: "error"; message: string };
 
-/** POST message and stream turn/delta/done/error frames. */
+/** POST message and stream turn/delta/proposal/done/error frames. */
 export async function postAssistantMessage(
   projectId: string,
   threadId: string,
@@ -207,16 +244,29 @@ export async function postAssistantMessage(
     res,
     (frame) => {
       try {
-        const data = JSON.parse(frame.data) as Record<string, string>;
+        const data = JSON.parse(frame.data) as Record<string, unknown>;
         if (frame.event === "turn") {
-          onFrame({ type: "turn", id: data.id, role: data.role });
+          onFrame({
+            type: "turn",
+            id: String(data.id ?? ""),
+            role: String(data.role ?? "assistant"),
+          });
         } else if (frame.event === "delta") {
-          onFrame({ type: "delta", text: data.text ?? "" });
+          onFrame({ type: "delta", text: String(data.text ?? "") });
+        } else if (frame.event === "proposal") {
+          const prop =
+            (data.proposal as Proposal | undefined) ?? (data as unknown as Proposal);
+          if (prop?.id) onFrame({ type: "proposal", proposal: prop });
         } else if (frame.event === "done") {
-          onFrame({ type: "done", id: data.id, content: data.content ?? "" });
+          onFrame({
+            type: "done",
+            id: String(data.id ?? ""),
+            content: String(data.content ?? ""),
+            proposal: (data.proposal as Proposal | null | undefined) ?? null,
+          });
           return false;
         } else if (frame.event === "error") {
-          onFrame({ type: "error", message: data.message ?? "Assistant error" });
+          onFrame({ type: "error", message: String(data.message ?? "Assistant error") });
           return false;
         }
       } catch {

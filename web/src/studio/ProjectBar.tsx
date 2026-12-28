@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ProjectSummary } from "../api/types";
+import type { ExampleId, ExampleInfo, ProjectSummary } from "../api/types";
 
 export function Brand() {
   return (
@@ -14,14 +14,16 @@ export function Brand() {
 
 export function ProjectSwitcher({
   projects,
+  examples,
   currentId,
   onSelect,
   onCreate,
 }: {
   projects: ProjectSummary[];
+  examples: ExampleInfo[];
   currentId: string;
   onSelect: (id: string) => void;
-  onCreate: (example: "" | "river-levels") => void;
+  onCreate: (example: ExampleId) => void;
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -50,30 +52,43 @@ export function ProjectSwitcher({
       </button>
       {open && (
         <div className="project-menu" role="menu">
-          {projects.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className={`row${p.id === currentId ? " is-active" : ""}`}
-              onClick={() => {
-                onSelect(p.id);
-                setOpen(false);
-              }}
-            >
-              <span>{p.name}</span>
-              <span className="slug">{p.slug}</span>
-            </button>
-          ))}
+          {projects.length > 0 && (
+            <div className="menu-section">
+              {projects.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`row${p.id === currentId ? " is-active" : ""}`}
+                  onClick={() => {
+                    onSelect(p.id);
+                    setOpen(false);
+                  }}
+                >
+                  <span>{p.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {examples.length > 0 && (
+            <div className="menu-section">
+              <p className="menu-label">Living examples</p>
+              {examples.map((ex) => (
+                <button
+                  key={ex.id}
+                  type="button"
+                  className="row example-row"
+                  onClick={() => {
+                    onCreate(ex.id as ExampleId);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="example-name">{ex.name}</span>
+                  <span className="example-tagline">{ex.tagline}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <div className="actions">
-            <button
-              type="button"
-              onClick={() => {
-                onCreate("river-levels");
-                setOpen(false);
-              }}
-            >
-              New River levels
-            </button>
             <button
               type="button"
               onClick={() => {
@@ -81,7 +96,7 @@ export function ProjectSwitcher({
                 setOpen(false);
               }}
             >
-              New blank project
+              New blank canvas
             </button>
           </div>
         </div>

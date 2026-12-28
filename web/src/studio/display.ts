@@ -12,11 +12,12 @@ export const ZOOM_EXPAND = 1.05;
 export type BoxRole = "input" | "output" | "intermediary";
 
 export function appLabel(appId: string): string {
+  if (appId === "data_table") return "Table";
   const hit = APP_CATALOG.find((a) => a.id === appId);
   if (hit) return hit.label;
   switch (appId) {
     case "ai_search":
-      return "AI";
+      return "Search";
     case "timer":
       return "Timer";
     default:
@@ -25,10 +26,18 @@ export function appLabel(appId: string): string {
 }
 
 export function purposeOf(appId: string): PurposeDef {
+  if (appId === "data_table") {
+    return {
+      id: appId,
+      label: "Table",
+      hint: "Named rows you keep on hand",
+      icon: "table",
+    };
+  }
   const hit = APP_CATALOG.find((a) => a.id === appId);
   if (hit) return hit;
   if (appId === "ai_search") {
-    return { id: appId, label: "AI", hint: "Search across upstream rows", icon: "ai" };
+    return { id: appId, label: "Search", hint: "Search across upstream rows", icon: "search" };
   }
   if (appId === "timer") {
     return { id: appId, label: "Timer", hint: "Tick on a quiet schedule", icon: "timer" };
@@ -50,6 +59,10 @@ export function attentionNote(box: BoxNode): string | null {
   if (tone !== "fail") return null;
   const err = (box.execution?.error || "").toLowerCase();
   if (/offline/.test(err)) return "Offline";
+  if (err.trim()) {
+    const short = box.execution.error.trim();
+    return short.length > 42 ? `${short.slice(0, 40)}…` : short;
+  }
   return "Needs attention";
 }
 
@@ -99,14 +112,17 @@ export function primaryReading(box: BoxNode, pubs: Publication[]): Reading | nul
       field: display.field,
       label,
     };
-    for (const [, content] of Object.entries(box.outputs || {})) {
-      const hit = rowReading(content, opts);
-      if (hit) return hit;
+    const content = primaryContent(box, pubs);
+    const hit = rowReading(content, opts);
+    if (hit) return hit;
+    for (const [, c] of Object.entries(box.outputs || {})) {
+      const fromOut = rowReading(c, opts);
+      if (fromOut) return fromOut;
     }
     for (const p of pubs) {
       if (p.box_id !== box.id) continue;
-      const hit = rowReading(p.content, opts);
-      if (hit) return hit;
+      const fromPub = rowReading(p.content, opts);
+      if (fromPub) return fromPub;
     }
   }
 
@@ -240,6 +256,38 @@ export type GaugeSurface = {
   totalItems: number;
 };
 
+export type SeriesSurface = {
+  kind: "series";
+  points: number[];
+  labels: string[];
+  metric: string;
+  current: string;
+  min: string;
+  max: string;
+};
+
+export type BarsSurface = {
+  kind: "bars";
+  items: { label: string; value: string; ratio: number }[];
+  totalItems: number;
+};
+
+export type LinksSurface = {
+  kind: "links";
+  items: { title: string; meta: string; url?: string }[];
+  totalItems: number;
+};
+
+export type ProseSurface = {
+  kind: "prose";
+  text: string;
+};
+
+export type FormSurface = {
+  kind: "form";
+  fields: { name: string; value: string }[];
+};
+
 export type TextSurface = {
   kind: "text";
   preview: string;
@@ -251,7 +299,16 @@ export type EmptySurface = {
   hint: string;
 };
 
-export type BoxSurface = TableSurface | GaugeSurface | TextSurface | EmptySurface;
+export type BoxSurface =
+  | TableSurface
+  | GaugeSurface
+  | SeriesSurface
+  | BarsSurface
+  | LinksSurface
+  | ProseSurface
+  | FormSurface
+  | TextSurface
+  | EmptySurface;
 
 export type ExactView = {
   title: string;
@@ -267,12 +324,22 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
-/** Prefer the richest output blob, then publications for publish boxes. */
+function isMeaningful(v: unknown): boolean {
+  return contentScore(v) > 0;
+}
+
+/** Prefer box.value, then last_good_value on error, then outputs / publications. */
 export function primaryContent(box: BoxNode, pubs: Publication[]): unknown {
+  if (isMeaningful(box.value)) return box.value;
+
+  const tone = execTone(box.execution?.status || "");
+  if (tone === "fail" && isMeaningful(box.last_good_value)) {
+    return box.last_good_value;
+  }
+
   const outputs = box.outputs || {};
   const keys = Object.keys(outputs);
   if (keys.length) {
-    // Prefer array / map payloads over empty objects
     let best: unknown = outputs[keys[0]];
     let score = contentScore(best);
     for (const k of keys.slice(1)) {
@@ -284,6 +351,9 @@ export function primaryContent(box: BoxNode, pubs: Publication[]): unknown {
     }
     if (score > 0) return best;
   }
+
+  if (isMeaningful(box.last_good_value)) return box.last_good_value;
+
   if (box.app_id === "publish_files" || pubs.some((p) => p.box_id === box.id)) {
     const mine = pubs.filter((p) => p.box_id === box.id);
     const list = mine.length ? mine : pubs;
@@ -426,6 +496,164 @@ function enrichStationLabels(
   };
 }
 
+/** Hourly / numeric time-series (hour + temp_c / wind_kmh / rain_mm). */
+export function arrayAsSeries(rows: unknown[]): SeriesSurface | null {
+  if (rows.length < 2) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+
+  const hasHour = objects.every(
+    (r) => typeof r.hour === "string" || typeof r.hour === "number",
+  );
+  const metricKeys = ["temp_c", "temperature", "wind_kmh", "rain_mm", "value"] as const;
+  let metric: (typeof metricKeys)[number] | null = null;
+  for (const key of metricKeys) {
+    const count = objects.filter((r) => typeof r[key] === "number").length;
+    if (count >= Math.ceil(objects.length * 0.7)) {
+      metric = key;
+      break;
+    }
+  }
+  if (!metric || !hasHour) return null;
+
+  const points = objects.map((r) => Number(r[metric!]));
+  const labels = objects.map((r) => String(r.hour));
+  const min = Math.min(...points);
+  const max = Math.max(...points);
+  const current = points[points.length - 1];
+  const unit =
+    metric === "temp_c" || metric === "temperature"
+      ? "°C"
+      : metric === "wind_kmh"
+        ? " km/h"
+        : metric === "rain_mm"
+          ? " mm"
+          : "";
+  const metricLabel =
+    metric === "temp_c" || metric === "temperature"
+      ? "Temp"
+      : metric === "wind_kmh"
+        ? "Wind"
+        : metric === "rain_mm"
+          ? "Rain"
+          : "Value";
+
+  return {
+    kind: "series",
+    points,
+    labels,
+    metric: metricLabel,
+    current: `${formatCell(current)}${unit}`,
+    min: `${formatCell(min)}${unit}`,
+    max: `${formatCell(max)}${unit}`,
+  };
+}
+
+/** Allocation / weight bars (weight_pct or similar). */
+export function arrayAsBars(rows: unknown[]): BarsSurface | null {
+  if (!rows.length) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+  const withPct = objects.filter(
+    (r) => typeof r.weight_pct === "number" || typeof r.pct === "number",
+  );
+  if (withPct.length < Math.ceil(objects.length * 0.6)) return null;
+
+  const items = objects.map((r) => {
+    const pct = typeof r.weight_pct === "number" ? r.weight_pct : Number(r.pct) || 0;
+    const label =
+      (typeof r.asset === "string" && r.asset) ||
+      (typeof r.symbol === "string" && r.symbol) ||
+      (typeof r.name === "string" && r.name) ||
+      "Item";
+    const value =
+      typeof r.value_usd === "number"
+        ? `${formatCell(pct)}% · $${Math.round(r.value_usd).toLocaleString("en-US")}`
+        : `${formatCell(pct)}%`;
+    return {
+      label,
+      value,
+      ratio: Math.min(1, Math.max(0.03, pct / 100)),
+    };
+  });
+  return {
+    kind: "bars",
+    items: items.slice(0, PREVIEW_ROWS),
+    totalItems: items.length,
+  };
+}
+
+/** Headlines / HN-style rows with titles and optional links. */
+export function arrayAsLinks(rows: unknown[]): LinksSurface | null {
+  if (!rows.length) return null;
+  const objects = rows.filter(isPlainObject) as Record<string, unknown>[];
+  if (objects.length !== rows.length) return null;
+  const titled = objects.filter((r) => typeof r.title === "string");
+  if (titled.length < Math.ceil(objects.length * 0.6)) return null;
+
+  const items = objects.map((r) => {
+    const title = String(r.title ?? "");
+    const parts: string[] = [];
+    if (typeof r.points === "number") parts.push(`${r.points} pts`);
+    if (typeof r.author === "string") parts.push(r.author);
+    if (typeof r.topic === "string") parts.push(r.topic);
+    const url = typeof r.url === "string" ? r.url : undefined;
+    return { title, meta: parts.join(" · "), url };
+  });
+  return {
+    kind: "links",
+    items: items.slice(0, PREVIEW_ROWS),
+    totalItems: items.length,
+  };
+}
+
+/** Editorial AI brief / prose string (or {text}/{content}/{markdown}). */
+export function asProse(content: unknown, box: BoxNode): ProseSurface | null {
+  const aiLike =
+    box.app_id === "ai_prompt" ||
+    box.app_id === "ai_search" ||
+    /brief|folio|editorial/i.test(box.name);
+
+  if (typeof content === "string" && content.trim()) {
+    if (aiLike || content.length > 40) {
+      return { kind: "prose", text: content.trim() };
+    }
+  }
+  if (isPlainObject(content)) {
+    for (const key of ["text", "content", "markdown", "brief", "reply"]) {
+      const v = content[key];
+      if (typeof v === "string" && v.trim()) {
+        return { kind: "prose", text: v.trim() };
+      }
+    }
+  }
+  return null;
+}
+
+/** Compact form field values for input_form cards. */
+export function asFormSurface(box: BoxNode, content: unknown): FormSurface | null {
+  if (box.app_id !== "input_form") return null;
+  const fieldsCfg = Array.isArray(box.config?.fields)
+    ? (box.config.fields as { name?: string; type?: string }[])
+    : [];
+  const values = isPlainObject(content) ? content : {};
+  if (!fieldsCfg.length && !Object.keys(values).length) {
+    return { kind: "form", fields: [] };
+  }
+  const fields =
+    fieldsCfg.length > 0
+      ? fieldsCfg.map((f) => {
+          const name = f.name || "field";
+          const raw = values[name];
+          return { name, value: raw == null ? "—" : formatCell(raw) };
+        })
+      : Object.entries(values).map(([name, raw]) => ({
+          name,
+          value: formatCell(raw),
+        }));
+  return { kind: "form", fields: fields.slice(0, 4) };
+}
+
 /** Visual surface for a box card — never blank when data exists. */
 export function boxSurface(
   box: BoxNode,
@@ -435,6 +663,10 @@ export function boxSurface(
   const content = primaryContent(box, pubs);
 
   if (content == null) {
+    const formEmpty = asFormSurface(box, {});
+    if (formEmpty && Array.isArray(box.config?.fields) && (box.config.fields as unknown[]).length) {
+      return formEmpty;
+    }
     const reading = primaryReading(box, pubs);
     if (reading) {
       return {
@@ -446,7 +678,19 @@ export function boxSurface(
     return { kind: "empty", hint: "No data yet" };
   }
 
+  const form = asFormSurface(box, content);
+  if (form && form.fields.length) return form;
+
+  const prose = asProse(content, box);
+  if (prose) return prose;
+
   if (Array.isArray(content)) {
+    const series = arrayAsSeries(content);
+    if (series) return series;
+    const bars = arrayAsBars(content);
+    if (bars) return bars;
+    const links = arrayAsLinks(content);
+    if (links) return links;
     const gauges = arrayAsGauges(content);
     if (gauges) {
       return enrichStationLabels(gauges, box, allBoxes);
@@ -464,14 +708,20 @@ export function boxSurface(
   }
 
   if (isPlainObject(content)) {
-    // Nested single-key wrapper like { "stations.json": {…} } already unwrapped by primaryContent
-    // when that is the value. If this is a string map, table it.
+    // Form-like object already handled above for input_form.
+    // String maps → table
     const asTable = stringMapAsTable(content);
     if (asTable) return asTable;
 
     // Object of arrays? take first array
     for (const v of Object.values(content)) {
       if (Array.isArray(v) && v.length) {
+        const series = arrayAsSeries(v);
+        if (series) return series;
+        const bars = arrayAsBars(v);
+        if (bars) return bars;
+        const links = arrayAsLinks(v);
+        if (links) return links;
         const gauges = arrayAsGauges(v);
         if (gauges) return enrichStationLabels(gauges, box, allBoxes);
         const table = arrayAsTable(v);
@@ -497,9 +747,8 @@ export function boxSurface(
 
   if (typeof content === "string") {
     return {
-      kind: "text",
-      preview: content.slice(0, 240),
-      itemCount: 1,
+      kind: "prose",
+      text: content.slice(0, 280),
     };
   }
 
@@ -515,6 +764,16 @@ export function compactCue(box: BoxNode, pubs: Publication[], surface: BoxSurfac
   const reading = primaryReading(box, pubs);
   if (reading) return reading.value;
   if (surface.kind === "gauges" && surface.items[0]) return surface.items[0].value;
+  if (surface.kind === "series") return surface.current;
+  if (surface.kind === "bars" && surface.items[0]) return surface.items[0].value;
+  if (surface.kind === "links") return `${surface.totalItems} stories`;
+  if (surface.kind === "prose") {
+    const t = surface.text.trim();
+    return t.length > 36 ? `${t.slice(0, 34)}…` : t || "Brief";
+  }
+  if (surface.kind === "form" && surface.fields[0]) {
+    return surface.fields.map((f) => f.value).slice(0, 2).join(" · ");
+  }
   if (surface.kind === "table") return `${surface.totalRows} rows`;
   if (surface.kind === "text") return surface.itemCount > 1 ? `${surface.itemCount} items` : "Ready";
   const note = attentionNote(box);
@@ -528,6 +787,7 @@ export function compactCue(box: BoxNode, pubs: Publication[], surface: BoxSurfac
 function countItems(content: unknown): number {
   if (content == null) return 0;
   if (Array.isArray(content)) return content.length;
+  if (typeof content === "string") return content.trim() ? 1 : 0;
   if (isPlainObject(content)) {
     if (Object.values(content).every((v) => typeof v === "string" || typeof v === "number")) {
       return Object.keys(content).length;
@@ -601,6 +861,8 @@ export function exactView(box: BoxNode, pubs: Publication[]): ExactView {
     : countItems(tableSource ?? box.outputs ?? {});
 
   const jsonSource: Record<string, unknown> = {
+    value: box.value ?? null,
+    last_good_value: box.last_good_value ?? null,
     outputs: box.outputs ?? {},
   };
   if (mine.length) {
@@ -610,6 +872,9 @@ export function exactView(box: BoxNode, pubs: Publication[]): ExactView {
   }
   if (box.config && Object.keys(box.config).length) {
     jsonSource.config = box.config;
+  }
+  if (box.execution) {
+    jsonSource.execution = box.execution;
   }
 
   return {
@@ -624,6 +889,7 @@ export function exactView(box: BoxNode, pubs: Publication[]): ExactView {
 /** Friendly transform purpose line for expanded intermediaries. */
 export function transformSummary(box: BoxNode): string | null {
   if (box.app_id !== "transform_data") return null;
+  if (box.config?.mode === "fx_allocation") return "Holdings × rates → allocation";
   const expr = box.config?.expression;
   if (typeof expr === "string" && /cm\s*\/\s*100/.test(expr)) {
     return "Centimetres → metres";
@@ -633,4 +899,49 @@ export function transformSummary(box: BoxNode): string | null {
     return "Reshape inputs";
   }
   return "Transform";
+}
+
+/** Plain-language summary of a typed assistant proposal. */
+export function proposalPlainLanguage(kind: string, payload: Record<string, unknown>): string {
+  switch (kind) {
+    case "add_box": {
+      const name = typeof payload.name === "string" ? payload.name : "a box";
+      const app = typeof payload.app_id === "string" ? purposeOf(payload.app_id).label : "tool";
+      return `Add ${app.toLowerCase()} “${name}”`;
+    }
+    case "update_box": {
+      const name = typeof payload.name === "string" ? payload.name : null;
+      return name ? `Update “${name}”` : "Update a box";
+    }
+    case "add_edge":
+      return "Connect boxes";
+    default:
+      return "Proposed change";
+  }
+}
+
+/** Current field values for an input_form box (from value / outputs). */
+export function formFieldValues(box: BoxNode): Record<string, string | number> {
+  const content = primaryContent(box, []);
+  const src = isPlainObject(content) ? content : {};
+  const fields = Array.isArray(box.config?.fields)
+    ? (box.config.fields as { name?: string; type?: string }[])
+    : [];
+  const out: Record<string, string | number> = {};
+  if (fields.length) {
+    for (const f of fields) {
+      const name = f.name;
+      if (!name) continue;
+      const raw = src[name];
+      if (typeof raw === "number") out[name] = raw;
+      else if (typeof raw === "string") out[name] = raw;
+      else if (raw == null) out[name] = f.type === "number" ? 0 : "";
+      else out[name] = String(raw);
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(src)) {
+    if (typeof v === "number" || typeof v === "string") out[k] = v;
+  }
+  return out;
 }

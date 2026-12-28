@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, openProjectEvents } from "../api/client";
-import type { HistoryEvent, Inspect, ProjectSummary, PurposeDef } from "../api/types";
-import { APP_CATALOG, defaultConfigFor } from "../api/types";
+import type { MutableRefObject } from "react";
+import { api, isRunResult, openProjectEvents } from "../api/client";
+import type {
+  ExampleId,
+  ExampleInfo,
+  HistoryEvent,
+  Inspect,
+  ProjectSummary,
+  PurposeDef,
+} from "../api/types";
+import { APP_CATALOG, defaultConfigFor, exampleLabel } from "../api/types";
 import {
   type Camera,
   fitCamera,
@@ -23,6 +31,7 @@ import {
   cursorSeq,
   exactView,
   execTone,
+  formFieldValues,
   purposeOf,
   roleDetail,
   transformSummary,
@@ -77,9 +86,20 @@ function notice(message: string) {
   window.dispatchEvent(new CustomEvent("notice", { detail: message }));
 }
 
+function applyInspect(
+  snap: Inspect,
+  setInspect: (s: Inspect) => void,
+  liveInspect: MutableRefObject<Inspect | null>,
+  scrubbing: boolean,
+) {
+  liveInspect.current = snap;
+  if (!scrubbing) setInspect(snap);
+}
+
 export default function Studio() {
   const stageRef = useRef<HTMLDivElement>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [examples, setExamples] = useState<ExampleInfo[]>([]);
   const [projectId, setProjectId] = useState("");
   const [inspect, setInspect] = useState<Inspect | null>(null);
   const [history, setHistory] = useState<HistoryEvent[]>([]);
@@ -94,6 +114,7 @@ export default function Studio() {
   const [fittedFor, setFittedFor] = useState("");
   const [runningIds, setRunningIds] = useState<Set<string>>(new Set());
   const [exactBoxId, setExactBoxId] = useState<string | null>(null);
+  const [booting, setBooting] = useState(true);
   const drag = useRef<{
     mode: "pan" | "box";
     id?: string;
@@ -134,9 +155,39 @@ export default function Studio() {
     setInspect(snap);
   }, []);
 
+  // Boot: load examples + projects; auto-seed coast-weather when empty
   useEffect(() => {
-    void refreshProjects().catch((e) => notice(String(e.message || e)));
-  }, [refreshProjects]);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [catalog, list] = await Promise.all([
+          api.examples().catch(() => ({ examples: [] as ExampleInfo[] })),
+          api.projects(),
+        ]);
+        if (cancelled) return;
+        setExamples(catalog.examples || []);
+        setProjects(list);
+        if (list.length === 0) {
+          const p = await api.createProject({
+            name: "Coast & Weather",
+            example: "coast-weather",
+          });
+          if (cancelled) return;
+          const refreshed = await api.projects();
+          if (cancelled) return;
+          setProjects(refreshed);
+          setProjectId(p.id);
+        }
+      } catch (e) {
+        notice(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!cancelled) setBooting(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -174,7 +225,7 @@ export default function Studio() {
     };
   }, [projectId, loadLive]);
 
-  // Live SSE
+  // Live SSE — history events + box.updated + run.finished
   useEffect(() => {
     if (!projectId) return;
     const ac = new AbortController();
@@ -186,18 +237,45 @@ export default function Studio() {
       openProjectEvents(
         projectId,
         after,
-        (ev) => {
-          after = Math.max(after, ev.seq);
-          setLiveCursor(ev.cursor);
-          setHistory((h) => {
-            if (h.some((x) => x.seq === ev.seq)) return h;
-            return [...h, ev].sort((a, b) => a.seq - b.seq);
-          });
-          void api.inspect(projectId).then((snap) => {
+        (frame) => {
+          if (frame.type === "event") {
+            const ev = frame.event;
+            after = Math.max(after, ev.seq);
+            setLiveCursor(ev.cursor);
+            setHistory((h) => {
+              if (h.some((x) => x.seq === ev.seq)) return h;
+              return [...h, ev].sort((a, b) => a.seq - b.seq);
+            });
+            void api.inspect(projectId).then((snap) => {
+              applyInspect(snap, setInspect, liveInspect, !!scrubRef.current);
+              setLiveCursor(snap.cursor);
+            });
+          } else if (frame.type === "box.updated") {
+            const box = frame.box;
+            setInspect((prev) => {
+              if (!prev || scrubRef.current) return prev;
+              const next = {
+                ...prev,
+                boxes: prev.boxes.map((b) => (b.id === box.id ? { ...b, ...box } : b)),
+              };
+              liveInspect.current = next;
+              return next;
+            });
+            if (liveInspect.current && scrubRef.current) {
+              const base = liveInspect.current;
+              liveInspect.current = {
+                ...base,
+                boxes: base.boxes.map((b) => (b.id === box.id ? { ...b, ...box } : b)),
+              };
+            }
+          } else if (frame.type === "run.finished") {
+            const snap = frame.result.inspect;
             liveInspect.current = snap;
             setLiveCursor(snap.cursor);
-            if (!scrubCursor) setInspect(snap);
-          });
+            after = Math.max(after, cursorSeq(snap.cursor));
+            if (!scrubRef.current) setInspect(snap);
+            void api.history(projectId).then(setHistory).catch(() => undefined);
+          }
         },
         ac.signal,
       ).catch((e) => {
@@ -288,10 +366,10 @@ export default function Studio() {
     setAssistantOpen(true);
   };
 
-  const createProject = async (example: "" | "river-levels") => {
+  const createProject = async (example: ExampleId) => {
     try {
       const p = await api.createProject({
-        name: example === "river-levels" ? "River levels" : "Untitled",
+        name: exampleLabel(example),
         example,
       });
       await refreshProjects();
@@ -321,13 +399,28 @@ export default function Studio() {
     }
   };
 
-  const runBoxDirect = async (boxId: string) => {
+  const runBoxDirect = async (boxId: string, body?: Record<string, unknown>) => {
     if (!projectId || isScrubbing) return;
     setRunningIds((s) => new Set(s).add(boxId));
     try {
-      await api.runBox(projectId, boxId);
-      const snap = await loadLive(projectId);
-      setInspect(snap);
+      const box = inspect?.boxes.find((b) => b.id === boxId);
+      let payload = body;
+      if (!payload) {
+        if (box?.app_id === "input_form") {
+          payload = { ...formFieldValues(box), propagate: true };
+        } else {
+          payload = { propagate: true };
+        }
+      }
+      const result = await api.runBox(projectId, boxId, payload);
+      if (isRunResult(result)) {
+        liveInspect.current = result.inspect;
+        setLiveCursor(result.inspect.cursor);
+        setInspect(result.inspect);
+      } else {
+        const snap = await loadLive(projectId);
+        setInspect(snap);
+      }
       const hist = await api.history(projectId);
       setHistory(hist);
     } catch (e) {
@@ -474,7 +567,7 @@ export default function Studio() {
   const startBoxDrag = (e: React.PointerEvent, id: string) => {
     if (e.button !== 0 || isScrubbing) return;
     const target = e.target as HTMLElement;
-    if (target.closest(".node-run") || target.closest(".node-data")) return;
+    if (target.closest(".node-run") || target.closest(".node-data") || target.closest("a")) return;
     e.stopPropagation();
     const box = inspect?.boxes.find((b) => b.id === id);
     if (!box) return;
@@ -510,6 +603,20 @@ export default function Studio() {
     selectBox(id);
   };
 
+  if (booting && !projectId) {
+    return (
+      <div className="studio">
+        <div className="home">
+          <div className="home-panel">
+            <Brand />
+            <h1>Opening studio</h1>
+            <p>Preparing a living canvas…</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!projectId) {
     return (
       <div className="studio">
@@ -519,12 +626,27 @@ export default function Studio() {
             <h1>Open a project</h1>
             <p>Instruments and live readings share one calm canvas.</p>
             <div className="home-actions">
-              <button type="button" onClick={() => void createProject("river-levels")}>
-                <strong>River levels</strong>
-                <span>example</span>
-              </button>
+              {(examples.length
+                ? examples
+                : [
+                    {
+                      id: "coast-weather",
+                      name: "Coast & Weather",
+                      tagline: "Live coastal weather",
+                    },
+                  ]
+              ).map((ex) => (
+                <button
+                  key={ex.id}
+                  type="button"
+                  onClick={() => void createProject(ex.id as ExampleId)}
+                >
+                  <strong>{ex.name}</strong>
+                  <span>{ex.tagline}</span>
+                </button>
+              ))}
               <button type="button" onClick={() => void createProject("")}>
-                <strong>Blank project</strong>
+                <strong>Blank canvas</strong>
                 <span>empty</span>
               </button>
             </div>
@@ -533,7 +655,6 @@ export default function Studio() {
                 {projects.map((p) => (
                   <button key={p.id} type="button" onClick={() => setProjectId(p.id)}>
                     <span>{p.name}</span>
-                    <span className="muted">{p.slug}</span>
                   </button>
                 ))}
               </div>
@@ -552,6 +673,7 @@ export default function Studio() {
         <Brand />
         <ProjectSwitcher
           projects={projects}
+          examples={examples}
           currentId={projectId}
           onSelect={setProjectId}
           onCreate={(ex) => void createProject(ex)}
@@ -799,8 +921,8 @@ export default function Studio() {
                 const snap = await loadLive(projectId);
                 setInspect(snap);
               }}
-              onRun={async () => {
-                await runBoxDirect(selectedBox.id);
+              onRun={async (body) => {
+                await runBoxDirect(selectedBox.id, body);
               }}
               onDelete={async () => {
                 await api.deleteBox(projectId, selectedBox.id);
@@ -826,6 +948,10 @@ export default function Studio() {
             <Assistant
               projectId={projectId}
               onClose={() => setAssistantOpen(false)}
+              onApplied={async () => {
+                const snap = await loadLive(projectId);
+                setInspect(snap);
+              }}
             />
           )}
         </aside>

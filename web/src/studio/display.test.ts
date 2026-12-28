@@ -7,8 +7,11 @@ import {
   cursorSeq,
   exactView,
   execTone,
+  formFieldValues,
   intermediaryDetail,
+  primaryContent,
   primaryReading,
+  proposalPlainLanguage,
   publicationLines,
   purposeOf,
   roleDetail,
@@ -48,6 +51,9 @@ describe("display helpers", () => {
     ).toBe("Offline");
     expect(
       attentionNote(box({ execution: { status: "failed", error: "bad number", summary: null } })),
+    ).toBe("bad number");
+    expect(
+      attentionNote(box({ execution: { status: "failed", error: "", summary: null } })),
     ).toBe("Needs attention");
   });
 
@@ -197,6 +203,112 @@ describe("display helpers", () => {
     expect(purposeOf("transform_data").label).toBe("Transform");
     expect(purposeOf("publish_files").label).toBe("Publish");
     expect(purposeOf("ai_prompt").label).toBe("AI");
+    expect(purposeOf("ai_search").label).toBe("Search");
+    expect(purposeOf("timer").label).toBe("Timer");
     expect(purposeOf("input_form").label).toBe("Form");
+  });
+
+  it("prefers value and last_good_value on error", () => {
+    const hourly = box({
+      name: "hourly_feed",
+      value: [
+        { hour: "10:00", temp_c: 15.4, wind_kmh: 14, rain_mm: 0 },
+        { hour: "11:00", temp_c: 16.8, wind_kmh: 12, rain_mm: 0 },
+      ],
+      last_good_value: [{ hour: "09:00", temp_c: 14.1, wind_kmh: 16, rain_mm: 0 }],
+    });
+    expect(primaryContent(hourly, [])).toEqual(hourly.value);
+    const failed = box({
+      execution: { status: "error", error: "network timeout", summary: null },
+      value: null,
+      last_good_value: [{ hour: "09:00", temp_c: 14.1, wind_kmh: 16, rain_mm: 0 }],
+      outputs: {},
+    });
+    expect(primaryContent(failed, [])).toEqual(failed.last_good_value);
+    expect(attentionNote(failed)).toMatch(/network/i);
+  });
+
+  it("renders hourly weather as a series sparkline surface", () => {
+    const feed = box({
+      name: "hourly_feed",
+      value: [
+        { hour: "08:00", temp_c: 13.2, wind_kmh: 18, rain_mm: 0 },
+        { hour: "09:00", temp_c: 14.1, wind_kmh: 16.5, rain_mm: 0 },
+        { hour: "10:00", temp_c: 15.4, wind_kmh: 14, rain_mm: 0 },
+      ],
+    });
+    const surface = boxSurface(feed, []);
+    expect(surface.kind).toBe("series");
+    if (surface.kind !== "series") return;
+    expect(surface.points).toHaveLength(3);
+    expect(surface.current).toContain("15.4");
+  });
+
+  it("renders allocation as bars and headlines as links", () => {
+    const alloc = box({
+      name: "allocation",
+      app_id: "transform_data",
+      value: [
+        { asset: "USD Cash", weight_pct: 35.4, value_usd: 25000 },
+        { asset: "Euro Reserve", weight_pct: 18.5, value_usd: 13043 },
+      ],
+    });
+    const bars = boxSurface(alloc, []);
+    expect(bars.kind).toBe("bars");
+
+    const picks = box({
+      name: "top_picks",
+      value: [
+        {
+          title: "Show HN: A tiny SQLite",
+          points: 312,
+          author: "sqlitefan",
+          url: "https://news.ycombinator.com/item?id=1",
+        },
+      ],
+    });
+    const links = boxSurface(picks, []);
+    expect(links.kind).toBe("links");
+  });
+
+  it("renders AI briefs as editorial prose, never raw JSON strings on the card", () => {
+    const brief = box({
+      name: "forecast_brief",
+      app_id: "ai_prompt",
+      value:
+        "Late morning into early afternoon is the calm window on the Big Sur coast.",
+    });
+    const surface = boxSurface(brief, []);
+    expect(surface.kind).toBe("prose");
+    if (surface.kind !== "prose") return;
+    expect(surface.text).toContain("Big Sur");
+    expect(surface.text.startsWith("{")).toBe(false);
+  });
+
+  it("reads input_form field values for Run payloads", () => {
+    const form = box({
+      name: "thresholds",
+      app_id: "input_form",
+      config: {
+        fields: [
+          { name: "location", type: "text" },
+          { name: "min_temp_c", type: "number" },
+        ],
+      },
+      value: { location: "Big Sur Coast", min_temp_c: 14 },
+    });
+    expect(formFieldValues(form)).toEqual({
+      location: "Big Sur Coast",
+      min_temp_c: 14,
+    });
+    const surface = boxSurface(form, []);
+    expect(surface.kind).toBe("form");
+  });
+
+  it("phrases proposals in plain language", () => {
+    expect(
+      proposalPlainLanguage("add_box", { name: "Intake", app_id: "input_form" }),
+    ).toBe('Add form “Intake”');
+    expect(proposalPlainLanguage("add_edge", {})).toBe("Connect boxes");
   });
 });
