@@ -4,11 +4,9 @@ import type { ThreadMessage } from "../api/types";
 
 export function Assistant({
   projectId,
-  open,
   onClose,
 }: {
   projectId: string;
-  open: boolean;
   onClose: () => void;
 }) {
   const [messages, setMessages] = useState<ThreadMessage[]>([]);
@@ -21,8 +19,9 @@ export function Assistant({
   const abort = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!open || !projectId) return;
+    if (!projectId) return;
     let cancelled = false;
+    setError("");
     (async () => {
       try {
         const threads = await api.threads(projectId);
@@ -43,13 +42,19 @@ export function Assistant({
       cancelled = true;
       abort.current?.abort();
     };
-  }, [open, projectId]);
+  }, [projectId]);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
-  }, [messages, streaming]);
+  }, [messages, streaming, error]);
 
-  if (!open) return null;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const send = async () => {
     const text = draft.trim();
@@ -109,30 +114,43 @@ export function Assistant({
   };
 
   return (
-    <aside className="assistant" aria-label="Assistant">
-      <div className="assistant-head">
-        <h2>Assistant</h2>
-        <button type="button" className="ghost-btn" onClick={onClose} style={{ boxShadow: "none", padding: "4px 8px" }}>
+    <div className="side-sheet-body" aria-label="Assistant">
+      <div className="side-sheet-head">
+        <div>
+          <span className="side-sheet-kicker">Thread</span>
+          <h2>Assistant</h2>
+        </div>
+        <button type="button" className="sheet-close" onClick={onClose}>
           Close
         </button>
       </div>
       <div className="assistant-thread" ref={scroller}>
         {!messages.length && !streaming && !error && (
-          <div className="assistant-empty">Ask about this project’s instruments and publications.</div>
+          <div className="assistant-empty">
+            Ask about this project’s instruments and publications.
+          </div>
         )}
         {messages.map((m) => (
-          <div key={m.id} className={`bubble ${m.role === "user" ? "user" : "assistant"}`}>
+          <div
+            key={m.id}
+            className={`bubble ${m.role === "user" ? "user" : "assistant"}`}
+          >
             <span className="role">{m.role}</span>
-            {m.content}
+            <div className="bubble-text">{m.content}</div>
           </div>
         ))}
         {streaming && (
           <div className="bubble assistant">
             <span className="role">assistant</span>
-            {streaming}
+            <div className="bubble-text">{streaming}</div>
           </div>
         )}
-        {error && <div className="bubble assistant" style={{ color: "var(--fail)" }}>{error}</div>}
+        {error && (
+          <div className="bubble error">
+            <span className="role">error</span>
+            <div className="bubble-text">{error}</div>
+          </div>
+        )}
       </div>
       <form
         className="assistant-compose"
@@ -152,6 +170,6 @@ export function Assistant({
           Send
         </button>
       </form>
-    </aside>
+    </div>
   );
 }

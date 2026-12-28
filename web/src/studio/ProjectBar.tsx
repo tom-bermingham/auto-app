@@ -47,7 +47,6 @@ export function ProjectSwitcher({
     <div className="project-switch" ref={root}>
       <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
         <span>{current?.name || "Projects"}</span>
-        {current && <span className="muted">{current.slug}</span>}
       </button>
       {open && (
         <div className="project-menu" role="menu">

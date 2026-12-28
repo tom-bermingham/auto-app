@@ -7,6 +7,23 @@ function seqOf(cursor: string): number {
   return m ? Number(m[1]) : 0;
 }
 
+function eventSummary(ev: HistoryEvent | undefined, fallback: string): string {
+  if (!ev) return fallback;
+  let msg = (ev.message || "").replace(/\s+/g, " ").trim();
+  if (!msg) {
+    msg = (ev.kind || "").replace(/[._]/g, " ").replace(/\s+/g, " ").trim();
+  }
+  // Prefer a short instrument-oriented summary when the engine error is long.
+  if (/non-numeric|offline/i.test(msg)) {
+    msg = "Convert failed";
+  } else if (/^Ran /i.test(msg)) {
+    /* keep */
+  } else if (ev.kind === "box.failed") {
+    msg = "Convert failed";
+  }
+  return msg ? `${ev.cursor} · ${msg}` : ev.cursor;
+}
+
 export function TimeRuler({
   events,
   liveCursor,
@@ -30,6 +47,7 @@ export function TimeRuler({
   const span = Math.max(1, maxSeq - minSeq);
   const viewSeq = seqOf(viewCursor || liveCursor);
   const isLive = !viewCursor || viewCursor === liveCursor;
+  const active = sorted.find((e) => e.seq === viewSeq) || sorted.find((e) => e.cursor === viewCursor);
 
   const xFor = (seq: number) => ((seq - minSeq) / span) * 100;
 
@@ -68,7 +86,9 @@ export function TimeRuler({
     <div className="ruler" aria-label="History ruler">
       <div className="ruler-meta">
         <span className="k">Cursor</span>
-        <span className="v mono">{viewCursor || liveCursor || "main@0"}</span>
+        <span className="v mono" title={eventSummary(active, viewCursor || liveCursor)}>
+          {eventSummary(active, viewCursor || liveCursor || "main@0")}
+        </span>
       </div>
       <div
         className="ruler-track"
@@ -82,16 +102,7 @@ export function TimeRuler({
           pick(e.clientX);
         }}
       >
-        <div className="ruler-ticks">
-          {majors.map((t) => (
-            <div
-              key={t.seq}
-              className="ruler-tick major"
-              style={{ left: `${xFor(t.seq)}%` }}
-            >
-              <span className="cap mono">{t.label}</span>
-            </div>
-          ))}
+        <div className="ruler-band">
           {sorted.map((ev) => (
             <div
               key={ev.seq}
@@ -104,6 +115,17 @@ export function TimeRuler({
             className="ruler-playhead"
             style={{ left: `${xFor(viewSeq)}%` }}
           />
+        </div>
+        <div className="ruler-labels">
+          {majors.map((t) => (
+            <div
+              key={t.seq}
+              className="ruler-label mono"
+              style={{ left: `${xFor(t.seq)}%` }}
+            >
+              {t.label}
+            </div>
+          ))}
         </div>
       </div>
       <div className="ruler-live">

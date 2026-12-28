@@ -39,7 +39,6 @@ await mkdir(OUT, { recursive: true });
 
 console.log("health", await api("/health"));
 
-// Fresh river-levels project via API, then drive UI
 const project = await api("/projects", "POST", {
   name: "River levels",
   example: "river-levels",
@@ -50,22 +49,15 @@ const snap0 = await api(`/projects/${project.id}/inspect`);
 const gauge = snap0.boxes.find((b) => b.name === "Gauge readings");
 if (!gauge) throw new Error("Gauge readings box missing");
 
-const run1 = await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
-console.log("run1 status", run1.execution?.status);
+await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
 const after1 = await api(`/projects/${project.id}/inspect`);
 if (!near(millM(after1), 0.92)) throw new Error(`expected 0.92 after run1, got ${millM(after1)}`);
 
-const run2 = await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
-console.log("run2 status", run2.execution?.status);
+await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
 const after2 = await api(`/projects/${project.id}/inspect`);
 if (!near(millM(after2), 0.92)) throw new Error(`expected publication 0.92 after offline, got ${millM(after2)}`);
-const convert = after2.boxes.find((b) => b.name === "Convert");
-if (convert?.execution?.status !== "failed") {
-  console.warn("Convert status after offline:", convert?.execution);
-}
 
-const run3 = await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
-console.log("run3 status", run3.execution?.status);
+await api(`/projects/${project.id}/boxes/${gauge.id}/run`, "POST", {});
 const after3 = await api(`/projects/${project.id}/inspect`);
 if (!near(millM(after3), 0.96)) throw new Error(`expected 0.96 after run3, got ${millM(after3)}`);
 
@@ -82,44 +74,58 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 await page.goto(BASE, { waitUntil: "networkidle" });
 await page.waitForSelector(".home-panel, .studio-stage");
 
-// Open existing project from home list (or create if needed)
-const listed = page.locator(".home-list button", { hasText: "River levels" }).first();
-if (await listed.count()) {
-  await listed.click();
+// Prefer the project we just seeded (match by opening home list item for this run).
+const listed = page.locator(".home-list button").filter({ hasText: "River levels" });
+const count = await listed.count();
+if (count > 0) {
+  await listed.nth(count - 1).click();
 } else {
   await page.getByRole("button", { name: /River levels/i }).first().click();
 }
 await page.waitForSelector(".node", { timeout: 15000 });
-await page.waitForTimeout(600);
+await page.waitForTimeout(700);
 
-// Main spatial studio view
+// Ensure clean live canvas (no sheet)
+await page.keyboard.press("Escape");
+await page.waitForTimeout(200);
+
 await page.screenshot({
   path: `${OUT}/studio-river-levels-live.png`,
   type: "png",
 });
 console.log("shot studio-river-levels-live.png");
 
-// Select River feed / Convert for inline editor
-const feed = page.locator(".node", { hasText: "River feed" }).first();
-await feed.click();
-await page.waitForSelector(".inline-editor", { timeout: 5000 });
-await page.waitForTimeout(300);
+// Project pill must not show random slug
+const pill = await page.locator(".project-switch > button").innerText();
+if (/river-levels-[a-f0-9]+/i.test(pill)) {
+  throw new Error(`project pill still shows slug: ${pill}`);
+}
+console.log("project pill:", pill.trim());
+
+// Inline / side sheet editor beside River feed
+await page.locator(".node", { hasText: "River feed" }).first().click();
+await page.waitForSelector(".side-sheet", { timeout: 5000 });
+await page.waitForTimeout(350);
+const sheetText = await page.locator(".side-sheet").innerText();
+if (/FETCH_DATA|PUBLISH_FILES|Project [a-f0-9]{8}/.test(sheetText)) {
+  throw new Error(`sheet copy unclean:\n${sheetText.slice(0, 400)}`);
+}
+if (!/Publish/i.test(sheetText)) throw new Error("expected clean Publish label");
+if (!/river\.json/i.test(sheetText) && !/0\.96/.test(sheetText)) {
+  throw new Error("expected publication content in outputs for publish box");
+}
+// Convert node must remain visible (not covered)
+const convert = page.locator(".node", { hasText: "Convert" }).first();
+await convert.waitFor({ state: "visible" });
 await page.screenshot({
   path: `${OUT}/studio-inline-editor.png`,
   type: "png",
 });
 console.log("shot studio-inline-editor.png");
 
-// Run gauge from inline editor on Gauge readings
-await page.locator(".node", { hasText: "Gauge readings" }).first().click();
-await page.waitForSelector(".inline-editor");
-const runBtn = page.locator(".inline-editor button.primary", { hasText: "Run" });
-if (await runBtn.count()) {
-  // already ran 3 times via API; just verify Run exists
-  console.log("inline Run control present");
-}
-
-// Scrub time ruler to failure cursor
+// Scrub to failure — close sheet first so DAG is fully visible
+await page.keyboard.press("Escape");
+await page.waitForTimeout(200);
 const failPct = (() => {
   const seqs = history.map((e) => e.seq);
   const min = Math.min(...seqs);
@@ -130,38 +136,41 @@ const track = page.locator(".ruler-track");
 const box = await track.boundingBox();
 if (!box) throw new Error("ruler track missing");
 await page.mouse.click(box.x + (box.width * failPct) / 100, box.y + box.height / 2);
-await page.waitForTimeout(800);
-// Verify historical publication still 0.92 on canvas
-const bodyText = await page.locator(".studio").innerText();
-if (!bodyText.includes("0.92")) {
-  console.warn("canvas text after scrub:\n", bodyText.slice(0, 500));
-}
+await page.waitForTimeout(900);
+const rulerMeta = await page.locator(".ruler-meta .v").innerText();
+console.log("ruler summary:", rulerMeta);
+if (!/main@\d+/.test(rulerMeta)) throw new Error("ruler missing cursor summary");
 await page.screenshot({
   path: `${OUT}/studio-time-ruler-scrub.png`,
   type: "png",
 });
 console.log("shot studio-time-ruler-scrub.png");
 
-// Return to live
 await page.getByRole("button", { name: "Live head" }).click();
-await page.waitForTimeout(500);
-
-// Assistant drawer
-await page.getByRole("button", { name: "Assistant" }).click();
-await page.waitForSelector(".assistant", { timeout: 5000 });
 await page.waitForTimeout(400);
-// Try sending a message (may error without OpenRouter key — still verifies SSE wiring)
+
+// Assistant sheet (exclusive — no box editor)
+await page.getByRole("button", { name: "Assistant" }).click();
+await page.waitForSelector(".side-sheet", { timeout: 5000 });
+await page.waitForTimeout(300);
+if (await page.locator(".side-sheet .side-sheet-kicker", { hasText: "Publish" }).count()) {
+  throw new Error("box editor still open with assistant");
+}
 const input = page.locator(".assistant-compose input");
 await input.fill("How high is Mill Bridge?");
 await page.locator(".assistant-compose button[type=submit]").click();
-await page.waitForTimeout(1500);
+await page.waitForTimeout(1600);
+const assist = await page.locator(".assistant-thread").innerText();
+if (/enRouter/.test(assist) && !/OpenRouter/.test(assist)) {
+  throw new Error(`assistant text clipped:\n${assist}`);
+}
+console.log("assistant thread sample:", assist.slice(0, 120));
 await page.screenshot({
   path: `${OUT}/studio-assistant.png`,
   type: "png",
 });
 console.log("shot studio-assistant.png");
 
-// Thread API sanity
 const thread = await api(`/projects/${project.id}/threads`, "POST", { title: "Ask" });
 console.log("thread", thread.id);
 

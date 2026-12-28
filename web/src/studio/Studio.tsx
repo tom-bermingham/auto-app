@@ -6,6 +6,7 @@ import {
   type Camera,
   fitCamera,
   panBy,
+  toScreen,
   toWorld,
   wheelZoomFactor,
   zoomAt,
@@ -25,6 +26,8 @@ import { InlineEditor } from "./InlineEditor";
 import { Brand, ProjectSwitcher } from "./ProjectBar";
 import { TimeRuler } from "./TimeRuler";
 
+const SHEET_W = 320;
+
 function edgePath(
   x1: number,
   y1: number,
@@ -33,6 +36,26 @@ function edgePath(
 ): string {
   const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+/** Nudge camera so a world-space box stays inside the visible stage. */
+function keepBoxInView(
+  cam: Camera,
+  box: { pos_x: number; pos_y: number },
+  vw: number,
+  vh: number,
+  pad = 48,
+): Camera {
+  const tl = toScreen(cam, box.pos_x, box.pos_y);
+  const br = toScreen(cam, box.pos_x + NODE_W, box.pos_y + NODE_H);
+  let dx = 0;
+  let dy = 0;
+  if (tl.x < pad) dx = pad - tl.x;
+  else if (br.x > vw - pad) dx = vw - pad - br.x;
+  if (tl.y < pad) dy = pad - tl.y;
+  else if (br.y > vh - pad) dy = vh - pad - br.y;
+  if (!dx && !dy) return cam;
+  return panBy(cam, dx, dy);
 }
 
 function notice(message: string) {
@@ -216,6 +239,31 @@ export default function Studio() {
     [inspect, selected],
   );
 
+  const sheetMode: "box" | "assistant" | null = assistantOpen
+    ? "assistant"
+    : selectedBox
+      ? "box"
+      : null;
+  const sheetOpen = sheetMode !== null;
+
+  const selectBox = useCallback(
+    (id: string) => {
+      setAssistantOpen(false);
+      setSelected(id);
+      const box = inspect?.boxes.find((b) => b.id === id);
+      if (!box) return;
+      // Stage will shrink by SHEET_W; pan so the box stays fully visible.
+      const vw = Math.max(320, viewport.w - SHEET_W);
+      setCamera((c) => keepBoxInView(c, box, vw, viewport.h));
+    },
+    [inspect, viewport.w, viewport.h],
+  );
+
+  const openAssistant = () => {
+    setSelected("");
+    setAssistantOpen(true);
+  };
+
   const createProject = async (example: "" | "river-levels") => {
     try {
       const p = await api.createProject({
@@ -266,9 +314,17 @@ export default function Studio() {
   const onPointerDownStage = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
-    if (target.closest(".node") || target.closest(".inline-editor") || target.closest(".add-menu")) return;
+    if (
+      target.closest(".node") ||
+      target.closest(".side-sheet") ||
+      target.closest(".add-menu")
+    )
+      return;
     setAddMenu(null);
-    if (!e.altKey) setSelected("");
+    if (!e.altKey) {
+      setSelected("");
+      setAssistantOpen(false);
+    }
     const rect = stageRef.current!.getBoundingClientRect();
     // Space or empty-canvas drag pans; double-click opens add menu.
     if (spaceDown.current || e.detail === 1) {
@@ -334,7 +390,7 @@ export default function Studio() {
     e.stopPropagation();
     const box = inspect?.boxes.find((b) => b.id === id);
     if (!box) return;
-    setSelected(id);
+    selectBox(id);
     setAddMenu(null);
     drag.current = {
       mode: "box",
@@ -385,7 +441,9 @@ export default function Studio() {
   }
 
   return (
-    <div className={`studio${isScrubbing ? " is-scrubbing" : ""}`}>
+    <div
+      className={`studio${isScrubbing ? " is-scrubbing" : ""}${sheetOpen ? " has-sheet" : ""}`}
+    >
       <div className="topbar">
         <Brand />
         <ProjectSwitcher
@@ -407,8 +465,11 @@ export default function Studio() {
         </div>
         <button
           type="button"
-          className={`ghost-btn${assistantOpen ? " is-on" : ""}`}
-          onClick={() => setAssistantOpen((v) => !v)}
+          className={`ghost-btn${sheetMode === "assistant" ? " is-on" : ""}`}
+          onClick={() => {
+            if (assistantOpen) setAssistantOpen(false);
+            else openAssistant();
+          }}
         >
           Assistant
         </button>
@@ -491,7 +552,7 @@ export default function Studio() {
                   onPointerDown={(e) => startBoxDrag(e, box.id)}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (!drag.current?.moved) setSelected(box.id);
+                    if (!drag.current?.moved) selectBox(box.id);
                   }}
                 >
                   <div className="node-port in" />
@@ -568,51 +629,52 @@ export default function Studio() {
         )}
       </div>
 
-      {selectedBox && inspect && (
-        <InlineEditor
-          projectId={projectId}
-          box={selectedBox}
-          inspect={inspect}
-          camera={camera}
-          viewport={{ w: viewport.w, h: viewport.h }}
-          readOnly={isScrubbing}
-          onClose={() => setSelected("")}
-          onPatch={async (body) => {
-            await api.patchBox(projectId, selectedBox.id, body);
-            const snap = await loadLive(projectId);
-            setInspect(snap);
-          }}
-          onRun={async () => {
-            await api.runBox(projectId, selectedBox.id);
-            const snap = await loadLive(projectId);
-            setInspect(snap);
-            const hist = await api.history(projectId);
-            setHistory(hist);
-          }}
-          onDelete={async () => {
-            await api.deleteBox(projectId, selectedBox.id);
-            setSelected("");
-            const snap = await loadLive(projectId);
-            setInspect(snap);
-          }}
-          onDeleteEdge={async (edgeId) => {
-            await api.deleteEdge(projectId, edgeId);
-            const snap = await loadLive(projectId);
-            setInspect(snap);
-          }}
-          onConnect={async (body) => {
-            await api.createEdge(projectId, body);
-            const snap = await loadLive(projectId);
-            setInspect(snap);
-          }}
-        />
+      {sheetOpen && (
+        <aside className="side-sheet" aria-label={sheetMode === "assistant" ? "Assistant" : "Box editor"}>
+          {sheetMode === "box" && selectedBox && inspect && (
+            <InlineEditor
+              box={selectedBox}
+              inspect={inspect}
+              readOnly={isScrubbing}
+              onClose={() => setSelected("")}
+              onPatch={async (body) => {
+                await api.patchBox(projectId, selectedBox.id, body);
+                const snap = await loadLive(projectId);
+                setInspect(snap);
+              }}
+              onRun={async () => {
+                await api.runBox(projectId, selectedBox.id);
+                const snap = await loadLive(projectId);
+                setInspect(snap);
+                const hist = await api.history(projectId);
+                setHistory(hist);
+              }}
+              onDelete={async () => {
+                await api.deleteBox(projectId, selectedBox.id);
+                setSelected("");
+                const snap = await loadLive(projectId);
+                setInspect(snap);
+              }}
+              onDeleteEdge={async (edgeId) => {
+                await api.deleteEdge(projectId, edgeId);
+                const snap = await loadLive(projectId);
+                setInspect(snap);
+              }}
+              onConnect={async (body) => {
+                await api.createEdge(projectId, body);
+                const snap = await loadLive(projectId);
+                setInspect(snap);
+              }}
+            />
+          )}
+          {sheetMode === "assistant" && (
+            <Assistant
+              projectId={projectId}
+              onClose={() => setAssistantOpen(false)}
+            />
+          )}
+        </aside>
       )}
-
-      <Assistant
-        projectId={projectId}
-        open={assistantOpen}
-        onClose={() => setAssistantOpen(false)}
-      />
 
       <TimeRuler
         events={history}
