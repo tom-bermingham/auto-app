@@ -1,14 +1,18 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 
-const target = "http://127.0.0.1:4200";
+const target = process.env.AUTO_PROXY || "http://127.0.0.1:8080";
+
 export default defineConfig({
-  build: { rollupOptions: { input: ["index.html", "bench.html"] } },
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+  },
   server: {
     proxy: {
       "/api": target,
-      "/ws": { target, ws: true },
-      "/p/": target,
-      "^/f/[^/]+/submit$": target,
     },
+  },
+  test: {
+    environment: "node",
   },
 });
