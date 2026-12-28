@@ -5,20 +5,28 @@ import {
   historySnapshotDiff,
   historySnapshotFields,
   humanizeFieldLabel,
+  mergeBoxHistoryEntries,
   shortTime,
   type ExactView,
 } from "./display";
+import { getSessionBoxHistory } from "./boxHistorySession";
 
 /** Complete, untruncated exact data — table, history, and raw JSON. */
 export function ExactDataModal({
   view,
   projectId,
   boxId,
+  valueFingerprint,
+  updatedAt,
   onClose,
 }: {
   view: ExactView;
   projectId: string;
   boxId: string;
+  /** Changes when the live box value changes — triggers history refetch. */
+  valueFingerprint?: string;
+  /** Publication / box clock — triggers history refetch on reactive updates. */
+  updatedAt?: number;
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<"table" | "history" | "json">(
@@ -49,10 +57,20 @@ export function ExactDataModal({
     void api
       .boxHistory(projectId, boxId, 25)
       .then((h) => {
-        if (!cancelled) setEntries(h.entries || []);
+        if (!cancelled) {
+          setEntries(
+            mergeBoxHistoryEntries(h.entries || [], getSessionBoxHistory(boxId)),
+          );
+        }
       })
       .catch((e) => {
-        if (!cancelled) setHistErr(e instanceof Error ? e.message : String(e));
+        if (!cancelled) {
+          const merged = mergeBoxHistoryEntries([], getSessionBoxHistory(boxId));
+          setEntries(merged);
+          if (!merged.length) {
+            setHistErr(e instanceof Error ? e.message : String(e));
+          }
+        }
       })
       .finally(() => {
         if (!cancelled) setHistLoading(false);
@@ -60,7 +78,7 @@ export function ExactDataModal({
     return () => {
       cancelled = true;
     };
-  }, [tab, projectId, boxId]);
+  }, [tab, projectId, boxId, valueFingerprint, updatedAt]);
 
   const countLabel =
     view.itemCount === 1 ? "1 item" : `${view.itemCount} items`;
