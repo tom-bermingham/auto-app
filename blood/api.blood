@@ -23,6 +23,8 @@ const GET_PROPOSAL: u32 = 19
 const SPA_ASSETS: u32 = 20
 const SPA_CATCHALL: u32 = 21
 const LIST_EXAMPLES: u32 = 22
+const DUPLICATE_BOX: u32 = 23
+const BOX_HISTORY: u32 = 24
 
 const HEARTBEAT_MS: u64 = 15_000
 const WEB_DIST: str = "web/dist"
@@ -115,17 +117,80 @@ priv fn create_box(req: http.Request, project_id: str) -> http.Response
     }
 }
 
+/// True when the patch only touches name/position (no config) — never mark downstream stale.
+priv fn is_pure_layout_patch(patch: auto.model.PatchBox) -> bool {
+    patch.config.is_none()
+}
+
+priv fn want_auto_propagate(req: http.Request, patch: auto.model.PatchBox) -> bool {
+    let q = query_param(req, "auto_propagate")
+    if q is .Some(text) {
+        let t = text.trim()
+        if t == "false" || t == "0" { return false }
+        if t == "true" || t == "1" { return true }
+    }
+    patch.auto_propagate ?? true
+}
+
 priv fn patch_box(req: http.Request, project_id: str, box_id: str) -> http.Response
     needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.PatchBox>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
     try {
         let _ = require_project(project_id)?
+        let layout_only = is_pure_layout_patch(draft)
+        let propagate = want_auto_propagate(req, draft) && !layout_only
         let .Some(node) = auto.store.patch_box(project_id, box_id, draft)? else {
             return refuse(404, "not_found", "box not found")
         }
-        let _ = auto.store.append_event(project_id, "box.patched", box_id, "Updated ${node.name}")?
-        http.Response.json(200, node)
+        if propagate {
+            let _ = auto.engine.propagate_on_edit(project_id, box_id)?
+        }
+        let updated = auto.store.get_box_node(project_id, box_id)? ?? node
+        let _ = auto.store.append_event(project_id, "box.patched", box_id, "Updated ${updated.name}")?
+        let inspect = auto.store.build_inspect(project_id)?
+        http.Response.json(200, auto.model.BoxMutationResult { box: updated, inspect })
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.engine.RunError { message } => refuse(400, "propagate_failed", message),
+        e => db_err(e),
+    }
+}
+
+priv fn duplicate_box(project_id: str, box_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
+{
+    try {
+        let _ = require_project(project_id)?
+        let node = auto.store.duplicate_box(project_id, box_id)?
+        let _ = auto.store.append_event(project_id, "box.created", node.id, "Duplicated ${node.name}")?
+        let inspect = auto.store.build_inspect(project_id)?
+        let _ = http.SseHub.publish(auto.store.project_topic(project_id), http.SseFrame {
+            event: "box.created",
+            id: node.id.clone(),
+            data: std.json.encode(node),
+        })
+        let _ = http.SseHub.publish(auto.store.project_topic(project_id), http.SseFrame {
+            event: "project.updated",
+            id: project_id.clone(),
+            data: std.json.encode(inspect),
+        })
+        http.Response.json(201, auto.model.BoxMutationResult { box: node, inspect })
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn box_history(req: http.Request, project_id: str, box_id: str) -> http.Response
+    needs { sql.Db, std.sys.Stdio }
+{
+    try {
+        let _ = require_project(project_id)?
+        let limit_text = query_param(req, "limit") ?? "25"
+        let limit = std.num.parse_i64(limit_text) catch { _ => 25 }
+        http.Response.json(200, auto.store.box_history(project_id, box_id, limit)?)
     } catch {
         auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
         e => db_err(e),
@@ -426,6 +491,8 @@ pub layer Api.Live: http.Exchange
         b.add(.Post, "/api/v2/projects/{id}/boxes", CREATE_BOX)?
         b.add(.Patch, "/api/v2/projects/{id}/boxes/{box_id}", PATCH_BOX)?
         b.add(.Delete, "/api/v2/projects/{id}/boxes/{box_id}", DELETE_BOX)?
+        b.add(.Post, "/api/v2/projects/{id}/boxes/{box_id}/duplicate", DUPLICATE_BOX)?
+        b.add(.Get, "/api/v2/projects/{id}/boxes/{box_id}/history", BOX_HISTORY)?
         b.add(.Post, "/api/v2/projects/{id}/edges", CREATE_EDGE)?
         b.add(.Delete, "/api/v2/projects/{id}/edges/{edge_id}", DELETE_EDGE)?
         b.add(.Post, "/api/v2/projects/{id}/boxes/{box_id}/run", RUN_BOX)?
@@ -462,6 +529,8 @@ pub layer Api.Live: http.Exchange
         let second = req.param(1) ?? ""
         if meta.route_id == PATCH_BOX { return .Reply(patch_box(req, id, second)) }
         if meta.route_id == DELETE_BOX { return .Reply(delete_box(id, second)) }
+        if meta.route_id == DUPLICATE_BOX { return .Reply(duplicate_box(id, second)) }
+        if meta.route_id == BOX_HISTORY { return .Reply(box_history(req, id, second)) }
         if meta.route_id == DELETE_EDGE { return .Reply(delete_edge(id, second)) }
         if meta.route_id == RUN_BOX { return .Reply(run_box(req, id, second)) }
         if meta.route_id == GET_THREAD { return .Reply(get_thread(id, second)) }
