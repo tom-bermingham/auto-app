@@ -162,6 +162,9 @@ test "coast-weather comfort_windows filters overnight hours" {
         let filter = (comfort.config.get("filter") catch { _ => .Null }).as_str() ?? ""
         assert filter.contains("hour >= \"07:00\"")
         assert filter.contains("hour <= \"20:00\"")
+        assert filter.contains("$$thresholds.min_temp_c")
+        assert filter.contains("$$thresholds.max_wind_kmh")
+        assert filter.contains("$$thresholds.max_rain_mm")
     }
 }
 
