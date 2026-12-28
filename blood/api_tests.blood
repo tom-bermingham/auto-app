@@ -944,11 +944,11 @@ test "milestone5 offline validate and check helpers" {
         }
         let issues = auto.spec.validate_spec(good)
         assert issues.is_empty()
-        let (inspect, ok) = auto.spec.check_spec_in_store(good)?
-        assert ok
+        let report = auto.spec.check_spec_in_store(good)?
+        assert report.ok
         let saw_skip = false
         let saw_ai = false
-        for b in inspect.boxes {
+        for b in report.inspect.boxes {
             if b.app_id == "fetch_data" {
                 assert b.execution.status == "skipped_offline"
                 saw_skip = true

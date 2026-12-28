@@ -1,6 +1,8 @@
-# AUTO Blood `/api/v2` contract (Milestone 5)
+# AUTO Blood `/api/v2` contract (Milestone 6)
 
 Blood package under `blood/`, pinned to toolchain **0.0.25**. No multi-user auth, vault crypto, capability links, or WebSockets. Projects start active. OpenRouter assistant turns stream over SSE without egress confirmation modals.
+
+Milestone 6 is **agent-ready deterministic**: loud transform failures (`unresolved_ref`, `invalid_expression`, `type_mismatch`), join/derive/aggregate/date math, project-scoped box ids, `auto help`, expanded `GET /api/v2/schema`, `blood/AGENTS.md`, canonical `config.display` enum + shape warnings, and CI acceptance specs under `blood/testdata/specs/`.
 
 Base URL: `http://127.0.0.1:$AUTO_PORT` (default `8080`). Database: `AUTO_DB` (default `auto.db`), SQLite WAL via `sql.sqlite`.
 

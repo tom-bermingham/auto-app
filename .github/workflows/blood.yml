@@ -56,6 +56,20 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood build -o /tmp/auto-blood
 
+      - name: Milestone 6 acceptance specs (validate + check)
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build -o /tmp/auto-blood
+          /tmp/auto-blood validate testdata/specs/bills-due-soon.json
+          /tmp/auto-blood check testdata/specs/bills-due-soon.json
+          /tmp/auto-blood validate testdata/specs/bike-commute-check.json
+          /tmp/auto-blood check testdata/specs/bike-commute-check.json
+          /tmp/auto-blood validate testdata/specs/price-watch.json
+          /tmp/auto-blood check testdata/specs/price-watch.json
+          /tmp/auto-blood help >/dev/null
+          /tmp/auto-blood --help >/dev/null
+          /tmp/auto-blood -h >/dev/null
+
   build-macos-arm64:
     runs-on: macos-14
     steps:

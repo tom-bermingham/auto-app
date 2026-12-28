@@ -234,12 +234,19 @@ pub struct SpecBox {
     pub x: Option<f64> = .None,
     pub y: Option<f64> = .None,
     pub fixture: std.json.Value = .Null,
+    /// Optional studio visual hint (merged into `config.display` on apply).
+    /// Allowed: auto | metric | list_total | hour_status | target_gauge | allocation | sparkline | table | prose
+    pub display: str = "",
 }
 
 @derive(std.Json, Eq, Show)
 pub struct SpecEdge {
     pub from: str,
     pub to: str,
+    /// Optional wire alias (defaults to source title/id on apply). Preserved on export for round-trips.
+    pub alias: str = "",
+    /// Optional upstream filename filter (e.g. `stations.json`). Preserved on export for round-trips.
+    pub filename: str = "",
 }
 
 @derive(std.Json, Eq, Show)
@@ -248,6 +255,25 @@ pub struct ProjectSpec {
     pub name: str = "",
     pub boxes: Vec<SpecBox> = [],
     pub edges: Vec<SpecEdge> = [],
+    /// Optional ISO date `YYYY-MM-DD` for deterministic `today()` / `days_until()` (also `AUTO_TODAY`).
+    pub today: str = "",
+}
+
+/// Soft warning from `auto check` (does not fail the exit code by itself).
+@derive(std.Json, Eq, Show)
+pub struct CheckWarning {
+    pub code: str,
+    pub message: str,
+    pub box: Option<str> = .None,
+    pub field: Option<str> = .None,
+}
+
+/// CLI / helper result for `auto check`.
+@derive(std.Json, Eq, Show)
+pub struct CheckReport {
+    pub ok: bool,
+    pub warnings: Vec<CheckWarning> = [],
+    pub inspect: Inspect,
 }
 
 @derive(std.Json, Eq, Show)

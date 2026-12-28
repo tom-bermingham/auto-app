@@ -49,7 +49,10 @@ pub fn outputs_with(files: std.json.Value, name: str, content: std.json.Value) -
 }
 
 /// Evaluate river-levels Convert, field access, and declarative filter/project/sort/limit.
-pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
     let expr = expression.trim()
     if expr == "." {
         return inputs.clone()
@@ -68,16 +71,23 @@ pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value fail
     if expr.starts_with("filter:") {
         return simple_filter(expr[7..expr.len()].clone(), inputs)?
     }
+    if is_aggregate_shorthand(expr) {
+        let rows = primary_array(inputs)?
+        return eval_aggregate_shorthand(expr, rows)?
+    }
     // Declarative comparison expression over an array input (or first nested array).
     if looks_like_filter_expr(expr) {
         let rows = primary_array(inputs)?
         return filter_rows_with(rows, expr, inputs)?
     }
-    fail run_err("unsupported transform expression")
+    fail coded_err("invalid_expression", "unknown or unsupported expression '${expr}' (AUTO grammar, not jq)")
 }
 
-/// Apply declarative pipeline: optional filter expression, field projection, sort, limit.
-pub fn transform_pipeline(config: std.json.Value, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+/// Apply declarative pipeline: join → derive → filter → project → sort → limit → aggregate.
+pub fn transform_pipeline(config: std.json.Value, inputs: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
     let mode = cfg_str(config, "mode", "")
     if mode == "fx_allocation" {
         return fx_allocation(config, inputs)?
@@ -86,16 +96,57 @@ pub fn transform_pipeline(config: std.json.Value, inputs: std.json.Value) -> std
     if !expr.is_empty() && (is_river_convert(expr) || expr == "." || expr.starts_with(".") || expr.starts_with("filter:")) {
         return transform(expr, inputs)?
     }
-    let rows = if !expr.is_empty() && looks_like_filter_expr(expr) {
-        filter_rows_with(primary_array(inputs)?, expr, inputs)?
-    } else {
-        let filter = cfg_str(config, "filter", "")
-        let base = primary_array(inputs)?
-        if filter.is_empty() { base } else { filter_rows_with(base, filter, inputs)? }
+    // Aggregate-only shorthand on expression (no row pipeline needed beyond primary array).
+    let has_filter = !(config.get("filter") catch { _ => .Null }).is_null()
+        && !cfg_str(config, "filter", "").is_empty()
+    let has_join = (config.get("join") catch { _ => .Null }).is_object()
+    let has_derive = (config.get("derive") catch { _ => .Null }).is_object()
+    let has_agg = (config.get("aggregate") catch { _ => .Null }).is_object()
+    if !expr.is_empty() && is_aggregate_shorthand(expr) && !has_filter && !has_join && !has_derive && !has_agg {
+        return transform(expr, inputs)?
     }
-    let projected = project_rows(rows, config)?
+    let rows = if has_join {
+        join_rows(config, inputs)?
+    } else {
+        primary_array(inputs)?
+    }
+    let derived = apply_derive(rows, config, inputs)?
+    let filtered = {
+        let filter = cfg_str(config, "filter", "")
+        let filter_expr = if !filter.is_empty() {
+            filter.clone()
+        } else if !expr.is_empty() && looks_like_filter_expr(expr) && !is_aggregate_shorthand(expr) {
+            expr.clone()
+        } else {
+            ""
+        }
+        if filter_expr.is_empty() { derived } else { filter_rows_with(derived, filter_expr, inputs)? }
+    }
+    let projected = project_rows(filtered, config)?
     let sorted = sort_rows(projected, config)?
-    limit_rows(sorted, config)?
+    let limited = limit_rows(sorted, config)?
+    if has_agg {
+        return apply_aggregate(limited, config)?
+    }
+    if !expr.is_empty() && is_aggregate_shorthand(expr) {
+        return eval_aggregate_shorthand(expr, limited)?
+    }
+    // Unknown non-filter expression must not silently pass rows through.
+    let unknown_expr = !expr.is_empty()
+        && !looks_like_filter_expr(expr)
+        && !is_aggregate_shorthand(expr)
+        && !is_river_convert(expr)
+        && expr != "."
+        && !expr.starts_with(".")
+        && !expr.starts_with("filter:")
+    if unknown_expr {
+        fail coded_err("invalid_expression", "unknown or unsupported expression '${expr}' (AUTO grammar, not jq)")
+    }
+    limited
+}
+
+priv fn coded_err(code: str, message: str) -> RunError {
+    run_err("${code}: ${message}")
 }
 
 /// Walk `path` (dot-separated) into `doc`. Columnar objects (parallel arrays) become row arrays;
@@ -283,6 +334,92 @@ priv fn looks_like_filter_expr(expr: str) -> bool {
     expr.contains("==") || expr.contains("!=") || expr.contains(">=") || expr.contains("<=") || expr.contains(">") || expr.contains("<")
 }
 
+priv fn is_aggregate_shorthand(expr: str) -> bool {
+    let e = expr.trim()
+    e == "count()" || e.starts_with("sum(") || e.starts_with("min(") || e.starts_with("max(") || e.starts_with("avg(") || e.starts_with("count(")
+}
+
+/// ISO `YYYY-MM-DD` for `today()` — `AUTO_TODAY` env wins, else wall-clock UTC date.
+pub fn today_iso() -> str needs { std.sys.Env, std.sys.Clock } {
+    let .Some(raw) = std.sys.Env.var("AUTO_TODAY") else {
+        return unix_ms_to_iso_date(auto.store.now_ms())
+    }
+    let t = raw.trim()
+    if looks_like_iso_date(t) { t.clone() } else { unix_ms_to_iso_date(auto.store.now_ms()) }
+}
+
+priv fn looks_like_iso_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    s.byte(4) == '-' && s.byte(7) == '-' 
+        && s.byte(0) >= '0' && s.byte(0) <= '9'
+        && s.byte(1) >= '0' && s.byte(1) <= '9'
+        && s.byte(2) >= '0' && s.byte(2) <= '9'
+        && s.byte(3) >= '0' && s.byte(3) <= '9'
+}
+
+priv fn unix_ms_to_iso_date(ms: i64) -> str {
+    // Civil date from Unix days (UTC), Howard Hinnant algorithm.
+    let days = if ms >= 0 { ms / 86_400_000 } else { (ms - 86_400_000 + 1) / 86_400_000 }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    "${pad4(year)}-${pad2(m)}-${pad2(d)}"
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000${n}" } else if n < 100 { "00${n}" } else if n < 1000 { "0${n}" } else { "${n}" }
+}
+
+priv fn parse_iso_date(s: str) -> Option<(i64, i64, i64)> {
+    let t = strip_quotes(s.trim())
+    if !looks_like_iso_date(t) { return .None }
+    let y = std.num.parse_i64(t[0..4].clone()) catch { _ => return .None }
+    let m = std.num.parse_i64(t[5..7].clone()) catch { _ => return .None }
+    let d = std.num.parse_i64(t[8..10].clone()) catch { _ => return .None }
+    .Some((y, m, d))
+}
+
+priv fn iso_to_unix_days(s: str) -> Option<i64> {
+    let .Some((y, m, d)) = parse_iso_date(s) else { return .None }
+    // Inverse of Howard Hinnant civil_from_days.
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = if year >= 0 { year / 400 } else { (year - 399) / 400 }
+    let yoe = year - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146097 + doe - 719468)
+}
+
+priv fn add_days_iso(iso: str, delta: i64) -> str fails { RunError } {
+    let .Some(days) = iso_to_unix_days(iso) else {
+        fail coded_err("invalid_expression", "invalid ISO date '${iso}'")
+    }
+    unix_ms_to_iso_date((days + delta) * 86_400_000)
+}
+
+priv fn days_until_iso(iso: str) -> i64 needs { std.sys.Env, std.sys.Clock } fails { RunError } {
+    let today = today_iso()
+    let .Some(target) = iso_to_unix_days(iso) else {
+        fail coded_err("type_mismatch", "days_until() expects YYYY-MM-DD, got '${iso}'")
+    }
+    let .Some(base) = iso_to_unix_days(today) else {
+        fail coded_err("invalid_expression", "invalid today() date '${today}'")
+    }
+    target - base
+}
+
 priv fn is_river_convert(expr: str) -> bool {
     expr.contains(".names[") && expr.contains("stations.json") && expr.contains("readings.json") && expr.contains(".cm / 100")
 }
@@ -446,20 +583,159 @@ priv fn dig_path(root: std.json.Value, path: str) -> Option<std.json.Value> {
     .Some(cur)
 }
 
+/// Strip every leading `$` so `$$thresholds.x` and `$thresholds.x` both resolve.
+priv fn strip_ref_sigils(raw: str) -> str {
+    let p = raw.trim()
+    loop {
+        if !p.starts_with("$") { break }
+        p = p[1..p.len()].clone()
+    }
+    p
+}
+
+priv fn slug_key(name: str) -> str {
+    let out = ""
+    let last_dash = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        let ok = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+        if ok {
+            out.push(std.text.from_utf8([lower]) ?? "-")
+            last_dash = false
+        } else if !last_dash {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    if out.ends_with("-") && out.len() > 0 {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        out.push(std.text.from_utf8([lower]) ?? "")
+    }
+    out
+}
+
+/// Resolve an inputs object key by exact, case-insensitive, or slug-normalized match.
+priv fn inputs_get_fuzzy(inputs: std.json.Value, head: str) -> Option<std.json.Value> {
+    if !inputs.is_object() { return .None }
+    let direct = inputs.get(head) catch { _ => {
+        let want_lower = lower_ascii(head)
+        let want_slug = slug_key(head)
+        let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let key = field.key_str()
+            if lower_ascii(key) == want_lower || slug_key(key) == want_slug {
+                return .Some(field.value.to_value())
+            }
+        }
+        return .None
+    }}
+    .Some(direct)
+}
+
+/// List upstream box keys and a sample of their fields for error messages.
+priv fn describe_upstream(inputs: std.json.Value) -> str {
+    if !inputs.is_object() { return "(no upstream boxes)" }
+    let parts: Vec<str> = []
+    let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+    let root = doc.root()
+    let it = root.fields()
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        let key = field.key_str()
+        let node = field.value.to_value()
+        let primary = if node.is_object() { primary_from_value_map(node) } else { node.clone() }
+        let fields: Vec<str> = []
+        if primary.is_object() {
+            let pdoc = std.json.Doc.parse(std.json.Value.encode(primary)) ?? std.json.Doc.new()
+            let proot = pdoc.root()
+            let pit = proot.fields()
+            loop {
+                let .Some(pf) = pit.next(proot) else { break }
+                fields.push(pf.key_str())
+                if fields.len() >= 8 { break }
+            }
+        } else if primary.is_array() && primary.len() > 0 {
+            let row = primary.at(0) catch { _ => .Null }
+            if row.is_object() {
+                let rdoc = std.json.Doc.parse(std.json.Value.encode(row)) ?? std.json.Doc.new()
+                let rroot = rdoc.root()
+                let rit = rroot.fields()
+                loop {
+                    let .Some(rf) = rit.next(rroot) else { break }
+                    fields.push(rf.key_str())
+                    if fields.len() >= 8 { break }
+                }
+            }
+        }
+        let field_list = if fields.is_empty() { "?" } else { std.text.join(fields, ", ") }
+        parts.push("${key}{${field_list}}")
+        if parts.len() >= 12 { break }
+    }
+    if parts.is_empty() { "(no upstream boxes)" } else { std.text.join(parts, "; ") }
+}
+
+priv fn closest_name_hint(want: str, inputs: std.json.Value) -> str {
+    if !inputs.is_object() { return "" }
+    let want_l = lower_ascii(want)
+    let best = ""
+    let best_score: i64 = 1_000_000
+    let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+    let root = doc.root()
+    let it = root.fields()
+    loop {
+        let .Some(field) = it.next(root) else { break }
+        let key = field.key_str()
+        let score = name_distance(want_l, lower_ascii(key))
+        if score < best_score {
+            best_score = score
+            best = key.clone()
+        }
+    }
+    if best.is_empty() || best_score > 4 { "" } else { " (did you mean '${best}'?)" }
+}
+
+priv fn name_distance(a: str, b: str) -> i64 {
+    // Cheap metric: length delta + mismatched prefix chars.
+    let la = a.len().to_i64()
+    let lb = b.len().to_i64()
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let mism: i64 = 0
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { mism += 1 }
+    }
+    let diff = if la > lb { la - lb } else { lb - la }
+    mism + diff
+}
+
 /// Resolve `$thresholds.min_temp_c` / `thresholds.min_temp_c` against wired upstream inputs.
 priv fn lookup_upstream_ref(path: str, inputs: std.json.Value) -> Option<std.json.Value> {
-    let raw = path.trim()
-    let p = if raw.starts_with("$") { raw[1..raw.len()].clone() } else { raw.clone() }
+    let p = strip_ref_sigils(path)
     if p.is_empty() || !inputs.is_object() { return .None }
     let parts = p.split(".")
-    if parts.len() < 2 { return .None }
+    if parts.len() < 1 { return .None }
     let head = parts[0].clone()
     let rest_parts: Vec<str> = []
     for i in 1..parts.len() {
         rest_parts.push(parts[i].clone())
     }
     let rest = std.text.join(rest_parts, ".")
-    let node = inputs.get(head) catch { _ => return .None }
+    let .Some(node) = inputs_get_fuzzy(inputs, head) else { return .None }
+    if rest.is_empty() {
+        return .Some(if node.is_object() { primary_from_value_map(node) } else { node.clone() })
+    }
     if dig_path(node, rest) is .Some(v) {
         return .Some(v)
     }
@@ -469,6 +745,23 @@ priv fn lookup_upstream_ref(path: str, inputs: std.json.Value) -> Option<std.jso
         return dig_path(primary, rest)
     }
     .None
+}
+
+priv fn require_upstream_ref(path: str, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    if lookup_upstream_ref(path, inputs) is .Some(v) {
+        return v
+    }
+    let p = strip_ref_sigils(path)
+    let head = {
+        let parts = p.split(".")
+        if parts.len() > 0 { parts[0].clone() } else { p.clone() }
+    }
+    let avail = describe_upstream(inputs)
+    let hint = closest_name_hint(head, inputs)
+    fail coded_err(
+        "unresolved_ref",
+        "unresolved ref '${path}'${hint}; available upstream: ${avail}",
+    )
 }
 
 /// First non-null value in an outputs/file map (local helper usable before primary_from_outputs).
@@ -486,7 +779,7 @@ priv fn primary_from_value_map(outputs: std.json.Value) -> std.json.Value {
     outputs.clone()
 }
 
-/// True when RHS looks like an upstream reference rather than a bare literal token.
+/// True when token looks like an upstream `$ref` / `box.field` reference.
 priv fn looks_like_upstream_ref(raw: str) -> bool {
     let t = raw.trim()
     if t.is_empty() { return false }
@@ -501,67 +794,208 @@ priv fn looks_like_upstream_ref(raw: str) -> bool {
     false
 }
 
-/// Rewrite an upstream RHS into a compare-friendly literal text (number or quoted string).
-priv fn resolve_rhs_text(raw: str, inputs: std.json.Value) -> str {
-    let t = raw.trim()
-    if !looks_like_upstream_ref(t) {
-        return t.clone()
-    }
-    let .Some(v) = lookup_upstream_ref(t, inputs) else { return t.clone() }
-    if v.as_f64() is .Some(n) {
-        return std.json.Value.encode(std.json.Value.from_f64(n))
-    }
-    if v.as_str() is .Some(s) {
-        return "\"$s\""
-    }
-    if v.is_bool() {
-        return if v.as_bool() ?? false { "true" } else { "false" }
-    }
+priv fn json_type_name(v: std.json.Value) -> str {
     if v.is_null() { return "null" }
-    std.json.Value.encode(v)
+    if v.is_bool() { return "bool" }
+    if v.as_f64() is .Some(_) { return "number" }
+    if v.as_str() is .Some(_) { return "string" }
+    if v.is_array() { return "array" }
+    if v.is_object() { return "object" }
+    "value"
 }
 
-priv fn eval_clause(row: std.json.Value, clause: str, inputs: std.json.Value) -> bool fails { RunError } {
+priv fn is_iso_date_value(v: std.json.Value) -> bool {
+    let .Some(s) = v.as_str() else { return false }
+    looks_like_iso_date(strip_quotes(s))
+}
+
+/// Evaluate a scalar expression against a row + upstream inputs.
+priv fn eval_value(row: std.json.Value, raw: str, inputs: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
+    let t = raw.trim()
+    if t.is_empty() { return .Null }
+    if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+        return .Str { value: strip_quotes(t) }
+    }
+    if t == "true" { return .Bool { value: true } }
+    if t == "false" { return .Bool { value: false } }
+    if t == "null" { return .Null }
+    if t == "today()" {
+        return .Str { value: today_iso() }
+    }
+    // today() + N / today() - N / today() + $ref
+    if t.starts_with("today()") {
+        let rest = t[7..t.len()].clone().trim()
+        if rest.is_empty() {
+            return .Str { value: today_iso() }
+        }
+        if rest.starts_with("+") || rest.starts_with("-") {
+            let sign: i64 = if rest.starts_with("-") { -1 } else { 1 }
+            let rhs = rest[1..rest.len()].clone().trim()
+            let delta_v = eval_value(row, rhs, inputs)?
+            let .Some(n) = delta_v.as_f64() else {
+                fail coded_err(
+                    "type_mismatch",
+                    "today() offset expects a number, got ${json_type_name(delta_v)} (${std.json.Value.encode(delta_v)})",
+                )
+            }
+            return .Str { value: add_days_iso(today_iso(), sign * n.to_i64())? }
+        }
+    }
+    if t.starts_with("days_until(") && t.ends_with(")") {
+        let inner = t[11..t.len() - 1].clone().trim()
+        let v = eval_value(row, inner, inputs)?
+        let .Some(s) = v.as_str() else {
+            fail coded_err(
+                "type_mismatch",
+                "days_until() expects a YYYY-MM-DD string, got ${json_type_name(v)}",
+            )
+        }
+        return std.json.Value.from_i64(days_until_iso(s)?)
+    }
+    // Arithmetic: a + b / a - b / a * b / a / b (single operator, no precedence nesting).
+    for op in ["+", "-", "*", "/"] {
+        // Skip unary/leading today() handlers already covered; avoid splitting function names.
+        if t.contains("today()") || t.contains("days_until(") { break }
+        let parts = split_top(t, op)
+        if parts.len() == 2 {
+            let left = eval_value(row, parts[0].clone(), inputs)?
+            let right = eval_value(row, parts[1].clone(), inputs)?
+            // Date ± number already handled for today(); if left is ISO date and op +/- number:
+            if (op == "+" || op == "-") && is_iso_date_value(left) {
+                let .Some(n) = right.as_f64() else {
+                    fail coded_err(
+                        "type_mismatch",
+                        "date ${op} expects a number, got ${json_type_name(right)}",
+                    )
+                }
+                let sign: i64 = if op == "-" { -1 } else { 1 }
+                let s = left.as_str() ?? ""
+                return .Str { value: add_days_iso(s, sign * n.to_i64())? }
+            }
+            let .Some(lv) = left.as_f64() else {
+                fail coded_err(
+                    "type_mismatch",
+                    "arithmetic ${op} got ${json_type_name(left)} and ${json_type_name(right)}",
+                )
+            }
+            let .Some(rv) = right.as_f64() else {
+                fail coded_err(
+                    "type_mismatch",
+                    "arithmetic ${op} got ${json_type_name(left)} and ${json_type_name(right)}",
+                )
+            }
+            let result = match op.clone() {
+                "+" => lv + rv,
+                "-" => lv - rv,
+                "*" => lv * rv,
+                "/" => {
+                    if rv == 0.0 { fail coded_err("invalid_expression", "division by zero") }
+                    lv / rv
+                },
+                _ => lv,
+            }
+            return std.json.Value.from_f64(result)
+        }
+    }
+    if looks_like_upstream_ref(t) || t.starts_with("$") {
+        return require_upstream_ref(t, inputs)?
+    }
+    // Bare identifier: row field first, then upstream single-segment ref,
+    // then unquoted string literal (legacy filters like `market == NYC`).
+    let from_row = row_field(row, t)
+    if !from_row.is_null() {
+        return from_row
+    }
+    let parsed = std.num.parse_f64(t) catch { _ => {
+        if t.contains(".") {
+            return require_upstream_ref(t, inputs)?
+        }
+        // Legacy bare tokens are string literals when they are not a row field.
+        return std.json.Value.Str { value: t.clone() }
+    }}
+    std.json.Value.from_f64(parsed)
+}
+
+priv fn compare_values_strict(left: std.json.Value, right: std.json.Value, op: str) -> bool fails { RunError } {
+    if op == "==" {
+        if left.is_null() && right.is_null() { return true }
+        if left.as_f64() is .Some(a) && right.as_f64() is .Some(b) {
+            return std.f64.abs(a - b) < 0.0000001
+        }
+        if left.as_str() is .Some(a) && right.as_str() is .Some(b) { return a == b }
+        if left.is_bool() && right.is_bool() { return (left.as_bool() ?? false) == (right.as_bool() ?? false) }
+        return std.json.Value.encode(left) == std.json.Value.encode(right)
+    }
+    if op == "!=" {
+        return !compare_values_strict(left, right, "==")?
+    }
+    // Ordered comparisons require compatible types.
+    if left.as_f64() is .Some(a) && right.as_f64() is .Some(b) {
+        return match op.clone() {
+            ">=" => a >= b,
+            "<=" => a <= b,
+            ">" => a > b,
+            "<" => a < b,
+            _ => false,
+        }
+    }
+    if left.as_str() is .Some(a) && right.as_str() is .Some(b) {
+        // ISO dates and plain strings compare lexicographically.
+        return match op.clone() {
+            ">=" => a >= b,
+            "<=" => a <= b,
+            ">" => a > b,
+            "<" => a < b,
+            _ => false,
+        }
+    }
+    fail coded_err(
+        "type_mismatch",
+        "cannot compare ${json_type_name(left)} (${std.json.Value.encode(left)}) ${op} ${json_type_name(right)} (${std.json.Value.encode(right)})",
+    )
+}
+
+priv fn eval_clause(row: std.json.Value, clause: str, inputs: std.json.Value) -> bool
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
     let c = clause.trim()
     if c.is_empty() { return true }
     let ops: Vec<str> = ["==", "!=", ">=", "<=", ">", "<"]
     for op in ops {
-        // Prefer longer ops first; list already ordered.
-        let parts = c.split(op)
+        let parts = split_top(c, op)
         if parts.len() == 2 {
-            let field = parts[0].clone().trim()
-            let raw = parts[1].clone().trim()
-            let resolved = resolve_rhs_text(raw, inputs)
-            let left = row_field(row, field)
-            return match op.clone() {
-                "==" => values_equal(left, resolved),
-                "!=" => !values_equal(left, resolved),
-                ">=" => (compare_ord(left, resolved) ?? return false) >= 0.0,
-                "<=" => (compare_ord(left, resolved) ?? return false) <= 0.0,
-                ">" => (compare_ord(left, resolved) ?? return false) > 0.0,
-                "<" => (compare_ord(left, resolved) ?? return false) < 0.0,
-                _ => false,
-            }
+            let left = eval_value(row, parts[0].clone().trim(), inputs)?
+            let right = eval_value(row, parts[1].clone().trim(), inputs)?
+            return compare_values_strict(left, right, op)?
         }
     }
-    fail run_err("bad filter clause '$c'")
+    // Bare boolean expression (e.g. derived flag / days_until(...) result).
+    let v = eval_value(row, c, inputs)?
+    if v.is_bool() { return v.as_bool() ?? false }
+    fail coded_err("invalid_expression", "bad filter clause '${c}'")
 }
 
-/// Split on top-level ` or ` / ` and ` (no nested paren support beyond one level of grouping).
-priv fn eval_filter(row: std.json.Value, expr: str, inputs: std.json.Value) -> bool fails { RunError } {
+/// Split on top-level ` or ` / ` and ` / `||` / `&&`.
+priv fn eval_filter(row: std.json.Value, expr: str, inputs: std.json.Value) -> bool
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
     let e = expr.trim()
     if e.starts_with("(") && e.ends_with(")") {
         return eval_filter(row, e[1..e.len() - 1].clone(), inputs)?
     }
-    // Split OR at top level.
-    let or_parts = split_top(e, " or ")
+    let or_parts = split_top_any(e, [" or ", "||"])
     if or_parts.len() > 1 {
         for part in or_parts {
             if eval_filter(row, part, inputs)? { return true }
         }
         return false
     }
-    let and_parts = split_top(e, " and ")
+    let and_parts = split_top_any(e, [" and ", "&&"])
     if and_parts.len() > 1 {
         for part in and_parts {
             if !eval_filter(row, part, inputs)? { return false }
@@ -569,6 +1003,15 @@ priv fn eval_filter(row: std.json.Value, expr: str, inputs: std.json.Value) -> b
         return true
     }
     eval_clause(row, e, inputs)?
+}
+
+priv fn split_top_any(text: str, seps: Vec<str>) -> Vec<str> {
+    // Try each separator; return the first that yields >1 parts at top level.
+    for sep in seps {
+        let parts = split_top(text, sep)
+        if parts.len() > 1 { return parts }
+    }
+    [text.clone()]
 }
 
 priv fn split_top(text: str, sep: str) -> Vec<str> {
@@ -604,12 +1047,18 @@ priv fn split_top(text: str, sep: str) -> Vec<str> {
     out
 }
 
-pub fn filter_rows(rows: std.json.Value, expr: str) -> std.json.Value fails { RunError } {
+pub fn filter_rows(rows: std.json.Value, expr: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
     filter_rows_with(rows, expr, empty_object())?
 }
 
 /// Filter rows with upstream box context so RHS can reference `$alias.field` / `alias.field`.
-pub fn filter_rows_with(rows: std.json.Value, expr: str, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+pub fn filter_rows_with(rows: std.json.Value, expr: str, inputs: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
     if !rows.is_array() { fail run_err("filter expects an array") }
     let items = std.buf.new<std.json.Value>()
     for i in 0..rows.len() {
@@ -619,6 +1068,292 @@ pub fn filter_rows_with(rows: std.json.Value, expr: str, inputs: std.json.Value)
         }
     }
     .List { items }
+}
+
+/// Key-join two upstream arrays: merge matched row fields.
+priv fn join_rows(config: std.json.Value, inputs: std.json.Value) -> std.json.Value fails { RunError } {
+    let join = config.get("join") catch { _ => fail coded_err("invalid_expression", "join config required") }
+    let on = cfg_str(join, "on", "")
+    if on.is_empty() {
+        fail coded_err("invalid_expression", "join.on is required")
+    }
+    let how = cfg_str(join, "how", "inner")
+    let (left_name, right_name) = default_join_aliases(join, inputs)?
+    let left_rows = primary_array_named(inputs, left_name)?
+    let right_rows = primary_array_named(inputs, right_name)?
+    if !left_rows.is_array() || !right_rows.is_array() {
+        fail run_err("join expects array inputs")
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..left_rows.len() {
+        let left = left_rows.at(i) catch { _ => fail run_err("bad left row") }
+        let lk = row_field(left, on)
+        let matched = false
+        for j in 0..right_rows.len() {
+            let right = right_rows.at(j) catch { _ => fail run_err("bad right row") }
+            let rk = row_field(right, on)
+            if json_keys_equal(lk, rk) {
+                items.push(merge_objects(left, right))
+                matched = true
+            }
+        }
+        if !matched && how == "left" {
+            items.push(left.clone())
+        }
+    }
+    .List { items }
+}
+
+priv fn default_join_aliases(join: std.json.Value, inputs: std.json.Value) -> (str, str) fails { RunError } {
+    let left = cfg_str(join, "left", "")
+    let right = cfg_str(join, "right", "")
+    if !left.is_empty() && !right.is_empty() {
+        return (left, right)
+    }
+    let names: Vec<str> = []
+    if inputs.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(inputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let key = field.key_str()
+            let v = field.value.to_value()
+            let has_array = if v.is_array() {
+                true
+            } else if v.is_object() {
+                primary_from_value_map(v).is_array()
+            } else {
+                false
+            }
+            if has_array && !names.contains(key) {
+                names.push(key.clone())
+            }
+            if names.len() >= 2 && left.is_empty() && right.is_empty() { break }
+        }
+    }
+    let l = if left.is_empty() {
+        if names.len() < 1 { fail coded_err("invalid_expression", "join needs two upstream array boxes") }
+        names[0].clone()
+    } else { left.clone() }
+    let r = if right.is_empty() {
+        if names.len() < 2 { fail coded_err("invalid_expression", "join needs two upstream array boxes") }
+        // Prefer a name different from left.
+        let pick = names[1].clone()
+        if pick == l && names.len() > 2 { names[2].clone() } else { pick }
+    } else { right.clone() }
+    (l, r)
+}
+
+priv fn json_keys_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_str() is .Some(as_) && b.as_str() is .Some(bs) { return as_ == bs }
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return std.f64.abs(x - y) < 0.0000001 }
+    std.json.Value.encode(a) == std.json.Value.encode(b)
+}
+
+priv fn merge_objects(left: std.json.Value, right: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if left.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(left)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            obj.push(field.key_str(), field.value.to_value())
+        }
+    }
+    if right.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(right)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            obj.push(field.key_str(), field.value.to_value())
+        }
+    }
+    obj.finish()
+}
+
+priv fn apply_derive(rows: std.json.Value, config: std.json.Value, inputs: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock }
+    fails { RunError }
+{
+    let derive = config.get("derive") catch { _ => return rows.clone() }
+    if !derive.is_object() { return rows.clone() }
+    if !rows.is_array() { fail run_err("derive expects an array") }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { _ => fail run_err("bad row") }
+        let obj = std.json.object()
+        if row.is_object() {
+            let doc = std.json.Doc.parse(std.json.Value.encode(row)) ?? std.json.Doc.new()
+            let root = doc.root()
+            let it = root.fields()
+            loop {
+                let .Some(field) = it.next(root) else { break }
+                obj.push(field.key_str(), field.value.to_value())
+            }
+        }
+        let ddoc = std.json.Doc.parse(std.json.Value.encode(derive)) ?? std.json.Doc.new()
+        let droot = ddoc.root()
+        let dit = droot.fields()
+        loop {
+            let .Some(field) = dit.next(droot) else { break }
+            let col = field.key_str()
+            let expr = (field.value.to_value().as_str()) ?? std.json.Value.encode(field.value.to_value())
+            // Boolean predicates vs scalar expressions.
+            let val: std.json.Value = if looks_like_filter_expr(expr) || expr.contains("&&") || expr.contains("||")
+                || expr.contains(" and ") || expr.contains(" or ")
+            {
+                std.json.Value.Bool { value: eval_filter(row, expr, inputs)? }
+            } else {
+                eval_value(row, expr, inputs)?
+            }
+            obj.push(col, val)
+        }
+        items.push(obj.finish())
+    }
+    .List { items }
+}
+
+priv fn apply_aggregate(rows: std.json.Value, config: std.json.Value) -> std.json.Value fails { RunError } {
+    let agg = config.get("aggregate") catch { _ => fail coded_err("invalid_expression", "aggregate required") }
+    let op = cfg_str(agg, "op", "")
+    let field = cfg_str(agg, "field", "")
+    let as_name = cfg_str(agg, "as", if op == "count" { "count" } else { "total" })
+    let group_by = cfg_str(agg, "group_by", "")
+    if op.is_empty() {
+        fail coded_err("invalid_expression", "aggregate.op is required")
+    }
+    if !rows.is_array() { fail run_err("aggregate expects an array") }
+    if group_by.is_empty() {
+        let value = aggregate_op(rows, op, field)?
+        let obj = std.json.object()
+        obj.push(as_name, value)
+        obj.push("count", std.json.Value.from_i64(rows.len().to_i64()))
+        return obj.finish()
+    }
+    // Grouped aggregate → array of {group_by, as_name, count}.
+    let groups: Vec<str> = []
+    let grouped: Map<str, std.json.Value> = Map.new()
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { _ => fail run_err("bad row") }
+        let key = std.json.Value.encode(row_field(row, group_by))
+        let existing = grouped.lookup(key) ?? .List { items: std.buf.new<std.json.Value>() }
+        let items = std.buf.new<std.json.Value>()
+        if existing.is_array() {
+            for j in 0..existing.len() {
+                let prev = existing.at(j) catch { _ => continue }
+                items.push(prev.clone())
+            }
+        }
+        items.push(row.clone())
+        if !grouped.contains(key) {
+            groups.push(key.clone())
+        }
+        grouped.insert(key.clone(), .List { items })
+    }
+    let out = std.buf.new<std.json.Value>()
+    for key in groups {
+        let list = grouped.lookup(key) ?? .List { items: std.buf.new<std.json.Value>() }
+        let obj = std.json.object()
+        let gval = std.json.Value.parse(key) ?? .Str { value: key.clone() }
+        obj.push(group_by.clone(), gval)
+        obj.push(as_name.clone(), aggregate_op(list, op, field)?)
+        obj.push("count", std.json.Value.from_i64(list.len().to_i64()))
+        out.push(obj.finish())
+    }
+    .List { items: out }
+}
+
+priv fn aggregate_op(rows: std.json.Value, op: str, field: str) -> std.json.Value fails { RunError } {
+    if !rows.is_array() { fail run_err("aggregate expects an array") }
+    if op == "count" {
+        return std.json.Value.from_i64(rows.len().to_i64())
+    }
+    if field.is_empty() {
+        fail coded_err("invalid_expression", "aggregate.field is required for ${op}")
+    }
+    let nums: Vec<f64> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { _ => fail run_err("bad row") }
+        let v = row_field(row, field)
+        let .Some(n) = v.as_f64() else {
+            fail coded_err(
+                "type_mismatch",
+                "aggregate ${op}(${field}) expects numeric field, got ${json_type_name(v)}",
+            )
+        }
+        nums.push(n)
+    }
+    if nums.is_empty() {
+        return std.json.Value.from_f64(0.0)
+    }
+    match op.clone() {
+        "sum" => {
+            let s = 0.0
+            for n in nums { s += n }
+            std.json.Value.from_f64(s)
+        },
+        "min" => {
+            let m = nums[0]
+            for n in nums { if n < m { m = n } }
+            std.json.Value.from_f64(m)
+        },
+        "max" => {
+            let m = nums[0]
+            for n in nums { if n > m { m = n } }
+            std.json.Value.from_f64(m)
+        },
+        "avg" => {
+            let s = 0.0
+            for n in nums { s += n }
+            std.json.Value.from_f64(s / nums.len().to_f64())
+        },
+        other => fail coded_err("invalid_expression", "unsupported aggregate op '${other}'"),
+    }
+}
+
+priv fn eval_aggregate_shorthand(expr: str, rows: std.json.Value) -> std.json.Value fails { RunError } {
+    let e = expr.trim()
+    if e == "count()" || e == "count(*)" {
+        let obj = std.json.object()
+        obj.push("count", std.json.Value.from_i64(rows.len().to_i64()))
+        obj.push("total", std.json.Value.from_i64(rows.len().to_i64()))
+        return obj.finish()
+    }
+    let op = ""
+    let field = ""
+    if e.starts_with("sum(") && e.ends_with(")") {
+        op = "sum"
+        field = e[4..e.len() - 1].clone().trim()
+    } else if e.starts_with("min(") && e.ends_with(")") {
+        op = "min"
+        field = e[4..e.len() - 1].clone().trim()
+    } else if e.starts_with("max(") && e.ends_with(")") {
+        op = "max"
+        field = e[4..e.len() - 1].clone().trim()
+    } else if e.starts_with("avg(") && e.ends_with(")") {
+        op = "avg"
+        field = e[4..e.len() - 1].clone().trim()
+    } else if e.starts_with("count(") && e.ends_with(")") {
+        op = "count"
+        field = e[6..e.len() - 1].clone().trim()
+    } else {
+        fail coded_err("invalid_expression", "unknown aggregate expression '${e}'")
+    }
+    let as_name = if op == "count" { "count" } else { "total" }
+    let value = if op == "count" {
+        std.json.Value.from_i64(rows.len().to_i64())
+    } else {
+        aggregate_op(rows, op, field)?
+    }
+    let obj = std.json.object()
+    obj.push(as_name, value)
+    if as_name != "count" {
+        obj.push("count", std.json.Value.from_i64(rows.len().to_i64()))
+    }
+    obj.finish()
 }
 
 priv fn project_rows(rows: std.json.Value, config: std.json.Value) -> std.json.Value fails { RunError } {
@@ -723,14 +1458,20 @@ priv fn collection_inputs(project_id: str, box_id: str) -> std.json.Value
         if e.dst_box_id != box_id { continue }
         let .Some(src) = auto.store.box_state(project_id, e.src_box_id)? else { continue }
         let file_map = if src.outputs.is_object() { src.outputs.clone() } else { empty_object() }
-        if !e.filename.is_empty() {
+        let payload = if !e.filename.is_empty() {
             let one = std.json.object()
             let content = file_map.get(e.filename) catch { _ => .Null }
             one.push(e.filename.clone(), content)
-            root.push(e.alias.clone(), one.finish())
+            one.finish()
         } else {
-            root.push(e.alias.clone(), file_map)
+            file_map
         }
+        // Index under edge alias, source box id, and source title/name so `$ref` resolves all three.
+        if !e.alias.is_empty() { root.push(e.alias.clone(), payload.clone()) }
+        if !src.id.is_empty() { root.push(src.id.clone(), payload.clone()) }
+        if !src.name.is_empty() { root.push(src.name.clone(), payload.clone()) }
+        let slug = slug_key(src.name)
+        if !slug.is_empty() { root.push(slug, payload.clone()) }
     }
     root.finish()
 }
@@ -834,7 +1575,10 @@ priv fn run_fetch_fixture(project_id: str, state: auto.store.BoxState) -> std.js
     outputs
 }
 
-priv fn run_transform(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
+priv fn run_transform(project_id: str, state: auto.store.BoxState)
+    needs { sql.Db, std.sys.Env, std.sys.Clock }
+    fails { sql.Error, RunError }
+{
     let inputs = collection_inputs(project_id, state.id)?
     let result = transform_pipeline(state.config, inputs)?
     let filename = cfg_str(state.config, "output_filename", "output.json")
@@ -900,6 +1644,14 @@ priv fn split_run_error(message: str) -> (str, str) {
     let prefix = "$AI_NOT_CONFIGURED: "
     if message.starts_with(prefix) {
         return (AI_NOT_CONFIGURED.clone(), message[prefix.len()..message.len()].clone())
+    }
+    // Structured engine codes: `unresolved_ref: ...`, `type_mismatch: ...`, `invalid_expression: ...`
+    let codes: Vec<str> = ["unresolved_ref", "type_mismatch", "invalid_expression", "ai_not_configured"]
+    for code in codes {
+        let p = "${code}: "
+        if message.starts_with(p) {
+            return (code.clone(), message[p.len()..message.len()].clone())
+        }
     }
     ("", message.clone())
 }
@@ -1074,7 +1826,12 @@ pub fn parse_run_payload(payload: std.json.Value) -> (bool, std.json.Value) {
 }
 
 priv fn error_status_for(app: str) -> str {
-    if app == "fetch_data" || app == "ai_prompt" || app == "ai_search" { "error" } else { "failed" }
+    // Loud deterministic failures (including transform) use "error" so `auto check` exits non-zero.
+    if app == "fetch_data" || app == "ai_prompt" || app == "ai_search" || app == "transform_data" {
+        "error"
+    } else {
+        "failed"
+    }
 }
 
 priv fn mark_run_error(project_id: str, id: str, app: str, message: str)
@@ -1277,7 +2034,7 @@ priv fn recompute_table(project_id: str, state: auto.store.BoxState)
 
 /// Recompute a local/pure box from its config + upstream snapshots (no network).
 pub fn recompute_local(project_id: str, box_id: str)
-    needs { sql.Db, std.sys.Clock }
+    needs { sql.Db, std.sys.Clock, std.sys.Env }
     fails { sql.Error, RunError, auto.model.Error }
 {
     let .Some(state) = auto.store.box_state(project_id, box_id)? else {
@@ -1299,8 +2056,10 @@ priv fn emit_box_updated_quiet(project_id: str, box_id: str) needs { sql.Db, htt
 
 /// After a config edit: recompute local boxes immediately; mark external dependents stale
 /// while preserving their value / last_good_value. Pure position/title edits should not call this.
+/// When a downstream `transform_data` (or other local) value changes, append a deduped history
+/// snapshot so per-box History can show deltas like `6 → 2 rows`.
 pub fn propagate_on_edit(project_id: str, box_id: str) -> auto.model.BoxNode
-    needs { sql.Db, std.sys.Clock, http.SseHub }
+    needs { sql.Db, std.sys.Clock, std.sys.Env, http.SseHub }
     fails { sql.Error, RunError, auto.model.Error }
 {
     let .Some(root) = auto.store.box_state(project_id, box_id)? else {
@@ -1328,6 +2087,12 @@ pub fn propagate_on_edit(project_id: str, box_id: str) -> auto.model.BoxNode
         i += 1
         let .Some(state) = auto.store.box_state(project_id, id)? else { continue }
         if is_local_app(state.app_id) {
+            let before_val: std.json.Value = if auto.store.get_box_node(project_id, id)? is .Some(node) {
+                node.value.clone()
+            } else {
+                std.json.Value.Null
+            }
+            let app = state.app_id.clone()
             let _ = try {
                 recompute_local(project_id, id)?
                 true
@@ -1340,6 +2105,15 @@ pub fn propagate_on_edit(project_id: str, box_id: str) -> auto.model.BoxNode
                 other => fail other,
             }
             emit_box_updated_quiet(project_id, id)?
+            // Deduped history snapshot for changed downstream transforms (and other locals).
+            if app == "transform_data" || app == "publish_files" {
+                let _ = auto.store.append_box_snapshot_if_changed(
+                    project_id,
+                    id,
+                    "box.recomputed",
+                    .Some(before_val),
+                )?
+            }
             let next = downstream(project_id, id)?
             for dest in next {
                 if !queue.contains(dest) {
