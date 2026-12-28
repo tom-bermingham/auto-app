@@ -1,4 +1,4 @@
-/** Types matching blood/CONTRACT.md Milestone 3. */
+/** Types matching blood/CONTRACT.md Milestone 4. */
 
 /** Health payload — AI flags optional until Blood always ships them. */
 export type HealthStatus = {
@@ -45,6 +45,11 @@ export type BoxNode = {
   value?: unknown;
   /** Last successful primary value — preserved across errors. */
   last_good_value?: unknown;
+  /**
+   * True when an upstream edit made this box out of date without refreshing.
+   * value / last_good_value are strictly preserved — never blank on upstream change.
+   */
+  stale?: boolean;
 };
 
 export type Edge = {
@@ -73,6 +78,26 @@ export type Inspect = {
 export type RunResult = {
   run: BoxNode;
   inspect: Inspect;
+};
+
+/** Response for PATCH .../boxes/{box_id} and POST .../boxes/{box_id}/duplicate. */
+export type BoxMutationResult = {
+  box: BoxNode;
+  inspect: Inspect;
+};
+
+/** One snapshot from GET .../boxes/{box_id}/history. */
+export type BoxHistoryEntry = {
+  seq: number;
+  timestamp: number;
+  status: string;
+  value?: unknown;
+  error?: string;
+};
+
+export type BoxHistory = {
+  box_id: string;
+  entries: BoxHistoryEntry[];
 };
 
 export type HistoryEvent = {
@@ -154,6 +179,8 @@ export type PatchBoxBody = {
   pos_x?: number;
   pos_y?: number;
   config?: Record<string, unknown>;
+  /** When false, skip reactive downstream propagation. Defaults to true. */
+  auto_propagate?: boolean;
 };
 
 export type CreateEdgeBody = {

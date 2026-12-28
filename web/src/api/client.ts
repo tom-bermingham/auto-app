@@ -1,4 +1,6 @@
 import type {
+  BoxHistory,
+  BoxMutationResult,
   BoxNode,
   CreateBoxBody,
   CreateEdgeBody,
@@ -75,6 +77,18 @@ export function isRunResult(v: unknown): v is RunResult {
   );
 }
 
+/** True when PATCH/duplicate returned `{ box, inspect }`. */
+export function isBoxMutationResult(v: unknown): v is BoxMutationResult {
+  return (
+    !!v &&
+    typeof v === "object" &&
+    "box" in v &&
+    "inspect" in v &&
+    !!(v as BoxMutationResult).box &&
+    !!(v as BoxMutationResult).inspect
+  );
+}
+
 export const api = {
   health: () => request<HealthStatus>("/health"),
   examples: () => request<ExamplesResponse>("/examples"),
@@ -87,19 +101,28 @@ export const api = {
     ),
   createBox: (id: string, body: CreateBoxBody) =>
     request<BoxNode>(`/projects/${id}/boxes`, "POST", body),
+  /** Milestone 4 returns `{ box, inspect }`; older shapes may return a bare box. */
   patchBox: (id: string, boxId: string, body: PatchBoxBody) =>
-    request<BoxNode>(`/projects/${id}/boxes/${boxId}`, "PATCH", body),
+    request<BoxMutationResult | BoxNode>(`/projects/${id}/boxes/${boxId}`, "PATCH", body),
   deleteBox: (id: string, boxId: string) =>
     request<void>(`/projects/${id}/boxes/${boxId}`, "DELETE"),
   /** Milestone 3 returns `{ run, inspect }`; older shapes may return a bare box. */
   runBox: (id: string, boxId: string, body: Record<string, unknown> = { propagate: true }) =>
     request<RunResult | BoxNode>(`/projects/${id}/boxes/${boxId}/run`, "POST", body),
+  /** Clone a box with upstream wires; response `{ box, inspect }`. */
+  duplicateBox: (id: string, boxId: string) =>
+    request<BoxMutationResult>(`/projects/${id}/boxes/${boxId}/duplicate`, "POST", {}),
   createEdge: (id: string, body: CreateEdgeBody) =>
     request<Edge>(`/projects/${id}/edges`, "POST", body),
   deleteEdge: (id: string, edgeId: string) =>
     request<void>(`/projects/${id}/edges/${edgeId}`, "DELETE"),
   history: (id: string) =>
     request<HistoryEvent[]>(`/projects/${id}/history`),
+  /** Newest-first snapshots of what this individual box held. */
+  boxHistory: (id: string, boxId: string, limit = 25) =>
+    request<BoxHistory>(
+      `/projects/${id}/boxes/${boxId}/history?limit=${encodeURIComponent(String(limit))}`,
+    ),
   threads: (id: string) => request<Thread[]>(`/projects/${id}/threads`),
   createThread: (id: string, title: string) =>
     request<Thread>(`/projects/${id}/threads`, "POST", { title }),
@@ -165,6 +188,8 @@ export async function readSse(
 export type ProjectLiveFrame =
   | { type: "event"; event: HistoryEvent }
   | { type: "box.updated"; box: BoxNode }
+  | { type: "box.created"; box: BoxNode }
+  | { type: "project.updated"; inspect: Inspect }
   | { type: "run.finished"; result: RunResult };
 
 /** Open project event stream: GET .../events?after={seq} */
@@ -190,6 +215,13 @@ export function openProjectEvents(
             onFrame({ type: "event", event: JSON.parse(frame.data) as HistoryEvent });
           } else if (frame.event === "box.updated") {
             onFrame({ type: "box.updated", box: JSON.parse(frame.data) as BoxNode });
+          } else if (frame.event === "box.created") {
+            onFrame({ type: "box.created", box: JSON.parse(frame.data) as BoxNode });
+          } else if (frame.event === "project.updated") {
+            onFrame({
+              type: "project.updated",
+              inspect: JSON.parse(frame.data) as Inspect,
+            });
           } else if (frame.event === "run.finished") {
             onFrame({ type: "run.finished", result: JSON.parse(frame.data) as RunResult });
           }

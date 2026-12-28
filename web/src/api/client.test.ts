@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isRunResult, parseSseBlock } from "./client";
+import { isBoxMutationResult, isRunResult, parseSseBlock } from "./client";
 import { aiConfiguredFromHealth } from "./types";
 
 describe("aiConfiguredFromHealth", () => {
@@ -67,5 +67,23 @@ describe("isRunResult", () => {
       }),
     ).toBe(true);
     expect(isRunResult({ id: "b", name: "thresholds" })).toBe(false);
+  });
+});
+
+describe("isBoxMutationResult", () => {
+  it("detects Milestone 4 patch/duplicate envelope", () => {
+    expect(
+      isBoxMutationResult({
+        box: { id: "b" },
+        inspect: { boxes: [] },
+      }),
+    ).toBe(true);
+    expect(isBoxMutationResult({ id: "b", name: "thresholds" })).toBe(false);
+    expect(
+      isBoxMutationResult({
+        run: { id: "b" },
+        inspect: { boxes: [] },
+      }),
+    ).toBe(false);
   });
 });
