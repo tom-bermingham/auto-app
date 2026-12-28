@@ -1,10 +1,10 @@
-# AUTO Blood `/api/v2` contract (Milestone 4)
+# AUTO Blood `/api/v2` contract (Milestone 5)
 
 Blood package under `blood/`, pinned to toolchain **0.0.25**. No multi-user auth, vault crypto, capability links, or WebSockets. Projects start active. OpenRouter assistant turns stream over SSE without egress confirmation modals.
 
 Base URL: `http://127.0.0.1:$AUTO_PORT` (default `8080`). Database: `AUTO_DB` (default `auto.db`), SQLite WAL via `sql.sqlite`.
 
-Milestone 4 is **additive** on Milestone 3: reactive auto-propagation on box edit with `stale`, one-click duplicate, and per-box history. Design principle: *Your data and the steps that shape it live in the same place. Every box shows what it holds right now, so you change something and watch what happens.* A box must **never** go blank when an upstream box changes.
+Milestone 5 is **additive** on Milestone 4: strict field-specific API validation, atomic one-file `GET/PUT …/spec`, offline `auto validate` / `auto check` CLI, upstream form references in `transform_data` filters, and agent schema. Design principle: *Make AUTO so strict, deterministic, and single-file-friendly that an AI agent chooses AUTO over writing a script + HTML frontend.* A box must **never** go blank when an upstream box changes.
 
 ## Examples
 
@@ -109,7 +109,59 @@ Response `201`: project object `{ id, name, slug, brief, created_at_ms }`.
 
 `stale` is `true` when an upstream edit made this box out of date without refreshing it (external / paid tools). Existing `value` and `last_good_value` are **strictly preserved** — a box never goes blank on upstream change. After a successful `POST .../boxes/{box_id}/run` (or full project run that refreshes it), `stale` clears to `false`.
 
+Inspect (and run results that embed inspect) also include additive summaries:
+
+```json
+{
+  "errors": [{ "box_id": "...", "error": "..." }],
+  "stale": ["..."]
+}
+```
+
 `?at=main@{seq}` returns the inspect snapshot recorded with that history event (time-ruler scrubbing).
+
+## Schema
+
+### `GET /api/v2/schema`
+
+Self-describing catalog for agents: `allowed_app_ids`, per-app `config_fields` / kind, error shape `{ code, message, box, field }`, and the `/spec` JSON format.
+
+## Project spec (one file)
+
+### `GET /api/v2/projects/{id}/spec`
+
+Returns the clean declarative project spec:
+
+```json
+{
+  "version": 1,
+  "name": "...",
+  "boxes": [
+    { "id": "...", "app_id": "input_form", "title": "...", "config": { }, "x": 0.0, "y": 0.0, "fixture": { } }
+  ],
+  "edges": [{ "from": "...", "to": "..." }]
+}
+```
+
+`fixture` is the box's current primary value (or `last_good_value`) so a round-trip preserves starting data.
+
+### `PUT /api/v2/projects/{id}/spec`
+
+Validates the **entire** spec in memory **before** writing anything to SQLite. On any error: `400` with
+
+```json
+{ "code": "invalid_spec", "errors": [{ "code": "unknown_app_id", "box_id": "...", "field": "app_id", "message": "..." }] }
+```
+
+and the existing project is left untouched.
+
+Validation covers: duplicate box IDs, unknown `app_id`, non-object `config`, edges referencing missing box id/title/name, self-loops, duplicate edges, and DAG cycles. Edges may use box `id` **or** `title`/`name` in `from` / `to`.
+
+When valid: boxes omitting `x` or `y` get topological DAG column coordinates automatically (`x = 80 + column * 320`, `y = 120 + row_in_col * 220`). The server replaces boxes & edges, seeds any supplied `fixture` as `value`/`last_good_value`, runs local boxes (`input_form`, `data_table`, `asset_table`, `transform_data`, `publish_files`) in topological order, persists history, and returns `200`:
+
+```json
+{ "spec": { }, "inspect": { } }
+```
 
 ## Boxes
 
@@ -119,13 +171,22 @@ Response `201`: project object `{ id, name, slug, brief, created_at_ms }`.
 { "name": "Tool", "app_id": "transform_data", "pos_x": 0, "pos_y": 0, "config": { "expression": "." } }
 ```
 
+Strict validation:
+
+| Condition | Status | Body |
+|---|---|---|
+| Unknown `app_id` | `400` | `{ "error", "code": "unknown_app_id", "field": "app_id", "allowed": […​] }` |
+| Non-object `config` (string/array/number/bool) | `400` | `{ "error", "code": "invalid_config", "field": "config" }` |
+
 ### `PATCH /api/v2/projects/{id}/boxes/{box_id}`
 
 ```json
 { "name": "Renamed", "pos_x": 10.0, "pos_y": 20.0, "config": { }, "auto_propagate": true }
 ```
 
-All fields optional. Response `200`:
+All fields optional. Supplying `app_id` that differs from the existing box → `400` `{ "error", "code": "immutable_field", "field": "app_id" }` (never silent `200`). Non-object `config` → `400` `invalid_config`.
+
+Response `200`:
 
 ```json
 {
@@ -193,7 +254,7 @@ For `northeast`, run **New York leases** once: publication `offers.json` contain
 Clones `box_id` into a new box in the same project:
 
 - Copies `app_id` / kind, `config`, current `value`, `last_good_value`, `status`, `stale`, and all **incoming (upstream) edges** so the duplicate is wired to the same inputs and immediately shows the same data (never blank).
-- Places the clone in empty canvas space: tries `(x, y + 220)` first, then `(x + 40k, y + 40k)` stepping until the origin does not overlap any existing box within 80px. Title is `"<title> copy"`.
+- Places the clone with **card clearance** for ~248px-wide cards: origins with `dx < 270 && dy < 180` count as overlapping. Tries `(x, y + 220)` first, then further `+220` vertically, then `+280` horizontally. Title is `"<title> copy"`.
 - Persists to DB + history and emits SSE `box.created` / `project.updated`.
 
 Response `201`:
@@ -209,7 +270,7 @@ Response `201`:
 
 ### `GET /api/v2/projects/{id}/boxes/{box_id}/history`
 
-Optional `?limit=25` (default 25). Newest-first snapshots of what that individual box held across past edits and runs (so the UI can show per-box History next to Exact Data without scrubbing the whole canvas).
+Optional `?limit=25` (default 25). Newest-first snapshots of what that individual box held across past edits and runs. **Only entries where this box's own `value`, `status`, or `error` actually changed** are returned — no-op inspect frames from unrelated drags or duplicates of other boxes are skipped.
 
 ```json
 {
@@ -230,6 +291,16 @@ Optional `?limit=25` (default 25). Newest-first snapshots of what that individua
 { "src_box_id": "...", "dst_box_id": "...", "alias": "levels", "filename": "readings.json" }
 ```
 
+Strict validation (never misleading `"expected JSON body"` for missing boxes):
+
+| Condition | Status | Body |
+|---|---|---|
+| Missing source box | `404` | `{ "error", "code": "box_not_found", "field": "from_box_id" }` |
+| Missing target box | `404` | `{ "error", "code": "box_not_found", "field": "to_box_id" }` |
+| Self-loop (`src == dst`) | `400` | `{ "error", "code": "self_loop" }` |
+| Duplicate edge | `409` | `{ "error", "code": "duplicate_edge" }` |
+| Would create a DAG cycle | `400` | `{ "error", "code": "cycle_detected" }` |
+
 ### `DELETE /api/v2/projects/{id}/edges/{edge_id}`
 
 `204` on success.
@@ -238,13 +309,13 @@ Optional `?limit=25` (default 25). Newest-first snapshots of what that individua
 
 | `app_id` | Config highlights | Behavior |
 |---|---|---|
-| `asset_table` / `data_table` | staged outputs / `rows` | Seed/table source; run marks succeeded; config `rows` recomputed locally on edit |
-| `input_form` | `title`, `fields`, optional `values`, `output_filename` | Accepts run JSON payload → `input.json`; config `values` (or field `value`s) recomputed locally on edit |
-| `fetch_data` | `url`, `output_filename`, optional `responses`, optional **`extract_path`** | `fixture:readings` cycles fixtures; `http(s)://` GET via `Fetch`; marked `stale` on upstream edits (no auto-fetch) |
-| `transform_data` | `expression` **or** `filter` / `fields` / `sort` / `sort_dir` / `limit`; `mode: "fx_allocation"` | River convert; declarative filters; FX holdings × rates → allocation rows; recomputed in-process on upstream edits |
+| `asset_table` / `data_table` | `rows` / `data`, `output_filename` | Seed/table source; **Run** and **PATCH** both read `config.rows` (never ignore edits / never overwrite with `{}`) |
+| `input_form` | `title`, `fields`, optional `values`, `output_filename` | Accepts run JSON payload → `input.json`; empty/missing body preserves `config.values` / existing snapshot (does not wipe to `{}`); config `values` recomputed locally on edit |
+| `fetch_data` | `url`, `output_filename`, optional `responses`, optional **`extract_path`** | `fixture:readings` cycles fixtures; `http(s)://` GET via `Fetch`; marked `stale` on upstream edits (no auto-fetch); `fixture` in `/spec` seeds offline |
+| `transform_data` | `expression` **or** `filter` / `fields` / `sort` / `sort_dir` / `limit`; `mode: "fx_allocation"` | River convert; declarative filters; FX holdings × rates → allocation rows; recomputed in-process on upstream edits. Filter RHS may reference upstream boxes: `$thresholds.min_temp_c` or `thresholds.min_temp_c` (match by edge alias / box id / title) and resolve the live value from that upstream box's current `value`. `coast-weather` `comfort_windows` uses these refs (plus daytime `07:00`–`20:00`) instead of hard-coded thresholds. |
 | `publish_files` | `slots[{slot_name,source_filter}]` | Writes publications; recomputed locally on upstream edits |
-| `ai_prompt` | `user_prompt_template`, `system_prompt`, `model`, `output_filename` | Renders `{{inputs}}` / `{{alias}}` / `{{alias.file}}` and calls OpenRouter; missing key → `ai_not_configured`; marked `stale` on upstream edits (value preserved) |
-| `ai_search` | `query_template`, `system_prompt`, `model` | Calls OpenRouter; missing key → `ai_not_configured`; marked `stale` on upstream edits |
+| `ai_prompt` | `user_prompt_template`, `system_prompt`, `model`, `output_filename` | Renders `{{inputs}}` / `{{alias}}` / `{{alias.file}}` and calls OpenRouter; missing key → `ai_not_configured`; marked `stale` on upstream edits (value preserved); `/spec` `fixture` seeds offline without network |
+| `ai_search` | `query_template`, `system_prompt`, `model` | Calls OpenRouter; missing key → `ai_not_configured`; marked `stale` on upstream edits; `/spec` `fixture` seeds offline |
 | `timer` | `interval_sec` and/or `label`, optional `calendar` | Manual run emits `tick.json`; marked `stale` on upstream edits |
 
 ### `fetch_data` `extract_path`
@@ -393,6 +464,21 @@ Applies a `ready` proposal atomically (`add_box` / `update_box` / `add_edge`), m
   - Other non-`/api/*` paths fall back to `index.html` for client-side routing
   - If `web/dist/index.html` is absent → plain-text backend placeholder
 
+## CLI (`auto` binary)
+
+Default (no subcommand) or `auto serve`: unchanged HTTP server on `AUTO_PORT` / `AUTO_DB`.
+
+### `auto validate <file.json>`
+
+Reads a spec JSON file, runs the same atomic validator offline (zero server, zero network).
+
+- Valid → prints `{"ok":true,"boxes":N,"edges":M}` and exits `0`
+- Invalid → prints `{"ok":false,"errors":[…​]}` (same issue shape as `invalid_spec`) and exits `1`
+
+### `auto check <file.json>`
+
+Validates the spec, then runs the entire DAG **offline in-memory** (`sql.sqlite.Memory` — never touches live `AUTO_DB`). Uses each box's `config` + optional `fixture`. External boxes (`ai_prompt`, `ai_search`, `fetch_data`, `timer`) without a fixture report `execution.status = "skipped_offline"`. Fixtures on AI/fetch boxes are replayed like seeded values (no OpenRouter / network). Prints the full `inspect`-shaped JSON to stdout. Exit `0` when the DAG is valid with no local errors; otherwise `1`.
+
 ## Effects (tests)
 
 | Concern | Live | Test |
@@ -401,3 +487,4 @@ Applies a `ready` proposal atomically (`add_box` / `update_box` / `add_edge`), m
 | Clock | host clock | `std.sys.Clock.Live` / fixed as needed |
 | OpenRouter / HTTP GET | `http.ClientFetch` + `http.DnsLookup` + `auto.fetch.Fetch.Live` | `http.Client.Stub` + `auto.fetch.Fetch.Live` |
 | SSE hub | `http.SseHub.Memory` | `http.SseHub.MemoryWithKey` |
+| `auto check` | n/a | Always `sql.sqlite.Memory` (no live DB) |

@@ -277,8 +277,8 @@ priv fn coast_hourly_config() -> std.json.Value {
 }
 
 priv fn coast_comfort_config() -> std.json.Value {
-    // Daytime outing windows only (07:00–20:00); overnight Open-Meteo hours are excluded.
-    parse_json("{\"filter\":\"temp_c >= 14 and wind_kmh <= 22 and rain_mm <= 0.5 and hour >= \\\"07:00\\\" and hour <= \\\"20:00\\\"\",\"fields\":[\"hour\",\"temp_c\",\"wind_kmh\",\"rain_mm\",\"sky\"],\"sort\":\"temp_c\",\"sort_dir\":\"desc\",\"limit\":8,\"output_filename\":\"comfort.json\",\"mode\":\"collection\"}")
+    // Daytime outing windows only (07:00–20:00). Thresholds come from the wired `thresholds` form box.
+    parse_json("{\"filter\":\"temp_c >= $$thresholds.min_temp_c and wind_kmh <= $$thresholds.max_wind_kmh and rain_mm <= $$thresholds.max_rain_mm and hour >= \\\"07:00\\\" and hour <= \\\"20:00\\\"\",\"fields\":[\"hour\",\"temp_c\",\"wind_kmh\",\"rain_mm\",\"sky\"],\"sort\":\"temp_c\",\"sort_dir\":\"desc\",\"limit\":8,\"output_filename\":\"comfort.json\",\"mode\":\"collection\"}")
 }
 
 priv fn coast_brief_config() -> std.json.Value {

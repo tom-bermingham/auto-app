@@ -368,16 +368,31 @@ pub fn create_box(project_id: str, name: str, app_id: str, pos_x: f64, pos_y: f6
     fails { sql.Error, std.os.Errno }
 {
     let id = new_id()?
+    create_box_with_id(project_id, id, name, app_id, pos_x, pos_y, move config)?
+}
+
+pub fn create_box_with_id(project_id: str, id: str, name: str, app_id: str, pos_x: f64, pos_y: f64, move config: std.json.Value) -> auto.model.BoxNode
+    needs { sql.Db }
+    fails { sql.Error }
+{
     let cfg = std.json.Value.encode(config)
     let _ = sql"INSERT INTO boxes(id, project_id, name, app_id, pos_x, pos_y, config_json) VALUES($id, $project_id, $name, $app_id, $pos_x, $pos_y, $cfg)".exec()?
     get_box_node(project_id, id)? ?? auto.model.BoxNode {
-        id,
+        id: id.clone(),
         name: name.clone(),
         app_id: app_id.clone(),
         pos_x,
         pos_y,
         config,
     }
+}
+
+pub fn rename_project(project_id: str, name: str) needs { sql.Db } fails { sql.Error, auto.model.Error } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        fail auto.model.err("invalid_name", "Enter a project name")
+    }
+    let _ = sql"UPDATE projects SET name = $trimmed WHERE id = $project_id".exec()?
 }
 
 pub fn patch_box(project_id: str, box_id: str, patch: auto.model.PatchBox) -> Option<auto.model.BoxNode>
@@ -408,16 +423,68 @@ pub fn list_edges(project_id: str) -> Vec<auto.model.Edge> needs { sql.Db } fail
     out
 }
 
+/// True if there is already a directed path from `from` to `to` following existing edges.
+pub fn has_path(project_id: str, from: str, to: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if from == to { return true }
+    let edges = list_edges(project_id)?
+    let queue: Vec<str> = [from.clone()]
+    let seen: Set<str> = Set.new()
+    seen.insert(from.clone())
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        for e in edges {
+            if e.src_box_id == id && !seen.contains(e.dst_box_id) {
+                if e.dst_box_id == to { return true }
+                seen.insert(e.dst_box_id.clone())
+                queue.push(e.dst_box_id.clone())
+            }
+        }
+    }
+    false
+}
+
+pub fn edge_exists(project_id: str, src: str, dst: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let edges = list_edges(project_id)?
+    for e in edges {
+        if e.src_box_id == src && e.dst_box_id == dst {
+            return true
+        }
+    }
+    false
+}
+
+/// Insert an edge with no graph validation (caller already validated).
+pub fn create_edge_unchecked(project_id: str, src: str, dst: str, alias: str, filename: str) -> auto.model.Edge
+    needs { sql.Db, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let id = new_id()?
+    let _ = sql"INSERT INTO edges(id, project_id, src_box_id, dst_box_id, alias, filename) VALUES($id, $project_id, $src, $dst, $alias, $filename)".exec()?
+    auto.model.Edge { id, src_box_id: src.clone(), dst_box_id: dst.clone(), alias: alias.clone(), filename: filename.clone() }
+}
+
 pub fn create_edge(project_id: str, src: str, dst: str, alias: str, filename: str) -> auto.model.Edge
     needs { sql.Db, std.sys.Random }
     fails { sql.Error, std.os.Errno, auto.model.Error }
 {
-    if get_box(project_id, src)?.is_none() || get_box(project_id, dst)?.is_none() {
-        fail auto.model.err("not_found", "box not found for edge")
+    if get_box(project_id, src)?.is_none() {
+        fail auto.model.err("box_not_found:from_box_id", "source box not found")
     }
-    let id = new_id()?
-    let _ = sql"INSERT INTO edges(id, project_id, src_box_id, dst_box_id, alias, filename) VALUES($id, $project_id, $src, $dst, $alias, $filename)".exec()?
-    auto.model.Edge { id, src_box_id: src.clone(), dst_box_id: dst.clone(), alias: alias.clone(), filename: filename.clone() }
+    if get_box(project_id, dst)?.is_none() {
+        fail auto.model.err("box_not_found:to_box_id", "target box not found")
+    }
+    if src == dst {
+        fail auto.model.err("self_loop", "edge cannot connect a box to itself")
+    }
+    if edge_exists(project_id, src, dst)? {
+        fail auto.model.err("duplicate_edge", "edge already exists")
+    }
+    if has_path(project_id, dst, src)? {
+        fail auto.model.err("cycle_detected", "edge would create a cycle")
+    }
+    create_edge_unchecked(project_id, src, dst, alias, filename)?
 }
 
 pub fn delete_edge(project_id: str, edge_id: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -543,17 +610,45 @@ pub fn current_seq(project_id: str) -> i64 needs { sql.Db } fails { sql.Error } 
     (row ?? SeqRow { seq: 0 }).seq
 }
 
+pub fn inspect_summaries(boxes: Vec<auto.model.BoxNode>) -> (Vec<auto.model.InspectBoxError>, Vec<str>) {
+    let errors: Vec<auto.model.InspectBoxError> = []
+    let stale: Vec<str> = []
+    for b in boxes {
+        if b.execution.status == "error" && !b.execution.error.is_empty() {
+            errors.push(auto.model.InspectBoxError {
+                box_id: b.id.clone(),
+                error: b.execution.error.clone(),
+            })
+        } else if b.execution.status == "error" {
+            errors.push(auto.model.InspectBoxError {
+                box_id: b.id.clone(),
+                error: "error",
+            })
+        }
+        if b.stale {
+            stale.push(b.id.clone())
+        }
+    }
+    (errors, stale)
+}
+
 pub fn build_inspect(project_id: str) -> auto.model.Inspect needs { sql.Db } fails { sql.Error, auto.model.Error } {
     let .Some(project) = get_project(project_id)? else {
         fail auto.model.err("not_found", "project not found")
     }
     let seq = current_seq(project.id)?
+    let boxes = list_boxes(project_id)?
+    let (errors, stale) = inspect_summaries(boxes)
+    // Re-read boxes for the response body (summaries consumed the first vec).
+    let boxes = list_boxes(project_id)?
     auto.model.Inspect {
         project,
-        boxes: list_boxes(project_id)?,
+        boxes,
         edges: list_edges(project_id)?,
         publications: list_publications(project_id)?,
         cursor: cursor_of(seq),
+        errors,
+        stale,
     }
 }
 
@@ -649,7 +744,15 @@ pub fn list_history(project_id: str) -> Vec<auto.model.HistoryEvent> needs { sql
     out
 }
 
-/// Per-box history: snapshots of what this box held, newest first.
+priv fn history_snapshot_changed(prev: Option<auto.model.BoxHistoryEntry>, status: str, value: std.json.Value, error: str) -> bool {
+    let .Some(p) = prev else { return true }
+    if p.status != status { return true }
+    if p.error != error { return true }
+    std.json.Value.encode(p.value) != std.json.Value.encode(value)
+}
+
+/// Per-box history: snapshots where this box's value/status/error changed, newest first.
+/// Skips no-op inspect frames from unrelated drags or duplicates of other boxes.
 pub fn box_history(project_id: str, box_id: str, limit: i64) -> auto.model.BoxHistory
     needs { sql.Db }
     fails { sql.Error, auto.model.Error }
@@ -660,6 +763,7 @@ pub fn box_history(project_id: str, box_id: str, limit: i64) -> auto.model.BoxHi
     let lim = if limit <= 0 { 25 } else { limit }
     let rows = sql"SELECT seq, kind, box_id, message, recorded_at_ms, inspect_json FROM events WHERE project_id = $project_id ORDER BY seq DESC".query_as<EventRow>()?
     let entries: Vec<auto.model.BoxHistoryEntry> = []
+    let last: Option<auto.model.BoxHistoryEntry> = .None
     for r in rows {
         if entries.len().to_i64() >= lim { break }
         let snap = std.json.decode<auto.model.Inspect>(r.inspect_json) catch { _ => continue }
@@ -671,52 +775,69 @@ pub fn box_history(project_id: str, box_id: str, limit: i64) -> auto.model.BoxHi
             }
         }
         let .Some(node) = found else { continue }
-        entries.push(auto.model.BoxHistoryEntry {
+        let status = node.execution.status.clone()
+        let value = node.value.clone()
+        let error = node.execution.error.clone()
+        if !history_snapshot_changed(last, status, value, error) {
+            continue
+        }
+        let entry = auto.model.BoxHistoryEntry {
             seq: r.seq,
             timestamp: r.recorded_at_ms,
-            status: node.execution.status.clone(),
-            value: node.value.clone(),
-            error: node.execution.error.clone(),
-        })
+            status: status.clone(),
+            value: value.clone(),
+            error: error.clone(),
+        }
+        last = .Some(entry.clone())
+        entries.push(entry)
     }
     auto.model.BoxHistory { box_id: box_id.clone(), entries }
 }
 
-/// True when (x, y) sits within `radius` of any existing box origin.
-priv fn position_overlaps(boxes: Vec<auto.model.BoxNode>, x: f64, y: f64, radius: f64) -> bool {
+/// Real card clearance: origins within 270×180 of each other count as overlapping (248px-wide cards).
+priv fn cards_overlap(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    let dx = std.f64.abs(ax - bx)
+    let dy = std.f64.abs(ay - by)
+    dx < 270.0 && dy < 180.0
+}
+
+priv fn position_overlaps_card(boxes: Vec<auto.model.BoxNode>, x: f64, y: f64) -> bool {
     for b in boxes {
-        let dx = b.pos_x - x
-        let dy = b.pos_y - y
-        if dx * dx + dy * dy <= radius * radius {
+        if cards_overlap(b.pos_x, b.pos_y, x, y) {
             return true
         }
     }
     false
 }
 
-/// Place a clone in empty canvas space: try (x, y+220), then spiral (x+40k, y+40k).
+/// Place a clone with card clearance: prefer (x, y+220), then +220 vertically / +280 horizontally.
 priv fn find_clone_position(project_id: str, src_x: f64, src_y: f64) -> (f64, f64)
     needs { sql.Db }
     fails { sql.Error }
 {
     let existing = list_boxes(project_id)?
-    let radius = 80.0
-    let below_x = src_x
-    let below_y = src_y + 220.0
-    if !position_overlaps(existing, below_x, below_y, radius) {
-        return (below_x, below_y)
-    }
-    let step: u64 = 1
-    while step < 64 {
-        let k = step.to_f64()
-        let x = src_x + 40.0 * k
-        let y = src_y + 40.0 * k
-        if !position_overlaps(existing, x, y, radius) {
-            return (x, y)
+    let row: u64 = 1
+    while row <= 24 {
+        let y = src_y + 220.0 * row.to_f64()
+        if !position_overlaps_card(existing, src_x, y) {
+            return (src_x, y)
         }
-        step += 1
+        row += 1
     }
-    (src_x + 40.0, src_y + 40.0)
+    let col: u64 = 1
+    while col <= 24 {
+        let x = src_x + 280.0 * col.to_f64()
+        let r: u64 = 0
+        while r <= 24 {
+            let y = src_y + 220.0 * r.to_f64()
+            if !position_overlaps_card(existing, x, y) {
+                return (x, y)
+            }
+            r += 1
+        }
+        col += 1
+    }
+    (src_x + 280.0, src_y)
 }
 
 /// Duplicate a box: same config/snapshot/stale + incoming edges, offset into empty space.

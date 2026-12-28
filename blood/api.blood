@@ -25,12 +25,32 @@ const SPA_CATCHALL: u32 = 21
 const LIST_EXAMPLES: u32 = 22
 const DUPLICATE_BOX: u32 = 23
 const BOX_HISTORY: u32 = 24
+const GET_SPEC: u32 = 25
+const PUT_SPEC: u32 = 26
+const GET_SCHEMA: u32 = 27
 
 const HEARTBEAT_MS: u64 = 15_000
 const WEB_DIST: str = "web/dist"
 
 priv fn refuse(status: u16, code: str, message: str) -> http.Response {
     http.Response.error_json(status, code, message)
+}
+
+priv fn field_err(status: u16, code: str, message: str, field: str) -> http.Response {
+    http.Response.json(status, auto.model.FieldError {
+        error: message.clone(),
+        code: code.clone(),
+        field: field.clone(),
+    })
+}
+
+priv fn app_id_err(message: str) -> http.Response {
+    http.Response.json(400, auto.model.AppIdError {
+        error: message.clone(),
+        code: "unknown_app_id",
+        field: "app_id",
+        allowed: auto.spec.allowed_app_ids(),
+    })
 }
 
 priv fn db_err(e: sql.Error) -> http.Response needs { std.sys.Stdio } {
@@ -105,9 +125,16 @@ priv fn create_box(req: http.Request, project_id: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.CreateBox>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    if !auto.spec.is_known_app_id(draft.app_id) {
+        return app_id_err("unknown app_id '${draft.app_id}'")
+    }
+    if !auto.spec.config_is_object(draft.config) {
+        return field_err(400, "invalid_config", "config must be a JSON object", "config")
+    }
     try {
         let _ = require_project(project_id)?
-        let node = auto.store.create_box(project_id, draft.name, draft.app_id, draft.pos_x, draft.pos_y, draft.config)?
+        let cfg = if draft.config.is_null() { std.json.object().finish() } else { draft.config.clone() }
+        let node = auto.store.create_box(project_id, draft.name, draft.app_id, draft.pos_x, draft.pos_y, cfg)?
         let _ = auto.store.append_event(project_id, "box.created", node.id, "Created ${node.name}")?
         http.Response.json(201, node)
     } catch {
@@ -136,8 +163,17 @@ priv fn patch_box(req: http.Request, project_id: str, box_id: str) -> http.Respo
     needs { sql.Db, std.sys.Clock, http.SseHub, std.sys.Stdio }
 {
     let draft = try { req.json<auto.model.PatchBox>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    if draft.config is .Some(cfg) && !auto.spec.config_is_object(cfg) {
+        return field_err(400, "invalid_config", "config must be a JSON object", "config")
+    }
     try {
         let _ = require_project(project_id)?
+        let .Some(existing) = auto.store.get_box_node(project_id, box_id)? else {
+            return refuse(404, "not_found", "box not found")
+        }
+        if draft.app_id is .Some(aid) && aid != existing.app_id {
+            return field_err(400, "immutable_field", "app_id cannot be changed", "app_id")
+        }
         let layout_only = is_pure_layout_patch(draft)
         let propagate = want_auto_propagate(req, draft) && !layout_only
         let .Some(node) = auto.store.patch_box(project_id, box_id, draft)? else {
@@ -213,6 +249,25 @@ priv fn delete_box(project_id: str, box_id: str) -> http.Response
     }
 }
 
+priv fn edge_model_err(code: str, message: str) -> http.Response {
+    if code == "box_not_found:from_box_id" {
+        return field_err(404, "box_not_found", message, "from_box_id")
+    }
+    if code == "box_not_found:to_box_id" {
+        return field_err(404, "box_not_found", message, "to_box_id")
+    }
+    if code == "self_loop" {
+        return http.Response.json(400, auto.model.FieldError { error: message.clone(), code: "self_loop", field: "" })
+    }
+    if code == "duplicate_edge" {
+        return http.Response.json(409, auto.model.FieldError { error: message.clone(), code: "duplicate_edge", field: "" })
+    }
+    if code == "cycle_detected" {
+        return http.Response.json(400, auto.model.FieldError { error: message.clone(), code: "cycle_detected", field: "" })
+    }
+    http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message)
+}
+
 priv fn create_edge(req: http.Request, project_id: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, std.sys.Stdio }
 {
@@ -223,10 +278,52 @@ priv fn create_edge(req: http.Request, project_id: str) -> http.Response
         let _ = auto.store.append_event(project_id, "edge.created", "", "Connected ${edge.alias}")?
         http.Response.json(201, edge)
     } catch {
-        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else if code == "invalid_name" { 400 } else { 400 }, code, message),
+        auto.model.Error { code, message } => edge_model_err(code, message),
         std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
         e => db_err(e),
     }
+}
+
+priv fn get_spec(project_id: str) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    try {
+        let _ = require_project(project_id)?
+        http.Response.json(200, auto.spec.export_spec(project_id)?)
+    } catch {
+        auto.model.Error { code, message } => http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message),
+        e => db_err(e),
+    }
+}
+
+priv fn put_spec(req: http.Request, project_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let draft = try { req.json<auto.model.ProjectSpec>()? } catch { http.Answered { .. } => return refuse(400, "invalid_json", "expected JSON body") }
+    let issues = auto.spec.validate_spec(draft)
+    if !issues.is_empty() {
+        return http.Response.json(400, auto.model.InvalidSpecError { errors: issues })
+    }
+    try {
+        let _ = require_project(project_id)?
+        let result = auto.spec.apply_spec(project_id, move draft, false)?
+        http.Response.json(200, result)
+    } catch {
+        auto.model.Error { code, message } => {
+            if code == "invalid_spec" {
+                let parsed = std.json.decode<auto.model.InvalidSpecError>(message) catch {
+                    _ => return refuse(400, "invalid_spec", message)
+                }
+                return http.Response.json(400, parsed)
+            }
+            http.Response.error_json(if code == "not_found" { 404 } else { 400 }, code, message)
+        }
+        auto.engine.RunError { message } => refuse(400, "apply_failed", message),
+        std.os.Errno { .. } => refuse(500, "random", "could not allocate id"),
+        e => db_err(e),
+    }
+}
+
+priv fn get_schema() -> http.Response {
+    http.Response.json(200, auto.spec.schema_catalog())
 }
 
 priv fn delete_edge(project_id: str, edge_id: str) -> http.Response
@@ -485,9 +582,12 @@ pub layer Api.Live: http.Exchange
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/v2/health", HEALTH)?
         b.add(.Get, "/api/v2/examples", LIST_EXAMPLES)?
+        b.add(.Get, "/api/v2/schema", GET_SCHEMA)?
         b.add(.Get, "/api/v2/projects", LIST_PROJECTS)?
         b.add(.Post, "/api/v2/projects", CREATE_PROJECT)?
         b.add(.Get, "/api/v2/projects/{id}/inspect", INSPECT)?
+        b.add(.Get, "/api/v2/projects/{id}/spec", GET_SPEC)?
+        b.add(.Put, "/api/v2/projects/{id}/spec", PUT_SPEC)?
         b.add(.Post, "/api/v2/projects/{id}/boxes", CREATE_BOX)?
         b.add(.Patch, "/api/v2/projects/{id}/boxes/{box_id}", PATCH_BOX)?
         b.add(.Delete, "/api/v2/projects/{id}/boxes/{box_id}", DELETE_BOX)?
@@ -516,10 +616,13 @@ pub layer Api.Live: http.Exchange
             return .Reply(health())
         }
         if meta.route_id == LIST_EXAMPLES { return .Reply(list_examples()) }
+        if meta.route_id == GET_SCHEMA { return .Reply(get_schema()) }
         if meta.route_id == LIST_PROJECTS { return .Reply(list_projects()) }
         if meta.route_id == CREATE_PROJECT { return .Reply(create_project(req)) }
         let id = req.param(0) ?? ""
         if meta.route_id == INSPECT { return .Reply(inspect(req, id)) }
+        if meta.route_id == GET_SPEC { return .Reply(get_spec(id)) }
+        if meta.route_id == PUT_SPEC { return .Reply(put_spec(req, id)) }
         if meta.route_id == CREATE_BOX { return .Reply(create_box(req, id)) }
         if meta.route_id == CREATE_EDGE { return .Reply(create_edge(req, id)) }
         if meta.route_id == HISTORY { return .Reply(history(id)) }

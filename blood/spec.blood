@@ -1,0 +1,481 @@
+/// Atomic project spec validation, auto-layout, apply, offline check, and schema catalog.
+namespace auto.spec
+
+pub fn allowed_app_ids() -> Vec<str> {
+    [
+        "asset_table",
+        "data_table",
+        "input_form",
+        "fetch_data",
+        "transform_data",
+        "publish_files",
+        "ai_prompt",
+        "ai_search",
+        "timer",
+    ]
+}
+
+pub fn is_known_app_id(app_id: str) -> bool {
+    allowed_app_ids().contains(app_id)
+}
+
+pub fn config_is_object(config: std.json.Value) -> bool {
+    config.is_object() || config.is_null()
+}
+
+pub fn issue(code: str, message: str, box_id: str, field: str) -> auto.model.SpecIssue {
+    auto.model.SpecIssue {
+        code: code.clone(),
+        message: message.clone(),
+        box_id: box_id.clone(),
+        field: field.clone(),
+    }
+}
+
+/// Validate a declarative project spec in memory (no SQLite writes).
+pub fn validate_spec(spec: auto.model.ProjectSpec) -> Vec<auto.model.SpecIssue> {
+    let errors: Vec<auto.model.SpecIssue> = []
+    let seen: Set<str> = Set.new()
+    let titles: Map<str, str> = Map.new()
+    for b in spec.boxes {
+        if b.id.is_empty() {
+            errors.push(issue("missing_box_id", "box id is required", "", "id"))
+            continue
+        }
+        if seen.contains(b.id) {
+            errors.push(issue("duplicate_box_id", "duplicate box id '${b.id}'", b.id, "id"))
+        } else {
+            seen.insert(b.id.clone())
+        }
+        if !is_known_app_id(b.app_id) {
+            errors.push(issue("unknown_app_id", "unknown app_id '${b.app_id}'", b.id, "app_id"))
+        }
+        if !config_is_object(b.config) {
+            errors.push(issue("invalid_config", "config must be a JSON object", b.id, "config"))
+        }
+        let title = if b.title.is_empty() { b.id.clone() } else { b.title.clone() }
+        titles.insert(title.clone(), b.id.clone())
+        titles.insert(b.id.clone(), b.id.clone())
+    }
+    let edge_seen: Set<str> = Set.new()
+    for e in spec.edges {
+        let from_id = resolve_box_ref(e.from, titles)
+        let to_id = resolve_box_ref(e.to, titles)
+        if from_id.is_none() {
+            errors.push(issue("box_not_found", "edge from '${e.from}' not found", "", "from"))
+        }
+        if to_id.is_none() {
+            errors.push(issue("box_not_found", "edge to '${e.to}' not found", "", "to"))
+        }
+        let .Some(src) = from_id else { continue }
+        let .Some(dst) = to_id else { continue }
+        if src == dst {
+            errors.push(issue("self_loop", "edge cannot connect a box to itself", src, ""))
+            continue
+        }
+        let key = "$src->$dst"
+        if edge_seen.contains(key) {
+            errors.push(issue("duplicate_edge", "duplicate edge $key", "", ""))
+        } else {
+            edge_seen.insert(key)
+        }
+    }
+    if errors.is_empty() {
+        if would_cycle(spec, titles) {
+            errors.push(issue("cycle_detected", "edges form a cycle", "", ""))
+        }
+    }
+    errors
+}
+
+priv fn resolve_box_ref(name: str, titles: Map<str, str>) -> Option<str> {
+    titles.lookup(name)
+}
+
+/// Build id/title lookup from a validated (or raw) spec.
+pub fn box_ref_map(spec: auto.model.ProjectSpec) -> Map<str, str> {
+    let titles: Map<str, str> = Map.new()
+    for b in spec.boxes {
+        let title = if b.title.is_empty() { b.id.clone() } else { b.title.clone() }
+        titles.insert(title.clone(), b.id.clone())
+        titles.insert(b.id.clone(), b.id.clone())
+    }
+    titles
+}
+
+priv fn would_cycle(spec: auto.model.ProjectSpec, titles: Map<str, str>) -> bool {
+    let ids: Vec<str> = []
+    for b in spec.boxes {
+        ids.push(b.id.clone())
+    }
+    let indeg: Map<str, i64> = Map.new()
+    let adj: Map<str, Vec<str>> = Map.new()
+    for id in ids {
+        indeg.insert(id.clone(), 0)
+        adj.insert(id.clone(), [])
+    }
+    for e in spec.edges {
+        let .Some(src) = resolve_box_ref(e.from, titles) else { continue }
+        let .Some(dst) = resolve_box_ref(e.to, titles) else { continue }
+        if src == dst { continue }
+        let outs = adj.lookup(src) ?? []
+        if !outs.contains(dst) {
+            outs.push(dst.clone())
+            adj.insert(src.clone(), outs)
+            let d = indeg.lookup(dst) ?? 0
+            indeg.insert(dst.clone(), d + 1)
+        }
+    }
+    let queue: Vec<str> = []
+    for id in ids {
+        if (indeg.lookup(id) ?? 0) == 0 {
+            queue.push(id.clone())
+        }
+    }
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        seen += 1
+        let outs = adj.lookup(id) ?? []
+        for dst in outs {
+            let d = (indeg.lookup(dst) ?? 1) - 1
+            indeg.insert(dst.clone(), d)
+            if d == 0 {
+                queue.push(dst.clone())
+            }
+        }
+    }
+    seen < ids.len()
+}
+
+/// Topological columns for auto-layout: x = 80 + col*320, y = 120 + row*220.
+pub fn auto_layout(move spec: auto.model.ProjectSpec) -> auto.model.ProjectSpec {
+    let titles = box_ref_map(spec)
+    let ids: Vec<str> = []
+    for b in spec.boxes {
+        ids.push(b.id.clone())
+    }
+    let indeg: Map<str, i64> = Map.new()
+    let adj: Map<str, Vec<str>> = Map.new()
+    for id in ids {
+        indeg.insert(id.clone(), 0)
+        adj.insert(id.clone(), [])
+    }
+    for e in spec.edges {
+        let .Some(src) = resolve_box_ref(e.from, titles) else { continue }
+        let .Some(dst) = resolve_box_ref(e.to, titles) else { continue }
+        if src == dst { continue }
+        let outs = adj.lookup(src) ?? []
+        if !outs.contains(dst) {
+            outs.push(dst.clone())
+            adj.insert(src.clone(), outs)
+            let d = indeg.lookup(dst) ?? 0
+            indeg.insert(dst.clone(), d + 1)
+        }
+    }
+    let col_of: Map<str, i64> = Map.new()
+    let queue: Vec<str> = []
+    for id in ids {
+        if (indeg.lookup(id) ?? 0) == 0 {
+            queue.push(id.clone())
+            col_of.insert(id.clone(), 0)
+        }
+    }
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        let col = col_of.lookup(id) ?? 0
+        let outs = adj.lookup(id) ?? []
+        for dst in outs {
+            let next_col = col + 1
+            let prev = col_of.lookup(dst)
+            if prev is .None || (prev ?? 0) < next_col {
+                col_of.insert(dst.clone(), next_col)
+            }
+            let d = (indeg.lookup(dst) ?? 1) - 1
+            indeg.insert(dst.clone(), d)
+            if d == 0 {
+                queue.push(dst.clone())
+            }
+        }
+    }
+    // Assign any unreachable nodes to column 0.
+    for id in ids {
+        if col_of.lookup(id) is .None {
+            col_of.insert(id.clone(), 0)
+        }
+    }
+    let row_in_col: Map<i64, i64> = Map.new()
+    let out_boxes: Vec<auto.model.SpecBox> = []
+    for b in spec.boxes {
+        let need_x = b.x.is_none()
+        let need_y = b.y.is_none()
+        let col = col_of.lookup(b.id) ?? 0
+        let row = row_in_col.lookup(col) ?? 0
+        if need_x || need_y {
+            row_in_col.insert(col, row + 1)
+        }
+        let x = b.x ?? (80.0 + col.to_f64() * 320.0)
+        let y = b.y ?? (120.0 + row.to_f64() * 220.0)
+        out_boxes.push(auto.model.SpecBox {
+            id: b.id.clone(),
+            app_id: b.app_id.clone(),
+            title: b.title.clone(),
+            config: b.config.clone(),
+            x: .Some(x),
+            y: .Some(y),
+            fixture: b.fixture.clone(),
+        })
+    }
+    auto.model.ProjectSpec {
+        version: spec.version,
+        name: spec.name.clone(),
+        boxes: out_boxes,
+        edges: spec.edges,
+    }
+}
+
+/// Export the live project as a clean declarative spec (fixtures = current primary values).
+pub fn export_spec(project_id: str) -> auto.model.ProjectSpec
+    needs { sql.Db }
+    fails { sql.Error, auto.model.Error }
+{
+    let .Some(project) = auto.store.get_project(project_id)? else {
+        fail auto.model.err("not_found", "project not found")
+    }
+    let boxes = auto.store.list_boxes(project_id)?
+    let edges = auto.store.list_edges(project_id)?
+    let out_boxes: Vec<auto.model.SpecBox> = []
+    for b in boxes {
+        let fixture = if !b.value.is_null() {
+            b.value.clone()
+        } else if !b.last_good_value.is_null() {
+            b.last_good_value.clone()
+        } else {
+            std.json.Value.Null
+        }
+        out_boxes.push(auto.model.SpecBox {
+            id: b.id.clone(),
+            app_id: b.app_id.clone(),
+            title: b.name.clone(),
+            config: b.config.clone(),
+            x: .Some(b.pos_x),
+            y: .Some(b.pos_y),
+            fixture,
+        })
+    }
+    let out_edges: Vec<auto.model.SpecEdge> = []
+    for e in edges {
+        out_edges.push(auto.model.SpecEdge {
+            from: e.src_box_id.clone(),
+            to: e.dst_box_id.clone(),
+        })
+    }
+    auto.model.ProjectSpec {
+        version: 1,
+        name: project.name.clone(),
+        boxes: out_boxes,
+        edges: out_edges,
+    }
+}
+
+priv fn default_filename(app_id: str) -> str {
+    match app_id.clone() {
+        "input_form" => "input.json",
+        "data_table" => "data.json",
+        "asset_table" => "rows.json",
+        "fetch_data" => "data.json",
+        "transform_data" => "output.json",
+        "ai_prompt" => "output.md",
+        "ai_search" => "result.json",
+        "timer" => "tick.json",
+        _ => "data.json",
+    }
+}
+
+priv fn seed_fixture(project_id: str, box_id: str, app_id: str, config: std.json.Value, fixture: std.json.Value)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    if fixture.is_null() { return }
+    let filename = {
+        let v = config.get("output_filename") catch { _ => .Null }
+        v.as_str() ?? default_filename(app_id)
+    }
+    let outputs = auto.engine.outputs_with(std.json.object().finish(), filename, fixture.clone())
+    auto.store.seed_box_value(project_id, box_id, outputs, fixture)?
+}
+
+/// Topological box ids for a project (or insertion order on failure).
+pub fn topo_box_ids(project_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let boxes = auto.store.list_boxes(project_id)?
+    let edges = auto.store.list_edges(project_id)?
+    let indeg: Map<str, i64> = Map.new()
+    let adj: Map<str, Vec<str>> = Map.new()
+    for b in boxes {
+        indeg.insert(b.id.clone(), 0)
+        adj.insert(b.id.clone(), [])
+    }
+    for e in edges {
+        let outs = adj.lookup(e.src_box_id) ?? []
+        if !outs.contains(e.dst_box_id) {
+            outs.push(e.dst_box_id.clone())
+            adj.insert(e.src_box_id.clone(), outs)
+            let d = indeg.lookup(e.dst_box_id) ?? 0
+            indeg.insert(e.dst_box_id.clone(), d + 1)
+        }
+    }
+    let queue: Vec<str> = []
+    for b in boxes {
+        if (indeg.lookup(b.id) ?? 0) == 0 {
+            queue.push(b.id.clone())
+        }
+    }
+    let order: Vec<str> = []
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        i += 1
+        order.push(id.clone())
+        let outs = adj.lookup(id) ?? []
+        for dst in outs {
+            let d = (indeg.lookup(dst) ?? 1) - 1
+            indeg.insert(dst.clone(), d)
+            if d == 0 {
+                queue.push(dst.clone())
+            }
+        }
+    }
+    if order.len() < boxes.len() {
+        // Fall back to name order if a cycle slipped through.
+        let out: Vec<str> = []
+        for b in boxes {
+            out.push(b.id.clone())
+        }
+        return out
+    }
+    order
+}
+
+priv fn mark_skipped_offline(project_id: str, box_id: str) needs { sql.Db } fails { sql.Error } {
+    auto.store.set_box_execution(project_id, box_id, "skipped_offline", "skipped offline (no fixture)", .Null, false)?
+}
+
+/// Replace project boxes/edges from a validated+laid-out spec, seed fixtures, run local boxes.
+pub fn apply_spec(project_id: str, move raw: auto.model.ProjectSpec, offline: bool) -> auto.model.SpecApplyResult
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error, auto.engine.RunError }
+{
+    let issues = validate_spec(raw)
+    if !issues.is_empty() {
+        fail auto.model.err("invalid_spec", std.json.encode(auto.model.InvalidSpecError { errors: issues }))
+    }
+    let spec = auto_layout(move raw)
+    let titles = box_ref_map(spec)
+    // Atomic-ish replace: delete edges then boxes, then insert.
+    let old_edges = auto.store.list_edges(project_id)?
+    for e in old_edges {
+        let _ = auto.store.delete_edge(project_id, e.id)?
+    }
+    let old_boxes = auto.store.list_boxes(project_id)?
+    for b in old_boxes {
+        let _ = auto.store.delete_box(project_id, b.id)?
+    }
+    if !spec.name.is_empty() {
+        auto.store.rename_project(project_id, spec.name)?
+    }
+    for b in spec.boxes {
+        let title = if b.title.is_empty() { b.id.clone() } else { b.title.clone() }
+        let x = b.x ?? 0.0
+        let y = b.y ?? 0.0
+        let cfg = if b.config.is_null() { std.json.object().finish() } else { b.config.clone() }
+        let node = auto.store.create_box_with_id(project_id, b.id, title, b.app_id, x, y, cfg)?
+        seed_fixture(project_id, node.id, b.app_id, b.config, b.fixture)?
+    }
+    for e in spec.edges {
+        let .Some(src) = resolve_box_ref(e.from, titles) else { continue }
+        let .Some(dst) = resolve_box_ref(e.to, titles) else { continue }
+        let alias = e.from.clone()
+        let _ = auto.store.create_edge_unchecked(project_id, src, dst, alias, "")?
+    }
+    // Run local boxes in topo order; external without fixture → skipped_offline when offline.
+    let order = topo_box_ids(project_id)?
+    for id in order {
+        let .Some(state) = auto.store.box_state(project_id, id)? else { continue }
+        if auto.engine.is_local_app(state.app_id) {
+            let _ = try {
+                auto.engine.recompute_local(project_id, id)?
+                true
+            } catch {
+                auto.engine.RunError { message } => {
+                    auto.store.set_box_execution(project_id, id, "error", message, .Null, false)?
+                    false
+                }
+                other => fail other,
+            }
+        } else if offline && auto.engine.is_external_app(state.app_id) {
+            let .Some(node) = auto.store.get_box_node(project_id, id)? else { continue }
+            let seeded = !node.value.is_null() || !node.last_good_value.is_null()
+            if !seeded {
+                mark_skipped_offline(project_id, id)?
+            }
+        }
+    }
+    let _ = auto.store.append_event_quiet(project_id, "spec.applied", "", "Applied project spec")?
+    let inspect = auto.store.build_inspect(project_id)?
+    auto.model.SpecApplyResult {
+        spec: export_spec(project_id)?,
+        inspect,
+    }
+}
+
+/// Offline DAG check: validate + apply into a Memory/temp store caller provides, return inspect.
+pub fn check_spec_in_store(move raw: auto.model.ProjectSpec) -> (auto.model.Inspect, bool)
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, auto.model.Error, auto.engine.RunError }
+{
+    let issues = validate_spec(raw)
+    if !issues.is_empty() {
+        fail auto.model.err("invalid_spec", std.json.encode(auto.model.InvalidSpecError { errors: issues }))
+    }
+    auto.store.migrate()?
+    let project = auto.store.create_project(if raw.name.is_empty() { "check" } else { raw.name }, "")?
+    let result = apply_spec(project.id, move raw, true)?
+    let ok = true
+    for b in result.inspect.boxes {
+        if b.execution.status == "error" {
+            ok = false
+            break
+        }
+    }
+    (result.inspect, ok)
+}
+
+/// Self-describing catalog for agents (`GET /api/v2/schema`).
+pub fn schema_catalog() -> std.json.Value {
+    let apps = std.json.object()
+    apps.push("asset_table", std.json.Value.parse("{\"config_fields\":[\"rows\",\"data\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("data_table", std.json.Value.parse("{\"config_fields\":[\"rows\",\"data\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("input_form", std.json.Value.parse("{\"config_fields\":[\"title\",\"fields\",\"values\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("fetch_data", std.json.Value.parse("{\"config_fields\":[\"url\",\"extract_path\",\"output_filename\",\"responses\"],\"kind\":\"external\"}") ?? .Null)
+    apps.push("transform_data", std.json.Value.parse("{\"config_fields\":[\"filter\",\"fields\",\"sort\",\"sort_dir\",\"limit\",\"expression\",\"mode\",\"output_filename\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("publish_files", std.json.Value.parse("{\"config_fields\":[\"slots\"],\"kind\":\"local\"}") ?? .Null)
+    apps.push("ai_prompt", std.json.Value.parse("{\"config_fields\":[\"user_prompt_template\",\"system_prompt\",\"model\",\"output_filename\"],\"kind\":\"external\"}") ?? .Null)
+    apps.push("ai_search", std.json.Value.parse("{\"config_fields\":[\"query_template\",\"system_prompt\",\"model\",\"output_filename\"],\"kind\":\"external\"}") ?? .Null)
+    apps.push("timer", std.json.Value.parse("{\"config_fields\":[\"interval_sec\",\"label\",\"calendar\"],\"kind\":\"external\"}") ?? .Null)
+
+    let allowed = std.buf.new<std.json.Value>()
+    for id in allowed_app_ids() {
+        allowed.push(.Str { value: id.clone() })
+    }
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_i64(1))
+    root.push("allowed_app_ids", .List { items: allowed })
+    root.push("apps", apps.finish())
+    root.push("error_shape", std.json.Value.parse("{\"code\":\"string\",\"message\":\"string\",\"box\":\"box_id optional\",\"field\":\"field optional\"}") ?? .Null)
+    root.push("spec", std.json.Value.parse("{\"version\":1,\"name\":\"string\",\"boxes\":[{\"id\":\"string\",\"app_id\":\"string\",\"title\":\"string\",\"config\":{},\"x\":0,\"y\":0,\"fixture\":null}],\"edges\":[{\"from\":\"id_or_title\",\"to\":\"id_or_title\"}]}") ?? .Null)
+    root.finish()
+}

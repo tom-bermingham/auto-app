@@ -634,3 +634,412 @@ test "milestone4 reactive patch stale duplicate and box history" {
         }
     }
 }
+
+test "milestone5 strict validation unknown app_id and invalid config" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([11u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject { name: "Strict", example: "" })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+
+        let bad_app = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"X\",\"app_id\":\"nope\",\"config\":{}}")?,
+        )
+        assert bad_app.status == 400
+        let bad_app_body = std.text.from_utf8(bad_app.body) ?? ""
+        assert bad_app_body.contains("unknown_app_id")
+        assert bad_app_body.contains("allowed")
+        assert bad_app_body.contains("app_id")
+
+        let bad_cfg = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"Y\",\"app_id\":\"input_form\",\"config\":\"nope\"}")?,
+        )
+        assert bad_cfg.status == 400
+        let bad_cfg_body = std.text.from_utf8(bad_cfg.body) ?? ""
+        assert bad_cfg_body.contains("invalid_config")
+        assert bad_cfg_body.contains("\"field\":\"config\"")
+    }
+}
+
+test "milestone5 immutable app_id and edge graph rejections" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([12u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject { name: "Edges", example: "" })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+
+        let a = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"A\",\"app_id\":\"input_form\",\"config\":{}}")?,
+        )
+        assert a.status == 201
+        let box_a = std.json.decode<auto.model.BoxNode>(std.text.from_utf8(a.body) ?? "")?
+        let b = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"B\",\"app_id\":\"transform_data\",\"config\":{\"expression\":\".\"}}")?,
+        )
+        assert b.status == 201
+        let box_b = std.json.decode<auto.model.BoxNode>(std.text.from_utf8(b.body) ?? "")?
+
+        let immut = server.call(http.TestReq.patch(
+            "/api/v2/projects/${project.id}/boxes/${box_a.id}",
+        ).body_json("{\"app_id\":\"data_table\"}"))
+        assert immut.status == 400
+        let immut_body = std.text.from_utf8(immut.body) ?? ""
+        assert immut_body.contains("immutable_field")
+        assert immut_body.contains("app_id")
+
+        let patch_cfg = server.call(http.TestReq.patch(
+            "/api/v2/projects/${project.id}/boxes/${box_a.id}",
+        ).body_json("{\"config\":[1,2,3]}"))
+        assert patch_cfg.status == 400
+        assert (std.text.from_utf8(patch_cfg.body) ?? "").contains("invalid_config")
+
+        let missing = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"missing\",\"dst_box_id\":\"${box_b.id}\",\"alias\":\"in\"}")?,
+        )
+        assert missing.status == 404
+        let missing_body = std.text.from_utf8(missing.body) ?? ""
+        assert missing_body.contains("box_not_found")
+        assert missing_body.contains("from_box_id")
+        assert !missing_body.contains("expected JSON body")
+
+        let loop_edge = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"${box_a.id}\",\"dst_box_id\":\"${box_a.id}\",\"alias\":\"loop\"}")?,
+        )
+        assert loop_edge.status == 400
+        assert (std.text.from_utf8(loop_edge.body) ?? "").contains("self_loop")
+
+        let e1 = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"${box_a.id}\",\"dst_box_id\":\"${box_b.id}\",\"alias\":\"in\"}")?,
+        )
+        assert e1.status == 201
+        let e_dup = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"${box_a.id}\",\"dst_box_id\":\"${box_b.id}\",\"alias\":\"in2\"}")?,
+        )
+        assert e_dup.status == 409
+        assert (std.text.from_utf8(e_dup.body) ?? "").contains("duplicate_edge")
+
+        let e_back = server.post_json(
+            "/api/v2/projects/${project.id}/edges",
+            std.json.Value.parse("{\"src_box_id\":\"${box_b.id}\",\"dst_box_id\":\"${box_a.id}\",\"alias\":\"back\"}")?,
+        )
+        assert e_back.status == 400
+        assert (std.text.from_utf8(e_back.body) ?? "").contains("cycle_detected")
+    }
+}
+
+test "milestone5 spec get put atomic rollback and auto layout" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([13u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            example: "coast-weather",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+        let before = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+        assert before.boxes.len() == 4
+
+        let schema = server.get("/api/v2/schema")
+        assert schema.status == 200
+        let schema_body = std.text.from_utf8(schema.body) ?? ""
+        assert schema_body.contains("allowed_app_ids")
+        assert schema_body.contains("input_form")
+
+        let got = server.get("/api/v2/projects/${project.id}/spec")
+        assert got.status == 200
+        let spec0 = std.json.decode<auto.model.ProjectSpec>(std.text.from_utf8(got.body) ?? "")?
+        assert spec0.boxes.len() == 4
+        assert spec0.edges.len() >= 3
+
+        // Invalid spec must leave project untouched.
+        let bad = server.call(http.TestReq.put("/api/v2/projects/${project.id}/spec").body_json(
+            "{\"version\":1,\"name\":\"Broken\",\"boxes\":[{\"id\":\"a\",\"app_id\":\"nope\",\"title\":\"A\",\"config\":{}}],\"edges\":[]}",
+        ))
+        assert bad.status == 400
+        let bad_body = std.text.from_utf8(bad.body) ?? ""
+        assert bad_body.contains("invalid_spec")
+        assert bad_body.contains("unknown_app_id")
+        let after_bad = std.json.decode<auto.model.Inspect>(std.text.from_utf8(server.get("/api/v2/projects/${project.id}/inspect").body) ?? "")?
+        assert after_bad.boxes.len() == before.boxes.len()
+
+        // Valid spec with omitted x/y gets auto-layout; edges by title.
+        let put = server.call(http.TestReq.put("/api/v2/projects/${project.id}/spec").body_json(
+            "{\"version\":1,\"name\":\"Layout Demo\",\"boxes\":[{\"id\":\"src\",\"app_id\":\"data_table\",\"title\":\"Source\",\"config\":{\"rows\":[{\"n\":1}],\"output_filename\":\"data.json\"},\"fixture\":[{\"n\":1}]},{\"id\":\"sink\",\"app_id\":\"transform_data\",\"title\":\"Sink\",\"config\":{\"expression\":\".\",\"output_filename\":\"out.json\"}}],\"edges\":[{\"from\":\"Source\",\"to\":\"Sink\"}]}",
+        ))
+        assert put.status == 200
+        let applied = std.json.decode<auto.model.SpecApplyResult>(std.text.from_utf8(put.body) ?? "")?
+        assert applied.spec.name == "Layout Demo" || applied.inspect.project.name == "Layout Demo"
+        assert applied.spec.boxes.len() == 2
+        let src_x = applied.spec.boxes[0].x ?? -1.0
+        let sink_x = applied.spec.boxes[1].x ?? -1.0
+        // Topological columns: source col0 x=80, sink col1 x=400.
+        assert near(src_x, 80.0) || near(sink_x, 80.0)
+        assert near(src_x, 400.0) || near(sink_x, 400.0)
+        assert applied.inspect.boxes.len() == 2
+    }
+}
+
+test "milestone5 thresholds patch updates comfort_windows via upstream refs" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([14u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            example: "coast-weather",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+        let .Some(thresholds) = auto.store.find_box_by_name(project.id, "thresholds")? else { assert false; return }
+        let .Some(comfort) = auto.store.find_box_by_name(project.id, "comfort_windows")? else { assert false; return }
+        let before_len = if comfort.value.is_array() { comfort.value.len() } else { 0 }
+
+        let new_cfg = std.json.Value.parse("{\"title\":\"Comfort thresholds\",\"output_filename\":\"thresholds.json\",\"fields\":[{\"name\":\"location\",\"type\":\"text\"},{\"name\":\"min_temp_c\",\"type\":\"number\"},{\"name\":\"max_wind_kmh\",\"type\":\"number\"},{\"name\":\"max_rain_mm\",\"type\":\"number\"}],\"values\":{\"location\":\"Big Sur Coast\",\"min_temp_c\":14,\"max_wind_kmh\":12,\"max_rain_mm\":0.5}}")?
+        let patched = server.call(http.TestReq.patch(
+            "/api/v2/projects/${project.id}/boxes/${thresholds.id}",
+        ).json(auto.model.PatchBox { config: .Some(new_cfg), auto_propagate: .Some(true) }))
+        assert patched.status == 200
+        let result = std.json.decode<auto.model.BoxMutationResult>(std.text.from_utf8(patched.body) ?? "")?
+        let comfort_after: Option<auto.model.BoxNode> = .None
+        for b in result.inspect.boxes {
+            if b.id == comfort.id { comfort_after = .Some(b.clone()) }
+        }
+        let .Some(c) = comfort_after else { assert false; return }
+        assert c.value.is_array()
+        // Stricter wind cap (12) must drop some of the seeded comfort rows (had wind up to ~16).
+        assert c.value.len() < before_len || before_len == 0
+        for i in 0..c.value.len() {
+            let row = c.value.at(i) catch { _ => continue }
+            let wind = (row.get("wind_kmh") catch { _ => .Null }).as_f64() ?? 999.0
+            assert wind <= 12.0 + 0.0001
+        }
+    }
+}
+
+test "milestone5 duplicate clearance and history skips no-ops" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([15u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject {
+            example: "coast-weather",
+        })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+        let .Some(comfort) = auto.store.find_box_by_name(project.id, "comfort_windows")? else { assert false; return }
+
+        let dup1 = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${comfort.id}/duplicate",
+            std.json.object().finish(),
+        )
+        assert dup1.status == 201
+        let d1 = std.json.decode<auto.model.BoxMutationResult>(std.text.from_utf8(dup1.body) ?? "")?
+        assert near(d1.box.pos_y, comfort.pos_y + 220.0)
+
+        let dup2 = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${comfort.id}/duplicate",
+            std.json.object().finish(),
+        )
+        assert dup2.status == 201
+        let d2 = std.json.decode<auto.model.BoxMutationResult>(std.text.from_utf8(dup2.body) ?? "")?
+        // Second clone must clear the 248px-wide card — y+440 or x+280.
+        let cleared = near(d2.box.pos_y, comfort.pos_y + 440.0)
+            || (std.f64.abs(d2.box.pos_x - comfort.pos_x) >= 280.0 - 0.1)
+        assert cleared
+        assert std.f64.abs(d2.box.pos_x - d1.box.pos_x) >= 270.0 - 0.1
+            || std.f64.abs(d2.box.pos_y - d1.box.pos_y) >= 180.0 - 0.1
+
+        // Unrelated layout patch on another box should not add history noise for comfort.
+        let .Some(thresholds) = auto.store.find_box_by_name(project.id, "thresholds")? else { assert false; return }
+        let hist_before = std.json.decode<auto.model.BoxHistory>(std.text.from_utf8(
+            server.get("/api/v2/projects/${project.id}/boxes/${comfort.id}/history?limit=50").body,
+        ) ?? "")?
+        let layout = server.call(http.TestReq.patch(
+            "/api/v2/projects/${project.id}/boxes/${thresholds.id}",
+        ).json(auto.model.PatchBox {
+            pos_x: .Some(thresholds.pos_x + 3.0),
+            pos_y: .Some(thresholds.pos_y + 3.0),
+        }))
+        assert layout.status == 200
+        let hist_after = std.json.decode<auto.model.BoxHistory>(std.text.from_utf8(
+            server.get("/api/v2/projects/${project.id}/boxes/${comfort.id}/history?limit=50").body,
+        ) ?? "")?
+        assert hist_after.entries.len() == hist_before.entries.len()
+    }
+}
+
+test "milestone5 offline validate and check helpers" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        auto.store.migrate()?
+        let good = auto.model.ProjectSpec {
+            version: 1,
+            name: "Offline",
+            boxes: [
+                auto.model.SpecBox {
+                    id: "form",
+                    app_id: "input_form",
+                    title: "Form",
+                    config: std.json.Value.parse("{\"values\":{\"n\":1},\"output_filename\":\"input.json\"}")?,
+                    fixture: std.json.Value.parse("{\"n\":1}")?,
+                },
+                auto.model.SpecBox {
+                    id: "ai",
+                    app_id: "ai_prompt",
+                    title: "Brief",
+                    config: std.json.Value.parse("{\"user_prompt_template\":\"hi\",\"output_filename\":\"out.md\"}")?,
+                    fixture: std.json.Value.Str { value: "seeded brief" },
+                },
+                auto.model.SpecBox {
+                    id: "fetch",
+                    app_id: "fetch_data",
+                    title: "Fetch",
+                    config: std.json.Value.parse("{\"url\":\"https://example.com\",\"output_filename\":\"data.json\"}")?,
+                },
+            ],
+            edges: [
+                auto.model.SpecEdge { from: "Form", to: "Brief" },
+            ],
+        }
+        let issues = auto.spec.validate_spec(good)
+        assert issues.is_empty()
+        let (inspect, ok) = auto.spec.check_spec_in_store(good)?
+        assert ok
+        let saw_skip = false
+        let saw_ai = false
+        for b in inspect.boxes {
+            if b.app_id == "fetch_data" {
+                assert b.execution.status == "skipped_offline"
+                saw_skip = true
+            }
+            if b.app_id == "ai_prompt" {
+                assert b.execution.status == "succeeded" || !b.value.is_null()
+                saw_ai = true
+            }
+        }
+        assert saw_skip && saw_ai
+
+        let bad = auto.model.ProjectSpec {
+            version: 1,
+            boxes: [
+                auto.model.SpecBox { id: "a", app_id: "input_form", title: "A", config: std.json.object().finish() },
+                auto.model.SpecBox { id: "a", app_id: "input_form", title: "B", config: std.json.object().finish() },
+            ],
+        }
+        let bad_issues = auto.spec.validate_spec(bad)
+        assert bad_issues.len() >= 1
+    }
+}
+
+test "milestone5 input_form empty run preserves values and data_table uses rows" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        auto.fetch.Fetch.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([16u8; 16]), http.SseHubConfig {}),
+        auto.api.Api.Live,
+    } {
+        auto.store.migrate()?
+        let server = http.TestServer.new()?
+        let created = server.post_json("/api/v2/projects", auto.model.CreateProject { name: "Forms", example: "" })
+        assert created.status == 201
+        let project = std.json.decode<auto.model.Project>(std.text.from_utf8(created.body) ?? "")?
+
+        let form = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"Intake\",\"app_id\":\"input_form\",\"config\":{\"values\":{\"ok\":true},\"output_filename\":\"input.json\"}}")?,
+        )
+        assert form.status == 201
+        let form_box = std.json.decode<auto.model.BoxNode>(std.text.from_utf8(form.body) ?? "")?
+        // Seed via PATCH so value is present.
+        let seeded = server.call(http.TestReq.patch(
+            "/api/v2/projects/${project.id}/boxes/${form_box.id}",
+        ).json(auto.model.PatchBox {
+            config: .Some(std.json.Value.parse("{\"values\":{\"ok\":true,\"n\":2},\"output_filename\":\"input.json\"}")?),
+            auto_propagate: .Some(true),
+        }))
+        assert seeded.status == 200
+        let empty_run = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${form_box.id}/run",
+            std.json.object().finish(),
+        )
+        assert empty_run.status == 200
+        let run_result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(empty_run.body) ?? "")?
+        assert !run_result.run.value.is_null()
+        assert !(run_result.run.value.is_object() && run_result.run.value.len() == 0)
+        let ok = (run_result.run.value.get("ok") catch { _ => .Null }).as_bool() ?? false
+        assert ok
+
+        let table = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"Rows\",\"app_id\":\"data_table\",\"config\":{\"rows\":[{\"id\":1},{\"id\":2}],\"output_filename\":\"data.json\"}}")?,
+        )
+        assert table.status == 201
+        let table_box = std.json.decode<auto.model.BoxNode>(std.text.from_utf8(table.body) ?? "")?
+        let table_run = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${table_box.id}/run",
+            std.json.object().finish(),
+        )
+        assert table_run.status == 200
+        let table_result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(table_run.body) ?? "")?
+        assert table_result.run.value.is_array()
+        assert table_result.run.value.len() == 2
+
+        let asset = server.post_json(
+            "/api/v2/projects/${project.id}/boxes",
+            std.json.Value.parse("{\"name\":\"Assets\",\"app_id\":\"asset_table\",\"config\":{\"rows\":[{\"k\":\"v\"}],\"output_filename\":\"rows.json\"}}")?,
+        )
+        assert asset.status == 201
+        let asset_box = std.json.decode<auto.model.BoxNode>(std.text.from_utf8(asset.body) ?? "")?
+        let asset_run = server.post_json(
+            "/api/v2/projects/${project.id}/boxes/${asset_box.id}/run",
+            std.json.object().finish(),
+        )
+        assert asset_run.status == 200
+        let asset_result = std.json.decode<auto.model.RunResult>(std.text.from_utf8(asset_run.body) ?? "")?
+        assert asset_result.run.value.is_array()
+        assert asset_result.run.value.len() == 1
+    }
+}

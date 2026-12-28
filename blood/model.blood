@@ -132,12 +132,22 @@ pub struct HistoryEvent {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct InspectBoxError {
+    pub box_id: str,
+    pub error: str,
+}
+
+@derive(std.Json, Eq, Show)
 pub struct Inspect {
     pub project: Project,
     pub boxes: Vec<BoxNode>,
     pub edges: Vec<Edge>,
     pub publications: Vec<Publication>,
     pub cursor: str,
+    /// Boxes currently in `execution.status == "error"` (additive summary).
+    pub errors: Vec<InspectBoxError> = [],
+    /// Box ids currently marked `stale` (additive summary).
+    pub stale: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -155,6 +165,8 @@ pub struct PatchBox {
     pub pos_x: Option<f64> = .None,
     pub pos_y: Option<f64> = .None,
     pub config: Option<std.json.Value> = .None,
+    /// Immutable: supplying a different `app_id` is rejected with `immutable_field`.
+    pub app_id: Option<str> = .None,
     /// When false, skip reactive downstream propagation (e.g. pure position saves).
     /// Defaults to true when omitted. Pure position/title patches never propagate.
     pub auto_propagate: Option<bool> = .None,
@@ -166,6 +178,82 @@ pub struct CreateEdge {
     pub dst_box_id: str,
     pub alias: str,
     pub filename: str = "",
+}
+
+/// Field-scoped API error (`unknown_app_id`, `invalid_config`, …).
+@derive(std.Json, Eq, Show)
+pub struct FieldError {
+    pub error: str,
+    pub code: str,
+    pub field: str = "",
+}
+
+/// `unknown_app_id` includes the allowed catalog.
+@derive(std.Json, Eq, Show)
+pub struct AppIdError {
+    pub error: str,
+    pub code: str,
+    pub field: str,
+    pub allowed: Vec<str>,
+}
+
+/// One issue inside an `invalid_spec` response / `auto validate` failure.
+@derive(std.Json, Eq, Show)
+pub struct SpecIssue {
+    pub code: str,
+    pub message: str,
+    pub box_id: str = "",
+    pub field: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InvalidSpecError {
+    pub code: str = "invalid_spec",
+    pub errors: Vec<SpecIssue>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecBox {
+    pub id: str,
+    pub app_id: str,
+    pub title: str = "",
+    pub config: std.json.Value = .Null,
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub fixture: std.json.Value = .Null,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecEdge {
+    pub from: str,
+    pub to: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectSpec {
+    pub version: i64 = 1,
+    pub name: str = "",
+    pub boxes: Vec<SpecBox> = [],
+    pub edges: Vec<SpecEdge> = [],
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecApplyResult {
+    pub spec: ProjectSpec,
+    pub inspect: Inspect,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ValidateOk {
+    pub ok: bool = true,
+    pub boxes: i64,
+    pub edges: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ValidateFail {
+    pub ok: bool = false,
+    pub errors: Vec<SpecIssue>,
 }
 
 @derive(std.Json, Eq, Show)

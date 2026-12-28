@@ -71,7 +71,7 @@ pub fn transform(expression: str, inputs: std.json.Value) -> std.json.Value fail
     // Declarative comparison expression over an array input (or first nested array).
     if looks_like_filter_expr(expr) {
         let rows = primary_array(inputs)?
-        return filter_rows(rows, expr)?
+        return filter_rows_with(rows, expr, inputs)?
     }
     fail run_err("unsupported transform expression")
 }
@@ -87,11 +87,11 @@ pub fn transform_pipeline(config: std.json.Value, inputs: std.json.Value) -> std
         return transform(expr, inputs)?
     }
     let rows = if !expr.is_empty() && looks_like_filter_expr(expr) {
-        filter_rows(primary_array(inputs)?, expr)?
+        filter_rows_with(primary_array(inputs)?, expr, inputs)?
     } else {
         let filter = cfg_str(config, "filter", "")
         let base = primary_array(inputs)?
-        if filter.is_empty() { base } else { filter_rows(base, filter)? }
+        if filter.is_empty() { base } else { filter_rows_with(base, filter, inputs)? }
     }
     let projected = project_rows(rows, config)?
     let sorted = sort_rows(projected, config)?
@@ -411,7 +411,117 @@ priv fn compare_ord(left: std.json.Value, right_text: str) -> Option<f64> {
     .Some(0.0)
 }
 
-priv fn eval_clause(row: std.json.Value, clause: str) -> bool fails { RunError } {
+/// Object field get, or search inside nested file-map values (`{ "x.json": { ... } }`).
+priv fn object_get_deep(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !obj.is_object() { return .None }
+    let direct = obj.get(key) catch { _ => {
+        let doc = std.json.Doc.parse(std.json.Value.encode(obj)) ?? std.json.Doc.new()
+        let node = doc.root()
+        let it = node.fields()
+        loop {
+            let .Some(field) = it.next(node) else { break }
+            let v = field.value.to_value()
+            if v.is_object() {
+                let hit = v.get(key) catch { _ => continue }
+                return .Some(hit)
+            }
+        }
+        return .None
+    }}
+    .Some(direct)
+}
+
+/// Dig `a.b.c` into a JSON object; also unwraps single-file output maps.
+priv fn dig_path(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.is_empty() {
+        return .Some(root.clone())
+    }
+    let cur = root.clone()
+    for part in path.split(".") {
+        let key = part.trim()
+        if key.is_empty() { continue }
+        let .Some(next) = object_get_deep(cur, key) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+/// Resolve `$thresholds.min_temp_c` / `thresholds.min_temp_c` against wired upstream inputs.
+priv fn lookup_upstream_ref(path: str, inputs: std.json.Value) -> Option<std.json.Value> {
+    let raw = path.trim()
+    let p = if raw.starts_with("$") { raw[1..raw.len()].clone() } else { raw.clone() }
+    if p.is_empty() || !inputs.is_object() { return .None }
+    let parts = p.split(".")
+    if parts.len() < 2 { return .None }
+    let head = parts[0].clone()
+    let rest_parts: Vec<str> = []
+    for i in 1..parts.len() {
+        rest_parts.push(parts[i].clone())
+    }
+    let rest = std.text.join(rest_parts, ".")
+    let node = inputs.get(head) catch { _ => return .None }
+    if dig_path(node, rest) is .Some(v) {
+        return .Some(v)
+    }
+    // Fall back: primary value of a file map.
+    if node.is_object() {
+        let primary = primary_from_value_map(node)
+        return dig_path(primary, rest)
+    }
+    .None
+}
+
+/// First non-null value in an outputs/file map (local helper usable before primary_from_outputs).
+priv fn primary_from_value_map(outputs: std.json.Value) -> std.json.Value {
+    if outputs.is_object() {
+        let doc = std.json.Doc.parse(std.json.Value.encode(outputs)) ?? std.json.Doc.new()
+        let root = doc.root()
+        let it = root.fields()
+        loop {
+            let .Some(field) = it.next(root) else { break }
+            let v = field.value.to_value()
+            if !v.is_null() { return v }
+        }
+    }
+    outputs.clone()
+}
+
+/// True when RHS looks like an upstream reference rather than a bare literal token.
+priv fn looks_like_upstream_ref(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+        return false
+    }
+    if t.starts_with("$") { return true }
+    let _n = std.num.parse_f64(t) catch { _ => {
+        if t == "true" || t == "false" || t == "null" { return false }
+        return t.contains(".")
+    }}
+    false
+}
+
+/// Rewrite an upstream RHS into a compare-friendly literal text (number or quoted string).
+priv fn resolve_rhs_text(raw: str, inputs: std.json.Value) -> str {
+    let t = raw.trim()
+    if !looks_like_upstream_ref(t) {
+        return t.clone()
+    }
+    let .Some(v) = lookup_upstream_ref(t, inputs) else { return t.clone() }
+    if v.as_f64() is .Some(n) {
+        return std.json.Value.encode(std.json.Value.from_f64(n))
+    }
+    if v.as_str() is .Some(s) {
+        return "\"$s\""
+    }
+    if v.is_bool() {
+        return if v.as_bool() ?? false { "true" } else { "false" }
+    }
+    if v.is_null() { return "null" }
+    std.json.Value.encode(v)
+}
+
+priv fn eval_clause(row: std.json.Value, clause: str, inputs: std.json.Value) -> bool fails { RunError } {
     let c = clause.trim()
     if c.is_empty() { return true }
     let ops: Vec<str> = ["==", "!=", ">=", "<=", ">", "<"]
@@ -421,14 +531,15 @@ priv fn eval_clause(row: std.json.Value, clause: str) -> bool fails { RunError }
         if parts.len() == 2 {
             let field = parts[0].clone().trim()
             let raw = parts[1].clone().trim()
+            let resolved = resolve_rhs_text(raw, inputs)
             let left = row_field(row, field)
             return match op.clone() {
-                "==" => values_equal(left, raw),
-                "!=" => !values_equal(left, raw),
-                ">=" => (compare_ord(left, raw) ?? return false) >= 0.0,
-                "<=" => (compare_ord(left, raw) ?? return false) <= 0.0,
-                ">" => (compare_ord(left, raw) ?? return false) > 0.0,
-                "<" => (compare_ord(left, raw) ?? return false) < 0.0,
+                "==" => values_equal(left, resolved),
+                "!=" => !values_equal(left, resolved),
+                ">=" => (compare_ord(left, resolved) ?? return false) >= 0.0,
+                "<=" => (compare_ord(left, resolved) ?? return false) <= 0.0,
+                ">" => (compare_ord(left, resolved) ?? return false) > 0.0,
+                "<" => (compare_ord(left, resolved) ?? return false) < 0.0,
                 _ => false,
             }
         }
@@ -437,27 +548,27 @@ priv fn eval_clause(row: std.json.Value, clause: str) -> bool fails { RunError }
 }
 
 /// Split on top-level ` or ` / ` and ` (no nested paren support beyond one level of grouping).
-priv fn eval_filter(row: std.json.Value, expr: str) -> bool fails { RunError } {
+priv fn eval_filter(row: std.json.Value, expr: str, inputs: std.json.Value) -> bool fails { RunError } {
     let e = expr.trim()
     if e.starts_with("(") && e.ends_with(")") {
-        return eval_filter(row, e[1..e.len() - 1].clone())?
+        return eval_filter(row, e[1..e.len() - 1].clone(), inputs)?
     }
     // Split OR at top level.
     let or_parts = split_top(e, " or ")
     if or_parts.len() > 1 {
         for part in or_parts {
-            if eval_filter(row, part)? { return true }
+            if eval_filter(row, part, inputs)? { return true }
         }
         return false
     }
     let and_parts = split_top(e, " and ")
     if and_parts.len() > 1 {
         for part in and_parts {
-            if !eval_filter(row, part)? { return false }
+            if !eval_filter(row, part, inputs)? { return false }
         }
         return true
     }
-    eval_clause(row, e)?
+    eval_clause(row, e, inputs)?
 }
 
 priv fn split_top(text: str, sep: str) -> Vec<str> {
@@ -494,11 +605,16 @@ priv fn split_top(text: str, sep: str) -> Vec<str> {
 }
 
 pub fn filter_rows(rows: std.json.Value, expr: str) -> std.json.Value fails { RunError } {
+    filter_rows_with(rows, expr, empty_object())?
+}
+
+/// Filter rows with upstream box context so RHS can reference `$alias.field` / `alias.field`.
+pub fn filter_rows_with(rows: std.json.Value, expr: str, inputs: std.json.Value) -> std.json.Value fails { RunError } {
     if !rows.is_array() { fail run_err("filter expects an array") }
     let items = std.buf.new<std.json.Value>()
     for i in 0..rows.len() {
         let row = rows.at(i) catch { _ => fail run_err("bad row") }
-        if eval_filter(row, expr)? {
+        if eval_filter(row, expr, inputs)? {
             items.push(row.clone())
         }
     }
@@ -644,23 +760,22 @@ pub fn is_external_app(app_id: str) -> bool {
     app_id == "ai_prompt" || app_id == "ai_search" || app_id == "fetch_data" || app_id == "timer"
 }
 
+priv fn is_empty_object(v: std.json.Value) -> bool {
+    v.is_object() && v.len() == 0
+}
+
 priv fn run_asset_table(project_id: str, state: auto.store.BoxState) needs { sql.Db } fails { sql.Error, RunError } {
-    let summary = primary_from_outputs(state.outputs)
-    auto.store.set_box_execution(project_id, state.id, "succeeded", "", summary, false)?
+    // Prefer edited `config.rows` / `config.data` so a run never ignores table edits.
+    let current = primary_from_outputs(state.outputs)
+    let rows = table_rows(state.config, current)
+    let filename = cfg_str(state.config, "output_filename", if state.app_id == "data_table" { "data.json" } else { "rows.json" })
+    let outputs = outputs_with(empty_object(), filename, rows.clone())
+    auto.store.set_box_outputs(project_id, state.id, outputs)?
+    auto.store.set_box_execution(project_id, state.id, "succeeded", "", rows, false)?
 }
 
 priv fn primary_from_outputs(outputs: std.json.Value) -> std.json.Value {
-    if outputs.is_object() {
-        let doc = std.json.Doc.parse(std.json.Value.encode(outputs)) ?? std.json.Doc.new()
-        let root = doc.root()
-        let it = root.fields()
-        loop {
-            let .Some(field) = it.next(root) else { break }
-            let v = field.value.to_value()
-            if !v.is_null() { return v }
-        }
-    }
-    outputs.clone()
+    primary_from_value_map(outputs)
 }
 
 priv fn run_input_form(project_id: str, state: auto.store.BoxState, payload: std.json.Value)
@@ -668,7 +783,12 @@ priv fn run_input_form(project_id: str, state: auto.store.BoxState, payload: std
     fails { sql.Error, RunError }
 {
     let filename = cfg_str(state.config, "output_filename", "input.json")
-    let body = if payload.is_null() { empty_object() } else { payload.clone() }
+    // Empty / missing body must not wipe saved values — fall back to config.values / current snapshot.
+    let body = if payload.is_null() || is_empty_object(payload) {
+        input_form_values(state.config, primary_from_outputs(state.outputs))
+    } else {
+        payload.clone()
+    }
     let outputs = outputs_with(empty_object(), filename, body.clone())
     auto.store.set_box_outputs(project_id, state.id, outputs)?
     auto.store.set_box_execution(project_id, state.id, "succeeded", "", body, false)?
